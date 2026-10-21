@@ -2,16 +2,20 @@
  * Client bootstrap: wiring, keyboard shortcuts, live sync.
  *
  * Every command goes to the server (PUT /api/player/*) rather than mutating local
- * state, so the browser, other tabs and the car all observe the same truth.
+ * state, so the browser, other tabs and the car all observe the same truth. With the
+ * server out of reach the same commands drive the local transport (local-player.ts),
+ * which hands playback back to the server when it answers again.
  */
 import {
   api,
   ApiError,
   initToken,
+  isNetworkError,
   onServerTokenRejected,
   onSignInRequired,
   setToken,
   token,
+  type ClockFrame,
   type PlayerState,
   type Track,
 } from "./api.ts";
@@ -20,15 +24,19 @@ import {
   consumeAuthError,
   currentAccount,
   ensureAnonymousSession,
+  forgetCachedAccount,
   isSignedIn,
   onAccountChange,
   refreshAccount,
+  refreshAccountOrCached,
   signInWithEmail,
   signInWithGoogle,
   signOut,
   signUpWithEmail,
+  type Account,
 } from "./account.ts";
-import { audio } from "./audio.ts";
+import { audio, type StateOrigin } from "./audio.ts";
+import { abandonLocalMode, localPlayer, noteApplied, playsLocally, startLocalPlayer } from "./local-player.ts";
 import {
   closeExtend,
   closeReview,
@@ -57,8 +65,11 @@ import {
   startImportPolling,
 } from "./imports.ts";
 import { tickCountdowns } from "./import-view.ts";
+import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "./connectivity.ts";
 import { reconnectLive, startLive } from "./live.ts";
+import { localDb } from "./local-db.ts";
 import { installMediaSession, updateMediaSession } from "./media-session.ts";
+import { manifestPlaylist, prepareAround, requestSync, startOffline } from "./offline.ts";
 import { registerServiceWorker } from "./pwa.ts";
 import {
   bootstrap,
@@ -72,6 +83,8 @@ import {
   refreshPlaylistData,
   refreshPlaylists,
   refreshRecent,
+  rememberPlayer,
+  setSnapshotAccount,
   setState,
   subscribe,
   toast,
@@ -112,38 +125,79 @@ subscribe((state, changed) => {
   if (state.view === "import") importViewShown();
   else if (was === "import") importViewHidden();
 });
-audio.setApply((state) => applyPlayer(state));
+audio.setApply((state, origin) => applyPlayer(state, origin));
 audio.setBlockedListener((blocked) => setState({ autoplayBlocked: blocked }));
 audio.setPlaybackListener(() => updateMediaSession(getState().player, audio.position()));
+startLocalPlayer((state, origin) => applyPlayer(state, origin));
+
+/** The track of the last server state applied; undefined until there was one. */
+let serverTrackId: number | null | undefined;
 
 /**
- * The one way a server player state gets into the client — SSE frames, PUT responses and
- * the engine's own calls alike.
+ * The one way a player state gets into the client — SSE frames, PUT responses, the engine's
+ * own moves and the local (offline) transport alike. `origin` says whose it is: a "local"
+ * state is built on this device (same updatedAt as the one held) and is never second-guessed.
  *
  * Frames can arrive out of order (a heartbeat emitted just before a pause can land after
  * the pause's response), and applying the older one briefly resumed or reloaded the old
  * track. The server's `updatedAt` only ever grows for an account, so anything strictly
- * older than what we hold is dropped; an equal one is a heartbeat and is fine.
+ * older than what we hold is dropped; an equal one is a heartbeat and is fine. A server
+ * frame that still shows the track the engine has just moved on from is dropped too
+ * (audio.isStale), and in local mode the device drives until local-player.ts has handed
+ * playback back, so server frames wait.
  */
-function applyPlayer(state: PlayerState): void {
+function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
+  if (origin === "server" && getState().localMode) return;
   const held = getState().player;
   if (held && typeof state.updatedAt === "number" && typeof held.updatedAt === "number" && state.updatedAt < held.updatedAt) {
     return;
   }
-  const previousTrackId = held?.track?.id ?? null;
+  if (origin === "server" && audio.isStale(state)) return;
   setState({ player: state });
+  rememberPlayer(state);
   audio.sync(state);
+  noteApplied(origin);
+  // the engine moved on by itself meanwhile (this track is not on the device) and applied that
+  if (getState().player !== state) return;
+  prepareAround(state);
   updateMediaSession(state, audio.position(state));
+  if (origin !== "server") return;
   // The server records the play when the track changes; the "Recently played" row on
   // Home is a view of that history, so it has to follow — including when the play was
-  // started somewhere else (the car, another tab) and arrived over SSE.
+  // started somewhere else (the car, another tab) and arrived over SSE. Compared with the
+  // server's previous track: a track this device started by itself is recorded only once
+  // the server hears of it.
   const trackId = state.track?.id ?? null;
-  if (trackId !== null && trackId !== previousTrackId) void guard("recent", refreshRecent);
+  const previousTrackId = serverTrackId === undefined ? (held?.track?.id ?? null) : serverTrackId;
+  serverTrackId = trackId;
+  if (trackId !== null && trackId !== previousTrackId && isReachable()) void guard("recent", refreshRecent);
 }
 
-/** Run a player command and apply the state it answers with. */
-function command(label: string, fn: () => Promise<PlayerState>): void {
-  void guard(label, async () => applyPlayer(await fn()));
+/**
+ * A player call: to the server, applying its answer — or, while this device plays on its own
+ * (local-player.ts), the local version. A call the network fails on the way (the server just
+ * went out of reach) still happens, locally. True when the server's answer was applied.
+ */
+async function playerCall(server: () => Promise<PlayerState>, offline: () => void): Promise<boolean> {
+  if (playsLocally()) {
+    offline();
+    return false;
+  }
+  try {
+    applyPlayer(await server());
+    return true;
+  } catch (err) {
+    if (isNetworkError(err) && playsLocally()) {
+      offline();
+      return false;
+    }
+    throw err;
+  }
+}
+
+/** Run a player command and apply the state it answers with (offline: its local version). */
+function command(label: string, fn: () => Promise<PlayerState>, offline: () => void = localPlayer.needsServer): void {
+  void guard(label, () => playerCall(fn, offline));
 }
 
 // ---------------------------------------------------------------- live sync
@@ -153,22 +207,90 @@ let lastActiveDownloads = -1;
 let finishedJobs: Set<number> | null = null;
 
 async function pollDownloads(): Promise<void> {
-  await guard("downloads", async () => {
-    await refreshDownloads();
-    const state = getState();
-    // The server links a finished track into its playlists before it marks the job done,
-    // so a job seen finishing means the library and the playlist counts have changed —
-    // mid-batch, and even for a batch that began and ended between two polls.
-    const finished = new Set(state.downloads.filter((job) => job.status === "done").map((job) => job.id));
-    const arrived = finishedJobs !== null && [...finished].some((id) => !finishedJobs?.has(id));
-    finishedJobs = finished;
-    const batchEnded = state.downloadsActive === 0 && lastActiveDownloads > 0;
-    lastActiveDownloads = state.downloadsActive;
-    if (batchEnded) toast("Downloads finished", "ok");
-    if (arrived || batchEnded) await Promise.all([refreshLibrary(), refreshHome(), refreshPlaylistData()]);
-  });
+  // the server is out of reach: nothing to ask (the offline banner says so), but keep the pace
+  if (isReachable()) {
+    await guard("downloads", async () => {
+      await refreshDownloads();
+      const state = getState();
+      // The server links a finished track into its playlists before it marks the job done,
+      // so a job seen finishing means the library and the playlist counts have changed —
+      // mid-batch, and even for a batch that began and ended between two polls.
+      const finished = new Set(state.downloads.filter((job) => job.status === "done").map((job) => job.id));
+      const arrived = finishedJobs !== null && [...finished].some((id) => !finishedJobs?.has(id));
+      finishedJobs = finished;
+      const batchEnded = state.downloadsActive === 0 && lastActiveDownloads > 0;
+      lastActiveDownloads = state.downloadsActive;
+      if (batchEnded) toast("Downloads finished", "ok");
+      if (arrived || batchEnded) await Promise.all([refreshLibrary(), refreshHome(), refreshPlaylistData()]);
+    });
+  }
   // scheduled after the poll, from what it found: a batch is followed at the fast pace at once
   setTimeout(() => void pollDownloads(), getState().downloadsActive > 0 ? 1200 : 5000);
+}
+
+/** The one GET /api/player in flight, if any: every catch-up shares it. */
+let catchingUp: Promise<void> | null = null;
+
+/**
+ * Fetch the whole player state and apply it — after frames may have been missed (a clock frame
+ * that does not match, a stream reopened, the server reachable again). At most one at a time.
+ */
+function catchUpPlayer(): Promise<void> {
+  if (catchingUp) return catchingUp;
+  if (!isReachable()) return Promise.resolve();
+  catchingUp = guard("player", async () => applyPlayer(await api.player())).then(() => {
+    catchingUp = null;
+  });
+  return catchingUp;
+}
+
+/**
+ * The SSE `clock` heartbeat moves the clock of the state already held — when it is that state
+ * (same `updatedAt`, same track). A frame older than what is held is a straggler and ignored;
+ * any other mismatch means a full frame was missed, so the whole state is fetched.
+ */
+function applyClock(frame: ClockFrame): void {
+  const held = getState().player;
+  if (held && held.updatedAt === frame.updatedAt && (held.track?.id ?? null) === frame.trackId) {
+    applyPlayer({
+      ...held,
+      isPlaying: frame.isPlaying,
+      positionMs: frame.positionMs,
+      positionUpdatedAt: frame.positionUpdatedAt,
+      durationMs: frame.durationMs,
+    });
+    return;
+  }
+  if (held && frame.updatedAt < held.updatedAt) return;
+  void catchUpPlayer();
+}
+
+/** While the app is in front, playlists are looked at again this often. */
+const ELSEWHERE_EVERY_MS = 10 * 60_000;
+/** Foregrounding and the stream reopening usually come together: one look is enough. */
+const ELSEWHERE_MIN_GAP_MS = 10_000;
+let elsewhereCheckedAt = 0;
+
+/**
+ * Pick up playlist edits made on other devices. The SSE stream carries only the player, and
+ * an installed iOS app can stay open for days, so: when it comes to the foreground, when the
+ * stream reopens (frames were missed), and every ELSEWHERE_EVERY_MS while in front. A changed
+ * list makes the offline sync re-read its manifest (store.ts → requestSync("playlists"));
+ * "resume" lets it re-plan, re-reading the manifest only if it is a minute old.
+ */
+function checkForChangesElsewhere(): void {
+  if (!isReachable() || document.visibilityState !== "visible") return;
+  if (Date.now() - elsewhereCheckedAt < ELSEWHERE_MIN_GAP_MS) return;
+  elsewhereCheckedAt = Date.now();
+  void guard("playlists", refreshPlaylistData);
+  requestSync("resume");
+}
+
+function followChangesElsewhere(): void {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") checkForChangesElsewhere();
+  });
+  window.setInterval(checkForChangesElsewhere, ELSEWHERE_EVERY_MS);
 }
 
 function startProgressLoop(): void {
@@ -203,8 +325,21 @@ function trackPlayerBarHeight(): void {
  */
 let accountId: string | null | undefined;
 
+/** The account this device keeps snapshots and offline downloads for (null: none). */
+let deviceAccount: string | null = null;
+
+/** Point the snapshots (store.ts) and the offline sync (offline.ts) at this account. */
+function useDeviceAccount(id: string | null): void {
+  deviceAccount = id;
+  setSnapshotAccount(id);
+  startOffline(id);
+}
+
 async function switchAccount(): Promise<void> {
   audio.reset();
+  abandonLocalMode();
+  // first, so nothing of the new account is written as the old one's (or the other way round)
+  useDeviceAccount(accountId ?? null);
   const state = getState();
   const playlistId = state.view === "playlist" ? (state.currentPlaylist?.playlist.id ?? null) : null;
   setState({ player: null, recent: [], downloads: [], downloadsActive: 0, autoplayBlocked: false });
@@ -266,11 +401,24 @@ async function playFromRow(trackId: number): Promise<void> {
   const { tracks, context } = viewQueue();
   const ids = playableIds(tracks);
   const index = ids.indexOf(trackId);
+  // offline: a queue of what this device holds from the same list (local-player.ts)
+  const offline = () => {
+    const track = findTrack(trackId);
+    if (index === -1) localPlayer.playTracks(track ? [track] : [], trackId, null);
+    else localPlayer.playTracks(tracks, trackId, context);
+  };
   if (index === -1) {
-    applyPlayer(await api.play({ trackId }));
+    await playerCall(() => api.play({ trackId }), offline);
     return;
   }
-  applyPlayer(await api.play({ trackIds: ids, context, startIndex: index }));
+  await playerCall(() => api.play({ trackIds: ids, context, startIndex: index }), offline);
+}
+
+/** A playlist's tracks without the server: the open one, else as the offline manifest last saw it. */
+function storedPlaylistTracks(id: number): Track[] {
+  const open = getState().currentPlaylist;
+  if (open?.playlist.id === id) return open.tracks;
+  return manifestPlaylist(id)?.tracks ?? [];
 }
 
 function searchResultFor(videoId: string): SearchResult | undefined {
@@ -281,28 +429,35 @@ async function pickPlaylistForTrack(trackIds: number[]): Promise<void> {
   renderPlaylistPicker(trackIds);
 }
 
-/** Lock screen, headphones, Bluetooth head units and CarPlay all land here. */
+/**
+ * Lock screen, headphones, Bluetooth head units and CarPlay all land here. Offline the same
+ * buttons drive the local transport — synchronously, inside the handler, which is what lets
+ * a locked iPhone change track.
+ */
 const mediaCommands = {
   play: () => {
     audio.prime();
-    command("play", () => api.play());
+    // the element may claim to play while a request hangs: load it again, inside the gesture
+    audio.kick();
+    command("play", () => api.play(), localPlayer.play);
   },
   pause: () => {
     // stop the sound at once — that is what the button promised — then tell the server
-    audio.el.pause();
-    void guard("pause", async () => applyPlayer(await api.pause())).then((done) => {
+    audio.pauseElement();
+    void guard("pause", () => playerCall(() => api.pause(), localPlayer.pause)).then((done) => {
+      // refused by the server (offline it pauses locally instead): back to what it holds
       if (done === null) audio.sync(getState().player);
     });
   },
   stop: () => mediaCommands.pause(),
-  next: () => command("next", () => api.next()),
-  previous: () => command("previous", () => api.previous()),
+  next: () => command("next", () => api.next(), localPlayer.next),
+  previous: () => command("previous", () => api.previous(), localPlayer.previous),
   seekTo: (positionMs: number) => {
     const player = getState().player;
     if (!player?.track) return;
     const target = Math.round(Math.max(0, Math.min(positionMs, player.durationMs || positionMs)));
     audio.seekLocal(target);
-    command("seek", () => api.seek(target));
+    command("seek", () => api.seek(target), () => localPlayer.seek(target));
   },
   seekBy: (deltaMs: number) => {
     const player = getState().player;
@@ -339,7 +494,7 @@ document.addEventListener("click", (event) => {
   if (!target) return;
   const action = target.dataset.action as string;
   const id = target.dataset.id ? Number(target.dataset.id) : undefined;
-  const stopAnd = (fn: () => void | Promise<void>) => {
+  const stopAnd = (fn: () => unknown) => {
     event.stopPropagation();
     event.preventDefault();
     void guard(ACTION_LABELS[action] ?? action, fn);
@@ -365,11 +520,15 @@ document.addEventListener("click", (event) => {
 
     case "play-track":
       stopAnd(async () => {
-        if (findTrack(id as number)?.missing) {
+        const track = findTrack(id as number);
+        if (track?.missing) {
           toast(MISSING_MESSAGE, "error");
           return;
         }
-        applyPlayer(await api.play({ trackId: id as number }));
+        await playerCall(
+          () => api.play({ trackId: id as number }),
+          () => localPlayer.playTracks(track ? [track] : [], id as number, null),
+        );
       });
       break;
 
@@ -382,10 +541,15 @@ document.addEventListener("click", (event) => {
       stopAnd(async () => {
         // from Home's unfiltered list, or the server when the artist is beyond it
         let tracks = getState().home.tracks.filter((t) => t.artist === artist);
+        const offline = () => localPlayer.playTracks(tracks, null, `artist:${artist}`);
+        if (playsLocally()) {
+          offline();
+          return;
+        }
         if (tracks.length === 0) tracks = (await api.tracks({ q: artist, limit: 1000 })).tracks.filter((t) => t.artist === artist);
         const ids = playableIds(tracks);
         if (ids.length === 0) return;
-        applyPlayer(await api.play({ trackIds: ids, context: `artist:${artist}` }));
+        await playerCall(() => api.play({ trackIds: ids, context: `artist:${artist}` }), offline);
       });
       break;
     }
@@ -397,33 +561,48 @@ document.addEventListener("click", (event) => {
       stopAnd(async () => {
         let ids: number[] = [];
         let context = "library";
-        if (source === "playlist" && id !== undefined) {
-          const data = await api.playlist(id);
+        const fromPlaylist = source === "playlist" && id !== undefined;
+        // Home's "Play all" is the whole library; the Library view's is what it shows
+        const state = getState();
+        const listed = state.view === "home" ? state.home.tracks : state.library;
+        if (fromPlaylist) context = `playlist:${id}`;
+        // offline: the stored tracks of the same list, shuffled on the device if asked
+        const offline = () =>
+          localPlayer.playTracks(
+            fromPlaylist ? storedPlaylistTracks(id as number) : listed,
+            null,
+            context,
+            shouldShuffle || (getState().player?.shuffle ?? false),
+          );
+        if (playsLocally()) {
+          offline();
+          return;
+        }
+        if (fromPlaylist) {
+          const data = await api.playlist(id as number);
           ids = playableIds(data.tracks);
-          context = `playlist:${id}`;
         } else {
-          // Home's "Play all" is the whole library; the Library view's is what it shows
-          const state = getState();
-          ids = playableIds(state.view === "home" ? state.home.tracks : state.library);
+          ids = playableIds(listed);
         }
         if (ids.length === 0) {
           toast("Nothing to play", "error");
           return;
         }
         if (shouldShuffle && getState().player?.shuffle !== true) await api.shuffle(true);
-        applyPlayer(await api.play({ trackIds: ids, context }));
+        await playerCall(() => api.play({ trackIds: ids, context }), offline);
       });
       break;
     }
 
     case "queue-next":
-      stopAnd(async () => applyPlayer(await api.queueAdd(id as number, true)));
+      stopAnd(() => playerCall(() => api.queueAdd(id as number, true), localPlayer.needsServer));
       break;
 
     case "queue-add":
       stopAnd(async () => {
-        applyPlayer(await api.queueAdd(id as number, false));
-        toast("Added to the end of the queue", "ok");
+        if (await playerCall(() => api.queueAdd(id as number, false), localPlayer.needsServer)) {
+          toast("Added to the end of the queue", "ok");
+        }
       });
       break;
 
@@ -518,8 +697,10 @@ document.addEventListener("click", (event) => {
       });
       break;
 
+    // offline, each of these acts on this device (local-player.ts) — queue edits and shuffle
+    // need the server and say so
     case "toggle":
-      stopAnd(async () => applyPlayer(await api.toggle()));
+      stopAnd(() => playerCall(() => api.toggle(), localPlayer.toggle));
       break;
     case "listen-here":
       // the server is already playing; this only lets THIS device join in (no toggle)
@@ -527,31 +708,33 @@ document.addEventListener("click", (event) => {
       audio.listenHere();
       break;
     case "next":
-      stopAnd(async () => applyPlayer(await api.next()));
+      stopAnd(() => playerCall(() => api.next(), localPlayer.next));
       break;
     case "previous":
-      stopAnd(async () => applyPlayer(await api.previous()));
+      stopAnd(() => playerCall(() => api.previous(), localPlayer.previous));
       break;
     case "toggle-shuffle":
-      stopAnd(async () => applyPlayer(await api.shuffle(!(getState().player?.shuffle ?? false))));
+      stopAnd(() =>
+        playerCall(() => api.shuffle(!(getState().player?.shuffle ?? false)), localPlayer.needsServer),
+      );
       break;
     case "cycle-repeat": {
       const current = getState().player?.repeat ?? "off";
       const next = current === "off" ? "all" : current === "all" ? "one" : "off";
-      stopAnd(async () => applyPlayer(await api.repeat(next)));
+      stopAnd(() => playerCall(() => api.repeat(next), localPlayer.cycleRepeat));
       break;
     }
     case "toggle-mute": {
       const player = getState().player;
       // the muted flag travels on its own, so the level survives a mute/unmute round trip
-      stopAnd(async () => applyPlayer(await api.setMuted(!(player?.muted ?? false))));
+      stopAnd(() => playerCall(() => api.setMuted(!(player?.muted ?? false)), localPlayer.toggleMute));
       break;
     }
     case "toggle-queue":
       setState({ queueOpen: !getState().queueOpen });
       break;
     case "clear-queue":
-      stopAnd(async () => applyPlayer(await api.queueClear()));
+      stopAnd(() => playerCall(() => api.queueClear(), localPlayer.needsServer));
       break;
     case "jump-queue": {
       const index = Number(target.dataset.index);
@@ -568,14 +751,15 @@ document.addEventListener("click", (event) => {
           toast(MISSING_MESSAGE, "error");
           return;
         }
-        // rebuild the queue from this point so the skipped tracks are not replayed
+        // rebuild the queue from this point so the skipped tracks are not replayed (offline:
+        // only move to it — rebuilding the queue needs the server)
         const rest = ordered.slice(from).filter((item) => !item.track.missing).map((item) => item.track.id);
-        applyPlayer(await api.play({ trackIds: rest, context: player.context ?? null }));
+        await playerCall(() => api.play({ trackIds: rest, context: player.context ?? null }), () => localPlayer.jumpTo(index));
       });
       break;
     }
     case "remove-queue":
-      stopAnd(async () => applyPlayer(await api.queueRemove(Number(target.dataset.index))));
+      stopAnd(() => playerCall(() => api.queueRemove(Number(target.dataset.index)), localPlayer.needsServer));
       break;
 
     case "rename-playlist":
@@ -847,16 +1031,26 @@ document.addEventListener("click", (event) => {
 
     case "sign-out":
       closeModal();
+      // Only the server can end the session. Offline the account would come straight back
+      // from the cache, so say so instead of pretending.
+      if (!isReachable()) {
+        toast("Signing out needs the server — try again once it can be reached", "error");
+        break;
+      }
       void guard("sign-out", async () => {
         if (accountConfig().requireLogin) {
-          // back to the sign-in page: the music stops now, not after the round trip
+          // back to the sign-in page: the music stops now, not after the round trip; the
+          // device forgets the account there (returnToSignIn), before the reload
           audio.reset();
           signOutNotice = "Signed out";
           await signOut();
           await returnToSignIn();
           return;
         }
+        const leaving = deviceAccount;
         await signOut();
+        // the new guest account took over the device (switchAccount); the old one's snapshots go
+        if (leaving && leaving !== deviceAccount) await localDb.deleteSnapshots(leaving);
         toast("Signed out — this browser is a guest account again", "info");
       });
       break;
@@ -992,7 +1186,8 @@ async function runSearch(query: string): Promise<void> {
     const { results } = await api.search(query, 20);
     if (getState().searchQuery.trim() === query.trim()) setState({ searchResults: results });
   } catch (err) {
-    toast(`Search failed: ${(err as Error).message}`, "error");
+    // offline: the banner already says why nothing comes back
+    if (!isNetworkError(err)) toast(`Search failed: ${(err as Error).message}`, "error");
   } finally {
     setState({ searchLoading: false });
   }
@@ -1045,7 +1240,7 @@ function seekTo(positionMs: number): void {
   // move the local element at once; the server's answer then confirms it
   audio.seekLocal(target);
   updateProgress(target, player.durationMs);
-  command("seek", () => api.seek(target));
+  command("seek", () => api.seek(target), () => localPlayer.seek(target));
 }
 
 // seek release (change fires on mouseup / keyboard commit)
@@ -1119,38 +1314,41 @@ document.addEventListener("keydown", (event) => {
   }
 
   switch (event.key) {
+    // offline, the player keys drive the local transport (local-player.ts)
     case " ":
       event.preventDefault();
       audio.prime();
-      command("toggle", () => api.toggle());
+      command("toggle", () => api.toggle(), localPlayer.toggle);
       break;
     case "ArrowRight":
       event.preventDefault();
       audio.prime();
-      command("next", () => api.next());
+      command("next", () => api.next(), localPlayer.next);
       break;
     case "ArrowLeft":
       event.preventDefault();
       audio.prime();
-      command("previous", () => api.previous());
+      command("previous", () => api.previous(), localPlayer.previous);
       break;
     case "ArrowUp":
+    case "ArrowDown": {
       event.preventDefault();
-      command("volume", () => api.volume(Math.min(1, (getState().player?.volume ?? 0.8) + 0.05)));
+      // from a level set offline and not sent yet, if there is one
+      const level = audio.pendingVolumeLevel ?? getState().player?.volume ?? 0.8;
+      const volume = Math.max(0, Math.min(1, level + (event.key === "ArrowUp" ? 0.05 : -0.05)));
+      // offline the engine keeps it and sends it once the server answers
+      command("volume", () => api.volume(volume), () => audio.setVolume(volume));
       break;
-    case "ArrowDown":
-      event.preventDefault();
-      command("volume", () => api.volume(Math.max(0, (getState().player?.volume ?? 0.8) - 0.05)));
-      break;
+    }
     case "m":
-      command("mute", () => api.setMuted(!(getState().player?.muted ?? false)));
+      command("mute", () => api.setMuted(!(getState().player?.muted ?? false)), localPlayer.toggleMute);
       break;
     case "s":
       command("shuffle", () => api.shuffle(!(getState().player?.shuffle ?? false)));
       break;
     case "r": {
       const current = getState().player?.repeat ?? "off";
-      command("repeat", () => api.repeat(current === "off" ? "all" : current === "all" ? "one" : "off"));
+      command("repeat", () => api.repeat(current === "off" ? "all" : current === "all" ? "one" : "off"), localPlayer.cycleRepeat);
       break;
     }
     case "q":
@@ -1306,6 +1504,62 @@ async function signInGate(): Promise<void> {
   if (page) page.innerHTML = "";
 }
 
+const UNREACHABLE_NOTICE = "Can't reach the server — retrying…";
+/** How long the start waits for /api/me before going on as the account cached on this device. */
+const BOOT_GRACE_MS = 3000;
+
+/**
+ * Ask the server who we are, before anything else. True when it answered — or, offline, when
+ * refreshAccount() took the account it last confirmed from the cache; false when it answered
+ * with an error (a 401 for the server token, a broken server), which the sign-in page deals
+ * with. A NetworkError with nothing cached is no answer at all: the sign-in page comes up
+ * saying the server cannot be reached, and this waits for connectivity.ts to find it again
+ * and asks once more — the page then becomes the real sign-in page, or the app.
+ */
+async function identify(): Promise<boolean> {
+  let waiting = false;
+  for (;;) {
+    try {
+      await refreshAccountOrCached(BOOT_GRACE_MS);
+    } catch (err) {
+      if (!isNetworkError(err)) return false;
+      if (!waiting) {
+        waiting = true;
+        document.body.dataset.auth = "gate";
+        renderSignInPage("signin", gateNeedsToken, UNREACHABLE_NOTICE);
+      }
+      await serverReachable();
+      continue;
+    }
+    if (waiting) {
+      // whatever comes next draws its own page
+      document.body.dataset.auth = "pending";
+      const page = document.getElementById("gate");
+      if (page) page.innerHTML = "";
+    }
+    return true;
+  }
+}
+
+/** Resolves once connectivity.ts finds the server reachable (it probes with backoff meanwhile). */
+function serverReachable(): Promise<void> {
+  return new Promise((resolve) => {
+    const stop = onReachabilityChange((reachable) => {
+      if (!reachable) return;
+      stop();
+      resolve();
+    });
+    // marked reachable already (another request got through meanwhile): check it now
+    if (isReachable()) {
+      void probeNow().then((reachable) => {
+        if (!reachable) return;
+        stop();
+        resolve();
+      });
+    }
+  });
+}
+
 /**
  * Leave the app for the sign-in page — after signing out, or when the server says the session
  * is gone (signed out in another tab, expired). The music stops and the page reloads, so
@@ -1315,14 +1569,32 @@ async function signInGate(): Promise<void> {
 async function returnToSignIn(): Promise<void> {
   if (leavingForSignIn) return;
   leavingForSignIn = true;
-  // a 401 can race a sign-in made in another tab: only leave if we really are signed out
-  const still = await refreshAccount().catch(() => null);
+  // A 401 can race a sign-in made in another tab: only leave if we really are signed out —
+  // on the server's word. Offline refreshAccount() answers from the cache, or throws a
+  // NetworkError with none; neither is "signed out", and reloading into a sign-in page that
+  // cannot work offline would only lock the person out of their downloaded music.
+  let still: Account | null;
+  try {
+    still = await refreshAccount();
+  } catch (err) {
+    if (isNetworkError(err)) {
+      leavingForSignIn = false;
+      return;
+    }
+    still = null;
+  }
   if (still && !still.isAnonymous) {
     leavingForSignIn = false;
     return;
   }
   audio.reset();
   updateMediaSession(null, 0);
+  // signed out (here, in another tab, or expired): the device forgets the account before the
+  // reload — its snapshots, the cached /api/me, the offline sync. Downloaded audio stays.
+  const leaving = deviceAccount;
+  useDeviceAccount(null);
+  forgetCachedAccount();
+  if (leaving) await localDb.deleteSnapshots(leaving);
   try {
     sessionStorage.setItem(NOTICE_KEY, signOutNotice ?? "You were signed out — sign in again");
   } catch {
@@ -1341,9 +1613,36 @@ function takeSignInNotice(): string | null {
   }
 }
 
+/**
+ * Follow the server's reachability: `reachable` in the state (the offline banner draws from
+ * it), and when the server answers again, catch up on whatever changed meanwhile — the account
+ * (the session may have ended while we ran on the cached one), Home, history, playlists (and
+ * the open one), the library, downloads, the offline sync's plan, and the player. live.ts
+ * reopens its stream by itself on regain.
+ */
+function followConnectivity(): void {
+  setState({ reachable: isReachable() });
+  onReachabilityChange((reachable) => {
+    setState({ reachable });
+    if (!reachable) return;
+    void refreshAccount().catch(() => null);
+    void guard("home", refreshHome);
+    void guard("recent", refreshRecent);
+    void guard("playlists", refreshPlaylistData);
+    // the stream reopening right after needs no second look (checkForChangesElsewhere)
+    elsewhereCheckedAt = Date.now();
+    void guard("library", refreshLibrary);
+    void guard("downloads", refreshDownloads);
+    requestSync("reconnect");
+    void catchUpPlayer();
+  });
+}
+
 // ---------------------------------------------------------------- start
 
 void (async () => {
+  // first: everything below may find the server out of reach, and has to be able to say so
+  startConnectivity();
   registerServiceWorker();
 
   // A failed OAuth round trip comes back as ?error=… — surface it and clean the URL.
@@ -1356,11 +1655,10 @@ void (async () => {
   if (notice) toast(notice, "info");
 
   // Who are we, and does the server let anyone in without an account? (/api/me is public.)
-  // If it cannot even say, the sign-in page is the safe answer: nothing works signed out.
-  const known = await refreshAccount().then(
-    () => true,
-    () => false,
-  );
+  // Offline, the account it last confirmed comes from the cache; with none, identify() waits
+  // for the server. If it answers with an error, the sign-in page is the safe answer:
+  // nothing works signed out.
+  const known = await identify();
   if (!known || accountConfig().requireLogin) {
     if (!isSignedIn()) await signInGate();
   } else {
@@ -1390,11 +1688,30 @@ void (async () => {
     void switchAccount();
   });
 
+  // this account's snapshots and downloads, before anything is read: bootstrap draws from them
+  useDeviceAccount(currentAccount()?.id ?? null);
+  followConnectivity();
   const player = await bootstrap();
   accountId = currentAccount()?.id ?? null;
-  if (player) applyPlayer(player);
+  // the server's late answer to /api/me named another account than the cached one we started as
+  // (signed out altogether: returnToSignIn() is already on it)
+  if (accountId !== deviceAccount) {
+    if (!leavingForSignIn) void switchAccount();
+  } else if (player) {
+    applyPlayer(player);
+  }
   showConfigHint();
-  startLive(applyPlayer);
+  startLive({
+    state: applyPlayer,
+    clock: applyClock,
+    // frames were missed while the stream was down: the whole state, once — and whatever
+    // other devices changed meanwhile
+    reopened: () => {
+      void catchUpPlayer();
+      checkForChangesElsewhere();
+    },
+  });
+  followChangesElsewhere();
   startProgressLoop();
   void pollDownloads();
   startImportPolling();

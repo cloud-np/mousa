@@ -1,0 +1,413 @@
+/**
+ * The decisions behind the audio engine (audio.ts) and the local transport (local-player.ts),
+ * as pure functions: no DOM, no network, no timers. The engine's event handlers stay about
+ * wiring, and the rules themselves are unit-tested (server/test/audio-policy.test.ts).
+ */
+import type { PlayerState, QueueItem, Track } from "./api.ts";
+import { pickAdjacent } from "./play-order.ts";
+
+/** Below this the element and the server clock agree well enough: no seek. */
+export const DRIFT_TOLERANCE_MS = 1500;
+/** A playing device this far from the server clock tells the server where it is (PUT /sync). */
+export const REPORT_DRIFT_MS = 2500;
+/** At most one such report per this long, when only heartbeats disagree. */
+export const REPORT_EVERY_MS = 15_000;
+/**
+ * A track the server says is less than this far in counts as starting fresh: it plays from
+ * its first note, whatever the clock says by the time its bytes arrived.
+ */
+export const FRESH_START_MS = 5000;
+/** "Previous" further in than this restarts the track instead (as the server's previous). */
+export const RESTART_THRESHOLD_MS = 3000;
+
+// HTMLMediaElement.readyState values, without needing the DOM here
+const HAVE_FUTURE_DATA = 3;
+// MediaError codes
+const MEDIA_ERR_ABORTED = 1;
+const MEDIA_ERR_NETWORK = 2;
+const MEDIA_ERR_DECODE = 3;
+const MEDIA_ERR_SRC_NOT_SUPPORTED = 4;
+
+/** Whether a queue item can play here: its file exists, and the device has it or can stream it. */
+export function canPlayItem(item: QueueItem, cached: boolean, reachable: boolean): boolean {
+  return !item.track.missing && (cached || reachable);
+}
+
+/**
+ * A frame from before a track the engine moved on to by itself, which the server has not
+ * confirmed yet. `updatedAt` grows with every real change, so a frame no newer than the state
+ * the engine moved on from describes the past — unless it is the engine's own (built locally
+ * with that same updatedAt), which shows the item playing now. Anything newer is the
+ * server's answer, to us or to someone else, and wins — except one that shows an item the
+ * engine has already passed in a chain of local moves (`passed`): that is the server catching
+ * up with an earlier step (B failed before the server had taken "A → B"), and following it
+ * would load the broken B again on top of the C the engine has moved on to since.
+ */
+export function isStaleFrame(
+  frame: { track: { id: number } | null; queueIndex: number; updatedAt?: number },
+  advance: { fromUpdatedAt: number; passed?: ReadonlyArray<{ trackId: number; queueIndex: number }> } | null,
+  current: { trackId: number | null; queueIndex: number } | null,
+): boolean {
+  if (!advance) return false;
+  const shows = (item: { trackId: number | null; queueIndex: number }) =>
+    (frame.track?.id ?? null) === item.trackId && frame.queueIndex === item.queueIndex;
+  const own = current !== null && shows(current);
+  const updatedAt = typeof frame.updatedAt === "number" ? frame.updatedAt : 0;
+  if (updatedAt > advance.fromUpdatedAt) return !own && (advance.passed ?? []).some(shows);
+  return !own;
+}
+
+/** Where a state says playback is: the item, play/pause, and the position. */
+export interface PlaybackPoint {
+  trackId: number | null;
+  queueIndex: number;
+  isPlaying: boolean;
+  positionMs: number;
+}
+
+/** How long after a PUT /sync its echo (the server's answer, or the frame it broadcasts) is expected. */
+export const OWN_REPORT_ECHO_MS = 10_000;
+
+/**
+ * Whether a new state is the echo of this device's own PUT /sync: the item and play state it
+ * sent, at the position it sent — or up to the time since further on, the server's clock
+ * having run from the moment it took the report. On a slow link the element is ahead of that
+ * echo by the round trip, and following it would seek this device back over its own report.
+ */
+export function isOwnReportEcho(next: PlaybackPoint, sent: (PlaybackPoint & { sinceMs: number }) | null): boolean {
+  if (!sent || sent.sinceMs > OWN_REPORT_ECHO_MS) return false;
+  if (next.trackId !== sent.trackId || next.queueIndex !== sent.queueIndex || next.isPlaying !== sent.isPlaying) return false;
+  const ahead = next.positionMs - sent.positionMs;
+  return ahead >= -DRIFT_TOLERANCE_MS && ahead <= (sent.isPlaying ? sent.sinceMs : 0) + DRIFT_TOLERANCE_MS;
+}
+
+/**
+ * Whether a new state (a new updatedAt) moved playback: another track, play/pause, or a clock
+ * that jumped — its position is not where the clock held so far has got to by now (someone
+ * seeked, or started an item over). Anything else changed beside playback (volume, mute,
+ * repeat, shuffle, the queue around the current item) and the server's clock simply ran on: no
+ * reason to seek. The queue index alone is not compared: queue indices are positions, and
+ * removing an item before the current one renumbers it while the same track plays on.
+ * `previous.positionMs` is the held clock extrapolated to now; null when nothing was held.
+ */
+export function playbackMoved(previous: PlaybackPoint | null, next: PlaybackPoint): boolean {
+  if (!previous) return true;
+  if (previous.trackId !== next.trackId || previous.isPlaying !== next.isPlaying) return true;
+  return Math.abs(next.positionMs - previous.positionMs) > DRIFT_TOLERANCE_MS;
+}
+
+export type DriftAction = "follow" | "report" | "none";
+
+/**
+ * What to do when a state arrives and the element is not where the server clock says.
+ *
+ * - `follow`: seek the element to the server's position.
+ * - `report`: tell the server where the element is (PUT /sync) — the audible device is the
+ *   truth, and seeking a playing element throws its buffer away (more stalling).
+ * - `none`.
+ *
+ * A NEW updatedAt that moved playback (a seek, play, next — by anyone; see playbackMoved) is
+ * followed, unless it only confirms the item the engine already started by itself. A new
+ * updatedAt that changed only something else (a volume, the queue), or is this device's own
+ * report coming back, is treated as what the SAME updatedAt is — a heartbeat: never seek a
+ * playing element for one. Paused, the element simply follows the clock.
+ */
+export function driftAction(input: {
+  /** the state's updatedAt differs from the last one applied */
+  newUpdate: boolean;
+  /** that new state moved playback (playbackMoved), and is not the echo of our own report */
+  moved: boolean;
+  /** it is the server confirming the item the engine moved on to by itself */
+  confirmsAdvance: boolean;
+  /** the element is playing (or trying to: not paused) */
+  elementPlaying: boolean;
+  readyState: number;
+  /** element position minus server position; null while the element knows no position yet */
+  driftMs: number | null;
+  /** since the last position report */
+  sinceReportMs: number;
+}): DriftAction {
+  const off = input.driftMs === null ? null : Math.abs(input.driftMs);
+  if (!input.elementPlaying || (input.newUpdate && input.moved && !input.confirmsAdvance)) {
+    return off === null || off > DRIFT_TOLERANCE_MS ? "follow" : "none";
+  }
+  if (off === null || off <= REPORT_DRIFT_MS) return "none";
+  // still buffering: the position means nothing yet (the stall watchdog deals with a stuck one)
+  if (input.readyState < HAVE_FUTURE_DATA) return "none";
+  if (input.confirmsAdvance) return "report";
+  return input.sinceReportMs >= REPORT_EVERY_MS ? "report" : "none";
+}
+
+/**
+ * Where to seek once a new source knows its duration, or null to stay at its start.
+ * `resumeAtMs` is an explicit position (a reload after a stall or an error, where the music
+ * stopped). A fresh start never seeks forward: the clock ran on while the bytes were in
+ * flight, and following it clipped every intro by however long loading took.
+ */
+export function metadataSeekTarget(input: { expectedMs: number; freshStart: boolean; resumeAtMs: number | null }): number | null {
+  if (input.resumeAtMs !== null) return input.resumeAtMs > 0 ? input.resumeAtMs : null;
+  if (input.freshStart) return null;
+  return input.expectedMs > DRIFT_TOLERANCE_MS / 3 ? input.expectedMs : null;
+}
+
+/** Whether a track loaded with the server clock at `positionMs` starts fresh (see FRESH_START_MS). */
+export function isFreshStart(positionMs: number): boolean {
+  return positionMs < FRESH_START_MS;
+}
+
+/**
+ * The element has made no sound for a while although it should. `reload` loads the same track
+ * again where it stopped (from the device's copy when there is one); `skip` moves on.
+ */
+export function stallAction(input: {
+  reachable: boolean;
+  /** the element plays the device's own copy */
+  localSource: boolean;
+  /** the device has a ready copy of this track */
+  localCopy: boolean;
+  /** stalls on this track so far, this one included */
+  stalls: number;
+}): "reload" | "skip" {
+  // streaming a track the device holds: switch to the copy (instant, and needs no server)
+  if (!input.localSource && input.localCopy) return "reload";
+  if (!input.reachable) return "skip";
+  return input.stalls <= 1 ? "reload" : "skip";
+}
+
+/**
+ * The element reported an error. `stream`: load the server's stream instead (the device's
+ * copy is bad); `local`: load the device's copy instead; `skip`: move on at once; `probe`: ask
+ * the server what is wrong first (a blip is retried, a file that is gone is skipped);
+ * `ignore`: nothing failed (a newer load aborted the old one). `evict` drops a stored copy
+ * that does not decode, so it is downloaded again.
+ */
+export function errorAction(input: {
+  code: number;
+  localSource: boolean;
+  localCopy: boolean;
+  reachable: boolean;
+}): { action: "ignore" | "stream" | "local" | "skip" | "probe"; evict: boolean } {
+  if (input.code === MEDIA_ERR_ABORTED) return { action: "ignore", evict: false };
+  if (input.localSource) {
+    const evict = input.code === MEDIA_ERR_DECODE || input.code === MEDIA_ERR_SRC_NOT_SUPPORTED;
+    return { action: input.reachable ? "stream" : "skip", evict };
+  }
+  // the stream failed but the device holds the file: play that instead
+  if (input.localCopy) return { action: "local", evict: false };
+  if (!input.reachable) return { action: "skip", evict: false };
+  return { action: "probe", evict: false };
+}
+
+/** Whether an error says the connection failed (as opposed to the file itself). */
+export function isNetworkMediaError(code: number): boolean {
+  return code === MEDIA_ERR_NETWORK;
+}
+
+/**
+ * How to tell the server about an item the engine moved on to by itself. PUT /finished is
+ * the natural end — the server then picks what follows, which is what we picked if we chose
+ * as it would (the first non-missing item after the current one). Anything else — a skip
+ * past a broken or not-downloaded track, an advance on top of one the server has not heard
+ * of yet — is stated outright with PUT /sync.
+ */
+export function advanceReport(input: {
+  reason: "ended" | "skip";
+  /** an earlier local advance is still unconfirmed: the server is not on the item we left */
+  chained: boolean;
+  chosenIndex: number;
+  /** what the server would pick next (queue index), or null if nothing */
+  serverPickIndex: number | null;
+}): "finished" | "sync" {
+  if (input.reason === "ended" && !input.chained && input.serverPickIndex === input.chosenIndex) return "finished";
+  return "sync";
+}
+
+/**
+ * Where the engine goes on by itself from the current item: the next one `playable` accepts in
+ * play order (round again with repeat all). A track that ended may come round again (a
+ * one-track queue on repeat all plays it once more). One that failed (`skip`) never does — no
+ * item holding the same file is taken, so with nothing else playable there is nowhere to go
+ * (null), where pickAdjacent alone would hand back the broken track and the engine would try
+ * it again forever, silently.
+ */
+export function advanceTarget(
+  state: PlayerState,
+  reason: "ended" | "skip",
+  playable: (item: QueueItem) => boolean,
+): { item: QueueItem; orderIndex: number } | null {
+  const failed = reason === "skip" ? (state.track?.id ?? null) : null;
+  return pickAdjacent(state, failed === null ? playable : (item) => item.track.id !== failed && playable(item));
+}
+
+/** The state with another queue item current, from its start. Same updatedAt: a local state. */
+export function withCurrentItem(state: PlayerState, item: QueueItem, orderIndex: number, now: number, isPlaying = true): PlayerState {
+  return {
+    ...state,
+    track: item.track,
+    queueIndex: item.index,
+    playOrderIndex: orderIndex,
+    positionMs: 0,
+    positionUpdatedAt: now,
+    durationMs: item.track.durationMs,
+    isPlaying,
+  };
+}
+
+/** The state at another position (and play/pause), same item. */
+export function withPosition(state: PlayerState, positionMs: number, isPlaying: boolean, now: number): PlayerState {
+  const durationMs = state.durationMs;
+  const clamped = Math.max(0, durationMs > 0 ? Math.min(positionMs, durationMs) : positionMs);
+  return { ...state, positionMs: Math.round(clamped), positionUpdatedAt: now, isPlaying };
+}
+
+/**
+ * The state at another volume, as the server sets one (PUT /volume): a level of 0 mutes, any
+ * other unmutes. Mute is its own flag after that — later commands leave it alone.
+ */
+export function withVolume(state: PlayerState, volume: number): PlayerState {
+  const level = Math.max(0, Math.min(1, volume));
+  return { ...state, volume: level, muted: level === 0 };
+}
+
+/**
+ * Whether the element is muted: the state's mute flag, or a level of 0. A level set here that
+ * the server has not taken yet changes the level, never the flag — muting (on this device or
+ * any other) holds until a state says otherwise.
+ */
+export function isMuted(muted: boolean, level: number): boolean {
+  return muted || level === 0;
+}
+
+type Settings = Pick<PlayerState, "volume" | "muted" | "repeat">;
+
+/**
+ * Coming back online: which settings this device changed while it played on its own, to send
+ * to the server — only those that differ from the last state the server gave it (`before`), so
+ * a volume someone else set meanwhile is not undone by a device that never touched it.
+ *
+ * Volume goes first and mute after (`mute`: send this device's flag if the server's then
+ * differs): PUT /volume unmutes, so "volume, then mute" offline must reach the server in that
+ * order, or the mute is lost. A volume set here settles the mute too (it unmuted here, as it
+ * does on the server). A null `before` (no server state known) sends whatever differs.
+ */
+export function settingsToPush(input: { local: Settings; before: Settings | null; server: Settings }): {
+  volume: number | null;
+  repeat: Settings["repeat"] | null;
+  mute: boolean;
+} {
+  const { local, before, server } = input;
+  const differs = (a: number, b: number) => Math.abs(a - b) >= 0.005;
+  const volumeChanged = !before || differs(local.volume, before.volume);
+  return {
+    volume: volumeChanged && differs(local.volume, server.volume) ? local.volume : null,
+    repeat: (!before || local.repeat !== before.repeat) && local.repeat !== server.repeat ? local.repeat : null,
+    mute: !before || local.muted !== before.muted || volumeChanged,
+  };
+}
+
+/** What "next" / "previous" lands on locally: an item, a restart of this one, or nothing. */
+export function localStep(
+  state: PlayerState,
+  step: 1 | -1,
+  positionMs: number,
+  playable: (item: QueueItem) => boolean,
+): { kind: "item"; item: QueueItem; orderIndex: number } | { kind: "restart" } | { kind: "none" } {
+  if (step === -1 && state.track && positionMs > RESTART_THRESHOLD_MS) return { kind: "restart" };
+  const pick = pickAdjacent(state, playable, { step });
+  if (pick) return { kind: "item", item: pick.item, orderIndex: pick.orderIndex };
+  return step === -1 && state.track ? { kind: "restart" } : { kind: "none" };
+}
+
+/** A random order of 0..n-1 with `start` first (a fresh shuffle starting at the chosen track). */
+export function shuffledOrder(n: number, start: number, random: () => number): number[] {
+  const rest: number[] = [];
+  for (let i = 0; i < n; i++) if (i !== start) rest.push(i);
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(random() * (i + 1));
+    [rest[i], rest[j]] = [rest[j] as number, rest[i] as number];
+  }
+  return start >= 0 && start < n ? [start, ...rest] : rest;
+}
+
+/**
+ * A queue built on the device (offline "play from here"): the tracks in list order, the
+ * chosen one current, in a session of its own so the server never mistakes it for its queue.
+ * Volume, mute and repeat carry over from the state held; `updatedAt` too, so applyPlayer
+ * takes it. Null when there is nothing to play.
+ */
+export function buildLocalQueue(input: {
+  base: PlayerState | null;
+  tracks: Track[];
+  startTrackId: number | null;
+  context: string | null;
+  shuffle: boolean;
+  sessionId: string;
+  now: number;
+  random: () => number;
+}): PlayerState | null {
+  const { base, tracks } = input;
+  if (tracks.length === 0) return null;
+  let start = input.startTrackId === null ? -1 : tracks.findIndex((t) => t.id === input.startTrackId);
+  if (start < 0) start = input.shuffle ? Math.floor(input.random() * tracks.length) : 0;
+  const queue = tracks.map((track, index) => ({ index, track }));
+  const playOrder = input.shuffle ? shuffledOrder(tracks.length, start, input.random) : queue.map((item) => item.index);
+  const track = tracks[start] as Track;
+  return {
+    track,
+    isPlaying: true,
+    positionMs: 0,
+    positionUpdatedAt: input.now,
+    durationMs: track.durationMs,
+    volume: base?.volume ?? 1,
+    muted: base?.muted ?? false,
+    shuffle: input.shuffle,
+    repeat: base?.repeat ?? "off",
+    context: input.context,
+    queue,
+    queueIndex: start,
+    playOrder,
+    playOrderIndex: playOrder.indexOf(start),
+    updatedAt: base?.updatedAt ?? 0,
+    sessionId: input.sessionId,
+  };
+}
+
+/** Sessions the device made up offline: the server has never seen them. */
+export function isLocalSession(sessionId: string | null | undefined): boolean {
+  return typeof sessionId === "string" && sessionId.startsWith("local-");
+}
+
+/**
+ * Coming back online: how to hand the device's playback back to the server.
+ *
+ * - `adopt`: take the server's state (nothing happened here, or this device is paused and
+ *   has no claim on what plays).
+ * - `sync`: PUT /sync the item and position (same queue as the server's).
+ * - `replay`: the device plays a queue the server does not have (made up offline, or the
+ *   server's was replaced meanwhile): PUT /play it, then seek.
+ * - `pause`: PUT /pause, then take the server's (paused) state.
+ *
+ * A paused device still pushes its pause when the server's clock simply ran on, with nobody
+ * listening: otherwise a pause made on the lock screen offline would turn into music the
+ * moment the connection came back. On the server's own queue that is `sync` (item, position,
+ * paused). Paused on a queue made up offline, the server is paused (`pause`) when it still
+ * plays the session this device left (`leftSessionId`: the server's session it last knew of
+ * when it went its own way; unknown — or one of its own made up offline, restored from a
+ * snapshot — counts as that) — a queue someone else started meanwhile is theirs to hear.
+ */
+export function reconcilePlan(input: {
+  dirty: boolean;
+  local: PlayerState | null;
+  server: PlayerState;
+  leftSessionId?: string | null;
+}): "adopt" | "sync" | "replay" | "pause" {
+  const { local, server } = input;
+  if (!input.dirty || !local?.track) return "adopt";
+  const sameSession = !isLocalSession(local.sessionId) && local.sessionId === server.sessionId;
+  if (local.isPlaying) return sameSession ? "sync" : "replay";
+  if (!server.isPlaying) return "adopt";
+  if (sameSession) return "sync";
+  const left = input.leftSessionId ?? null;
+  const leftKnown = left !== null && !isLocalSession(left);
+  return isLocalSession(local.sessionId) && (!leftKnown || left === server.sessionId) ? "pause" : "adopt";
+}

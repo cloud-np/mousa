@@ -30,6 +30,7 @@ import {
   listPlaylists,
   removeTrackFromPlaylist,
   reorderPlaylist,
+  syncManifest,
   updatePlaylist,
 } from "./playlists.ts";
 import {
@@ -347,23 +348,41 @@ function mimeForRange(trackMime: string): string {
   return trackMime || "audio/mp4";
 }
 
+/**
+ * The file's size and its validators. The mtime is part of the ETag because Lidarr upgrades
+ * and retags files in place — same track id, maybe even the same size, different bytes — and a
+ * device resuming a cached partial download of the old file must not get the new one spliced on.
+ */
+function audioFileInfo(track: { id: number; filePath: string }): { size: number; etag: string; lastModified: string } {
+  const stat = statSync(track.filePath);
+  return {
+    size: stat.size,
+    etag: `"${track.id}-${stat.size}-${Math.trunc(stat.mtimeMs)}"`,
+    lastModified: new Date(stat.mtimeMs).toUTCString(),
+  };
+}
+
 /** Audio bytes with full HTTP Range support — required for seeking on every client. */
 on("GET", "/api/tracks/:id/stream", ({ req, params }) => {
   const track = getTrack(Number(params.id));
   if (!track) fail(404, "not_found", "track not found");
   if (!existsSync(track.filePath)) fail(410, "file_missing", "audio file is missing from disk");
 
-  const size = statSync(track.filePath).size;
+  const { size, etag, lastModified } = audioFileInfo(track);
   const file = Bun.file(track.filePath);
   const type = mimeForRange(track.mime);
   const baseHeaders: Record<string, string> = {
     "Content-Type": type,
     "Accept-Ranges": "bytes",
     "Cache-Control": "private, max-age=3600",
-    ETag: `"${track.id}-${size}"`,
+    ETag: etag,
+    "Last-Modified": lastModified,
   };
 
-  const range = req.headers.get("range");
+  // If-Range: resume only the file the client already holds part of. Any other validator
+  // (an older ETag, or a date) means the file changed, so the whole new file goes back.
+  const ifRange = req.headers.get("if-range");
+  const range = ifRange !== null && ifRange.trim() !== etag ? null : req.headers.get("range");
   if (range) {
     const match = range.match(/bytes=(\d*)-(\d*)/);
     if (match) {
@@ -404,13 +423,15 @@ on("HEAD", "/api/tracks/:id/stream", ({ params }) => {
   const track = getTrack(Number(params.id));
   if (!track) fail(404, "not_found", "track not found");
   if (!existsSync(track.filePath)) fail(410, "file_missing", "audio file is missing from disk");
-  const size = statSync(track.filePath).size;
+  const { size, etag, lastModified } = audioFileInfo(track);
   return new Response(null, {
     status: 200,
     headers: {
       "Content-Type": mimeForRange(track.mime),
       "Accept-Ranges": "bytes",
       "Content-Length": String(size),
+      ETag: etag,
+      "Last-Modified": lastModified,
     },
   });
 });
@@ -611,6 +632,19 @@ on("PUT", "/api/playlists/:id/order", async ({ req, params, userId }) => {
   const ordered = (body.trackIds as unknown[]).map((v) => asInt(v, "trackIds[]"));
   if (!reorderPlaylist(userId, Number(params.id), ordered)) fail(404, "not_found", "playlist not found");
   return json({ ok: true });
+});
+
+// ---------------------------------------------------------------- offline sync
+
+/**
+ * What a device downloads to play this account's music without the server: every playlist
+ * (track ids in order) and each track they hold, once, in one answer instead of a request
+ * per playlist. `?library=1` adds the whole library.
+ */
+on("GET", "/api/sync/manifest", ({ url, userId }) => {
+  const library = url.searchParams.get("library");
+  const includeLibrary = library !== null && !["0", "false", "no"].includes(library.toLowerCase());
+  return json(syncManifest(userId, includeLibrary));
 });
 
 // ---------------------------------------------------------------- spotify import
@@ -1073,10 +1107,21 @@ on("GET", "/api/spotify/playlists", async ({ url, userId }) => {
 
 on("GET", "/api/player", ({ userId }) => json(player.getState(userId)));
 
+/**
+ * How often an open event stream gets a `ping` event. A real event rather than an SSE comment,
+ * because EventSource hides comments from JavaScript: a client that hears nothing for a few
+ * pings knows the stream died (a phone switching networks often leaves it open but silent).
+ */
+const SSE_PING_MS = 15_000;
+
+/**
+ * The player's event stream: `state` with the full PlayerState on open and on every change,
+ * `clock` (the position heartbeat, no queue) while playing, and `ping` to show it is alive.
+ */
 on("GET", "/api/player/events", ({ req, userId }) => {
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | null = null;
-  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let ping: ReturnType<typeof setInterval> | null = null;
   let closed = false;
   let close: () => void = () => {};
 
@@ -1088,8 +1133,8 @@ on("GET", "/api/player/events", ({ req, userId }) => {
         closed = true;
         unsubscribe?.();
         unsubscribe = null;
-        if (heartbeat) clearInterval(heartbeat);
-        heartbeat = null;
+        if (ping) clearInterval(ping);
+        ping = null;
         try {
           controller.close();
         } catch {
@@ -1104,10 +1149,12 @@ on("GET", "/api/player/events", ({ req, userId }) => {
           close(); // client went away
         }
       };
-      const send = (state: unknown) => write(`event: state\ndata: ${JSON.stringify(state)}\n\n`);
-      send(player.getState(userId));
+      const event = (name: string, data: unknown) => write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+      const send = (frame: player.PlayerFrame) =>
+        frame.kind === "clock" ? event("clock", frame.clock) : event("state", frame.state);
+      send({ kind: "state", state: player.getState(userId) });
       unsubscribe = player.subscribe(userId, send);
-      heartbeat = setInterval(() => write(": keep-alive\n\n"), 15_000);
+      ping = setInterval(() => event("ping", { t: Date.now() }), SSE_PING_MS);
       if (req.signal.aborted) close();
       else req.signal.addEventListener("abort", () => close(), { once: true });
     },
@@ -1157,6 +1204,41 @@ on("PUT", "/api/player/previous", ({ userId }) => json(player.previous(userId)))
 on("PUT", "/api/player/finished", async ({ req, userId }) => {
   const body = await readJson(req);
   return json(player.finished(userId, asInt(body.trackId, "trackId"), asInt(body.queueIndex, "queueIndex")));
+});
+
+/** A JSON integer of at least `min`. Unlike asInt, a fraction or a numeric string is refused, not truncated. */
+function integerField(value: unknown, field: string, min: number): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
+    fail(400, "invalid_field", `${field} must be an integer of at least ${min}`);
+  }
+  return value;
+}
+
+/**
+ * A device reports where its audio is: re-anchoring the server clock to what is audible,
+ * confirming an advance it made by itself, or handing back what it played offline. 409
+ * `session_changed` / `queue_changed` / `track_unavailable` mean the queue moved on
+ * elsewhere, and the device should take the server's state (GET /api/player).
+ */
+on("PUT", "/api/player/sync", async ({ req, userId }) => {
+  const body = await readJson(req);
+  if (typeof body.sessionId !== "string" || !body.sessionId) {
+    fail(400, "invalid_field", "sessionId must be a non-empty string");
+  }
+  const positionMs = body.positionMs;
+  if (typeof positionMs !== "number" || !Number.isFinite(positionMs) || positionMs < 0) {
+    fail(400, "invalid_field", "positionMs must be a number of at least 0");
+  }
+  if (typeof body.isPlaying !== "boolean") fail(400, "invalid_field", "isPlaying must be a boolean");
+  return json(
+    player.sync(userId, {
+      sessionId: body.sessionId,
+      trackId: integerField(body.trackId, "trackId", 1),
+      queueIndex: integerField(body.queueIndex, "queueIndex", 0),
+      positionMs,
+      isPlaying: body.isPlaying,
+    }),
+  );
 });
 
 on("PUT", "/api/player/volume", async ({ req, userId }) => {

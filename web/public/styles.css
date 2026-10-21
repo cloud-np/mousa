@@ -2117,3 +2117,212 @@ body[data-auth="gate"] .gate {
     padding: 7px 4px;
   }
 }
+
+/* ---------------------------------------------------------------- offline (this device)
+   offline-ui.ts: the strip shown while the server is out of reach, the marks on tracks
+   stored on this device, and the "Offline on this device" panel in the account dialog. */
+
+/* In the page's flow above everything else, so it covers nothing: the app (and the queue
+   drawer) shrink by its measured height, --net-h. It takes the iOS status-bar inset over
+   from the app while it shows, as the banner does. */
+.netbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: max(7px, var(--safe-top)) max(16px, var(--safe-right)) 7px max(16px, var(--safe-left));
+  background: var(--bg-soft);
+  border-bottom: 1px solid var(--line);
+  color: var(--text-dim);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+.netbar svg {
+  width: 16px;
+  height: 16px;
+  fill: var(--warn);
+  flex: none;
+}
+.netbar strong {
+  color: var(--text);
+  font-weight: 600;
+}
+.netbar:not(.hidden) ~ .shell {
+  padding-top: 0;
+  height: calc(100vh - var(--pb-h) - var(--net-h, 34px));
+  height: calc(100dvh - var(--pb-h) - var(--net-h, 34px));
+}
+.netbar:not(.hidden) + .banner {
+  padding-top: 10px;
+}
+.netbar:not(.hidden) ~ .drawer {
+  top: var(--net-h, 34px);
+}
+body[data-auth="pending"] .netbar,
+body[data-auth="gate"] .netbar {
+  display: none;
+}
+
+/* Stored on this device: a small mark before the artist (Material's offline_pin). The
+   classes are toggled in place, so the rows' markup does not depend on the store. */
+.track-row.cached .t-artist::before,
+.card.cached .card-sub::before,
+.queue-row.cached .col-main > .small::before,
+.pb-left.cached .pb-artist::before {
+  --offline-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12,2C6.5,2,2,6.5,2,12s4.5,10,10,10s10-4.5,10-10S17.5,2,12,2z M17,18H7v-2h10V18z M10.3,14L7,10.7l1.4-1.4l1.9,1.9 l5.3-5.3L17,7.3L10.3,14z'/%3E%3C/svg%3E");
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  background: var(--accent);
+  -webkit-mask: var(--offline-mark) center / contain no-repeat;
+  mask: var(--offline-mark) center / contain no-repeat;
+}
+
+/* The server is out of reach and this one is not stored here: listed, but it cannot play. */
+.track-row.unavailable,
+.queue-row.unavailable,
+.card.unavailable {
+  opacity: 0.45;
+}
+.track-row.unavailable .t-title::after {
+  content: " · not on this device";
+  color: var(--text-dim);
+  font-weight: 400;
+  font-size: 12px;
+}
+
+/* Search, Import and the server's Downloads while the server is out of reach */
+.offline-empty svg {
+  width: 36px;
+  height: 36px;
+  fill: var(--text-dim);
+  margin-bottom: 6px;
+}
+
+/* The account dialog's panel */
+.offline-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.offline-panel h3 {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  font-size: 13px;
+}
+.offline-panel h3 svg {
+  width: 15px;
+  height: 15px;
+  fill: var(--accent);
+  flex: none;
+}
+.offline-panel p {
+  margin: 0;
+}
+.offline-summary {
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.offline-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  margin-top: 2px;
+}
+.offline-current:empty {
+  display: none;
+}
+.offline-current-head {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.offline-current .progress {
+  margin: 6px 0 4px;
+}
+.offline-bytes {
+  font-variant-numeric: tabular-nums;
+}
+.switch-list {
+  display: flex;
+  flex-direction: column;
+}
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 2px;
+  text-align: left;
+}
+.switch-row + .switch-row {
+  border-top: 1px solid var(--line);
+}
+.switch-row:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.switch-row:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+.switch-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.35;
+}
+.switch {
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: #3a3a42;
+  transition: background 0.15s;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.15s;
+}
+.switch-row[aria-checked="true"] .switch {
+  background: var(--accent);
+}
+.switch-row[aria-checked="true"] .switch::after {
+  transform: translateX(16px);
+}
+.btn.wrap {
+  white-space: normal;
+}
+.offline-panel .btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.offline-confirm {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  border: 1px solid #3a2224;
+  background: #241112;
+}

@@ -26,7 +26,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 
 | Requested | How it works |
 | --- | --- |
-| Music controls | Play/pause, next/previous, seek. Every transport action is a server call, so all clients agree. |
+| Music controls | Play/pause, next/previous, seek. Every transport action is a server call, so all clients agree — except with the server out of reach, when the device drives playback itself and hands it back on reconnect (see [Offline](#offline-downloads-on-each-device)). |
 | Volume adjustment | App-level volume lives in the shared player state; every client applies it and changing it on one moves the others. |
 | Playlist creation | Create, rename, delete, add/remove tracks, drag to reorder. |
 | Random play | Shuffle builds a stable permutation per session (seeded by session id), so going back doesn't re-shuffle. |
@@ -37,6 +37,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | Lidarr library | Lidarr's root folder is scanned **read-only** alongside mousa's own downloads; a Lidarr webhook triggers a rescan after every import, upgrade or rename. |
 | Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. |
 | Phone and car | Installable PWA over HTTPS. The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
+| Offline | Each device downloads the account's playlists (and the next songs in the queue first) in the background and plays them from its own storage — no request, no gap between tracks. With the server unreachable the app still opens and plays what is downloaded, skipping the rest. |
 
 ## Requirements
 
@@ -517,8 +518,30 @@ only. It doesn't touch the shared player, so nothing pauses anywhere else.
 **In the car (CarPlay):** start playback in mousa on the iPhone. CarPlay's *Now Playing*
 screen then shows the track and controls it — play/pause, next/previous — exactly like the
 lock screen, Control Center and Bluetooth or steering-wheel buttons, because mousa publishes
-its state through the browser's Media Session. Keep Tailscale connected on the phone, or the
-stream stops.
+its state through the browser's Media Session. Songs downloaded on the phone keep playing
+with Tailscale off (see below); anything else needs the connection.
+
+### Offline: downloads on each device
+
+Every device keeps its own copy of the account's music, so the phone and the PC end up with
+the same songs without anyone pressing "download":
+
+- **What is downloaded**, in this order: the next couple of songs in the queue (so the next
+  track starts instantly, from the device), the current one, the next ~25 in the queue, then
+  every song in the account's playlists. *Also download the whole library* adds the rest.
+  It runs in the background while the app is open, one file at a time, and picks up playlist
+  changes made on other devices.
+- **Where:** the browser's own storage (IndexedDB) for that installed app — on iPhone the
+  Home Screen app's storage, separate from Safari's. *Account → Offline on this device* shows
+  what is stored, the download in progress and the space left, and has switches for
+  automatic downloads, the whole library and pausing, plus *Keep downloads* (asks the browser
+  not to clear them) and *Remove all downloads*.
+- **Offline:** when the server can't be reached (Tailscale off, the container restarting) a
+  strip says so, the app opens from its last snapshot, and play/pause/next/previous work on
+  the device, skipping songs that aren't downloaded. When the server answers again the
+  device hands back what it played (track and position) and the server drives again.
+  Search, imports and the server's Downloads view need the server.
+- Songs no longer in any playlist or the queue are removed from a device after three days.
 
 Browsing the library or playlists **on the car screen** would need a native CarPlay app,
 which mousa does not provide: pick the music on the phone.

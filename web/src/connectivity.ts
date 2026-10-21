@@ -1,0 +1,114 @@
+/**
+ * Is the mousa server reachable right now?
+ *
+ * One flag for the whole client. `navigator.onLine` is not enough: with Tailscale off the
+ * phone is "online" but music.cloud-np.eu (a tailnet address) cannot be reached, and with the
+ * container restarting nginx answers 502. So the flag follows what actually happens to our
+ * requests: api.ts reports every network failure, timeout and 502–504 here, and every other
+ * HTTP answer as a success. While unreachable, /api/health is probed with backoff (and at
+ * once when the browser says it is back online or the app comes to the foreground).
+ */
+
+type Listener = (reachable: boolean) => void;
+
+const PROBE_TIMEOUT_MS = 4000;
+const PROBE_MIN_MS = 5000;
+const PROBE_MAX_MS = 60_000;
+
+let reachable = typeof navigator === "undefined" ? true : navigator.onLine !== false;
+let started = false;
+let probeTimer: ReturnType<typeof setTimeout> | null = null;
+let probeDelay = PROBE_MIN_MS;
+let probing: Promise<boolean> | null = null;
+const listeners = new Set<Listener>();
+
+export function isReachable(): boolean {
+  return reachable;
+}
+
+/** Told on every flip (not on every request). Returns an unsubscribe function. */
+export function onReachabilityChange(listener: Listener): () => void {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function set(next: boolean): void {
+  if (next === reachable) return;
+  reachable = next;
+  console.info(`[mousa] server ${next ? "reachable again" : "unreachable — offline mode"}`);
+  if (next) {
+    probeDelay = PROBE_MIN_MS;
+    if (probeTimer) clearTimeout(probeTimer);
+    probeTimer = null;
+  } else {
+    scheduleProbe();
+  }
+  for (const listener of [...listeners]) {
+    try {
+      listener(next);
+    } catch (err) {
+      console.error("[mousa] connectivity listener failed:", err);
+    }
+  }
+}
+
+/** A request could not reach the server (network error, timeout, 502/503/504). */
+export function reportNetworkFailure(): void {
+  set(false);
+}
+
+/** The server answered (any status other than 502–504, including 4xx). */
+export function reportServerOk(): void {
+  set(true);
+}
+
+function scheduleProbe(): void {
+  if (!started || reachable || probeTimer) return;
+  probeTimer = setTimeout(() => {
+    probeTimer = null;
+    void probeNow().then((ok) => {
+      if (!ok) {
+        probeDelay = Math.min(probeDelay * 2, PROBE_MAX_MS);
+        scheduleProbe();
+      }
+    });
+  }, probeDelay);
+}
+
+/**
+ * Ask /api/health (public, tiny) whether the server answers. Concurrent calls share one
+ * request. Resolves to the new reachability; never throws.
+ */
+export function probeNow(): Promise<boolean> {
+  if (probing) return probing;
+  probing = (async () => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    try {
+      const res = await fetch("/api/health", { cache: "no-store", signal: controller.signal });
+      // a proxy's 502–504 (HTML) means the container is down; mousa itself answers JSON
+      const ok = !(res.status >= 502 && res.status <= 504 && !(res.headers.get("Content-Type") ?? "").includes("application/json"));
+      set(ok);
+      return ok;
+    } catch {
+      set(false);
+      return false;
+    } finally {
+      clearTimeout(timer);
+      probing = null;
+    }
+  })();
+  return probing;
+}
+
+/** Wire the browser's own hints (online/offline, foregrounding). Idempotent. */
+export function startConnectivity(): void {
+  if (started) return;
+  started = true;
+  window.addEventListener("offline", () => set(false));
+  window.addEventListener("online", () => void probeNow());
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && !reachable) void probeNow();
+  });
+  if (!reachable) scheduleProbe();
+}

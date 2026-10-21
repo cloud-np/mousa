@@ -11,7 +11,7 @@ import { db, tx } from "./db.ts";
 import { getTracksByIds, recordPlay } from "./library.ts";
 import { fail, log } from "./util.ts";
 import type { ExportTrack } from "./db.ts";
-import type { PlayerState, QueueItem, RepeatMode } from "./types.ts";
+import type { ClockFrame, PlayerState, QueueItem, RepeatMode } from "./types.ts";
 
 interface PlayerRow {
   user_id: string;
@@ -31,12 +31,28 @@ interface PlayerRow {
   updated_at: number;
 }
 
-/** The columns the clock needs; the ticker reads only these for every playing account. */
-type ClockRow = Pick<PlayerRow, "user_id" | "track_id" | "is_playing" | "position_ms" | "anchor_at">;
+/**
+ * The columns the clock needs; the ticker reads only these for every playing account, and
+ * they are all a heartbeat carries, so a heartbeat never touches the queue.
+ */
+type ClockRow = Pick<
+  PlayerRow,
+  "user_id" | "track_id" | "is_playing" | "position_ms" | "anchor_at" | "queue_index" | "updated_at"
+>;
 
 const TICK_MS = 1000;
-/** The ticker fires once a second, so a track this close to its end counts as finished. */
+/** A track paused this close to its end counts as finished: pressing play goes on from there. */
 const END_SLACK_MS = 250;
+/**
+ * How far past the end of a track the server clock must run before the ticker ends it.
+ *
+ * The clock starts the moment a track is loaded, before any of its bytes reach a device, so
+ * it runs ahead of what people hear; ending a track on the clock's own idea of the end cut
+ * songs short and only then sent the device off to load the next one. A device that plays
+ * the audio reports the real end through PUT /finished, applied at once; the ticker is the
+ * fallback for when no device is playing, and a few seconds late does not matter there.
+ */
+export const END_GRACE_MS = 4000;
 /** A playing account with no other frame for this long gets a position heartbeat. */
 const HEARTBEAT_MS = 5000;
 /**
@@ -168,9 +184,17 @@ function durationOf(snapshot: Pick<PlayerRow, "track_id">): number {
   return t?.duration_ms ?? 0;
 }
 
-function positionAt(snapshot: ClockRow, duration: number, at: number): number {
-  if (!snapshot.is_playing) return Math.min(snapshot.position_ms, duration || snapshot.position_ms);
-  const pos = snapshot.position_ms + Math.max(0, at - snapshot.anchor_at);
+type Clock = Pick<ClockRow, "is_playing" | "position_ms" | "anchor_at">;
+
+/** Where the clock is, not clamped to the track: the ticker has to see it run past the end. */
+function clockAt(snapshot: Clock, at: number): number {
+  if (!snapshot.is_playing) return snapshot.position_ms;
+  return snapshot.position_ms + Math.max(0, at - snapshot.anchor_at);
+}
+
+/** The position clients are told: the clock, never past the end of the track. */
+function positionAt(snapshot: Clock, duration: number, at: number): number {
+  const pos = clockAt(snapshot, at);
   return Math.min(duration || pos, pos);
 }
 
@@ -180,7 +204,13 @@ function currentPosition(snapshot: PlayerRow, at = Date.now()): number {
 
 // ---------------------------------------------------------------- listeners
 
-type Listener = (state: PlayerState) => void;
+/**
+ * What subscribers receive: a full state on every committed change, or a clock heartbeat.
+ * The heartbeat leaves the queue out: with a thousand-track queue a full frame is most of a
+ * megabyte, which every five seconds is more than a phone on mobile data should carry.
+ */
+export type PlayerFrame = { kind: "state"; state: PlayerState } | { kind: "clock"; clock: ClockFrame };
+type Listener = (frame: PlayerFrame) => void;
 /** One set of subscribers per account. */
 const listeners = new Map<string, Set<Listener>>();
 /** When each account last had a frame fanned out, so the heartbeat only fills silences. */
@@ -205,20 +235,21 @@ export function subscribe(userId: string, listener: Listener): () => void {
   };
 }
 
-function fanOut(userId: string, state: PlayerState): void {
+function fanOut(userId: string, frame: PlayerFrame): void {
   lastFrameAt.set(userId, Date.now());
   for (const listener of listeners.get(userId) ?? []) {
     try {
-      listener(state);
+      listener(frame);
     } catch {
       /* a broken client must not break the others */
     }
   }
 }
 
+/** Send every subscriber of the account its full state. */
 export function broadcast(userId: string): PlayerState {
   const state = getState(userId);
-  fanOut(userId, state);
+  fanOut(userId, { kind: "state", state });
   return state;
 }
 
@@ -233,7 +264,7 @@ function commit(userId: string, mutate: () => void): PlayerState {
   const before = selectRow(userId)?.updated_at ?? -1;
   tx(mutate);
   const state = getState(userId);
-  if (state.updatedAt !== before) fanOut(userId, state);
+  if (state.updatedAt !== before) fanOut(userId, { kind: "state", state });
   return state;
 }
 
@@ -545,6 +576,51 @@ export function finished(userId: string, trackId: number, queueIndex: number): P
   });
 }
 
+/** PUT /api/player/sync: where a device's audio actually is. */
+export interface SyncReport {
+  /** the session the device's queue came from */
+  sessionId: string;
+  trackId: number;
+  queueIndex: number;
+  positionMs: number;
+  isPlaying: boolean;
+}
+
+/**
+ * A device says which queue item its audio is on, how far in, and whether it plays.
+ *
+ * Three uses, one rule: the server clock follows the device. The audible device re-anchors
+ * the clock it ran ahead of while the first bytes were in flight (same item, new position);
+ * a device that moved on to the next item by itself confirms it; and a device that played on
+ * without a connection hands back the item and position it got to. The report must be about
+ * this queue — same session, and the item it names at that index — or it is refused with a
+ * 409 and the device takes the server's state instead. A play is recorded only when the item
+ * changes, so re-anchoring the same item many times counts it once.
+ */
+export function sync(userId: string, report: SyncReport): PlayerState {
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    if (snapshot.session_id !== report.sessionId) {
+      fail(409, "session_changed", "the queue was replaced since this device loaded it");
+    }
+    if (parseQueue(snapshot.queue_json)[report.queueIndex] !== report.trackId) {
+      fail(409, "queue_changed", "the queue no longer holds that track at that index");
+    }
+    const track = playable(report.trackId);
+    if (!track) fail(409, "track_unavailable", "that track's audio is not on the server");
+    const duration = track.durationMs;
+    const sameItem = snapshot.track_id === track.id && snapshot.queue_index === report.queueIndex;
+    write(userId, {
+      track_id: track.id,
+      queue_index: report.queueIndex,
+      position_ms: Math.max(0, Math.min(Math.trunc(report.positionMs), duration || Number.MAX_SAFE_INTEGER)),
+      anchor_at: Date.now(),
+      is_playing: report.isPlaying ? 1 : 0,
+    });
+    if (!sameItem) recordPlay(userId, track.id);
+  });
+}
+
 export function previous(userId: string): PlayerState {
   return commit(userId, () => {
     const snapshot = row(userId);
@@ -689,18 +765,36 @@ let timer: ReturnType<typeof setInterval> | null = null;
 /** The last error logged per account, so a persistently broken row logs once, not every second. */
 const lastTickError = new Map<string, string>();
 
+/**
+ * The heartbeat for one account, from the clock columns alone. Same reading as getState:
+ * while playing, `positionMs` is the position at `positionUpdatedAt`, which is `at`.
+ */
+function clockFrame(snapshot: ClockRow, duration: number, at: number): ClockFrame {
+  const isPlaying = snapshot.is_playing === 1 && snapshot.track_id !== null;
+  return {
+    updatedAt: snapshot.updated_at,
+    trackId: snapshot.track_id,
+    queueIndex: snapshot.queue_index,
+    isPlaying,
+    positionMs: positionAt(snapshot, duration, at),
+    positionUpdatedAt: isPlaying ? at : snapshot.anchor_at,
+    durationMs: duration,
+  };
+}
+
 function tickAccount(snapshot: ClockRow, now: number): void {
   const duration = durationOf(snapshot);
   if (duration <= 0) return;
-  const position = positionAt(snapshot, duration, now);
-  if (position >= duration - END_SLACK_MS) {
+  // The raw clock, past the end: a device playing the track reports its real end (PUT
+  // /finished) well before this, so this only ends tracks nobody is listening to.
+  if (clockAt(snapshot, now) >= duration + END_GRACE_MS) {
     log("player", `track ${snapshot.track_id} finished`);
     commit(snapshot.user_id, () => finishCurrent(snapshot.user_id));
     return;
   }
   // heartbeat so clients can correct drift; it carries the unchanged updatedAt
   if (listeners.has(snapshot.user_id) && now - (lastFrameAt.get(snapshot.user_id) ?? 0) >= HEARTBEAT_MS) {
-    broadcast(snapshot.user_id);
+    fanOut(snapshot.user_id, { kind: "clock", clock: clockFrame(snapshot, duration, now) });
   }
 }
 
@@ -710,7 +804,8 @@ export function tick(now = Date.now()): void {
   try {
     playing = db
       .query(
-        "SELECT user_id, track_id, is_playing, position_ms, anchor_at FROM player_states WHERE is_playing = 1 AND track_id IS NOT NULL",
+        `SELECT user_id, track_id, is_playing, position_ms, anchor_at, queue_index, updated_at
+           FROM player_states WHERE is_playing = 1 AND track_id IS NOT NULL`,
       )
       .all() as ClockRow[];
   } catch (err) {

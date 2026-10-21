@@ -43,6 +43,8 @@ ICONS: dict[str, tuple[str, list[str]]] = {
     "back": ("arrow_back", ["navigation", "action"]),
     "note": ("music_note", ["av"]),
     "person": ("account_circle", ["action"]),
+    "cloudOff": ("cloud_off", ["file"]),
+    "offlinePin": ("offline_pin", ["action"]),
 }
 
 

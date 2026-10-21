@@ -1,4 +1,5 @@
 /** Typed wrapper around the mousa HTTP API. */
+import { reportNetworkFailure, reportServerOk } from "./connectivity.ts";
 import type {
   DownloadJob,
   ImportJob,
@@ -86,6 +87,40 @@ export interface PlayerState extends Omit<WirePlayerState, "track" | "queue" | "
   playOrderIndex?: number;
 }
 
+/** PUT /api/player/sync body. */
+export interface PlayerSyncRequest {
+  /** the session the device's queue came from (PlayerState.sessionId) */
+  sessionId: string;
+  trackId: number;
+  queueIndex: number;
+  positionMs: number;
+  isPlaying: boolean;
+}
+
+/** GET /api/sync/manifest: the account's playlists (ids only) plus every track they reference. */
+export interface SyncManifest {
+  playlists: { id: number; name: string; updatedAt: number; trackIds: number[] }[];
+  /** unique tracks referenced by those playlists (and, with ?library=1, the whole library) */
+  tracks: Track[];
+  /** with ?library=1: every playable library track id, newest first */
+  libraryTrackIds?: number[];
+}
+
+/**
+ * SSE `event: clock` — the 5-second heartbeat without the queue. It only moves the clock of
+ * the state already held: apply it when `updatedAt` and `trackId` match what the client has,
+ * otherwise a full frame was missed and GET /api/player is the way to catch up.
+ */
+export interface ClockFrame {
+  updatedAt: number;
+  trackId: number | null;
+  queueIndex: number;
+  isPlaying: boolean;
+  positionMs: number;
+  positionUpdatedAt: number;
+  durationMs: number;
+}
+
 const TOKEN_KEY = "mousa.token";
 
 /** Token comes from ?token=... (first visit) and is then kept in localStorage. */
@@ -122,6 +157,78 @@ export class ApiError extends Error {
 }
 
 /**
+ * The server could not be reached: the request failed at the network level, timed out, or
+ * the reverse proxy answered 502/503/504 (the container is down). Callers treat it as
+ * "offline", not as an error to show — connectivity.ts already knows and the UI says so.
+ */
+export class NetworkError extends Error {
+  constructor(message = "the server cannot be reached", readonly status = 0) {
+    super(message);
+    this.name = "NetworkError";
+  }
+}
+
+export function isNetworkError(err: unknown): err is NetworkError {
+  return err instanceof NetworkError;
+}
+
+/** How long a request may take before it counts as "server unreachable". */
+export const DEFAULT_TIMEOUT_MS = 12_000;
+
+/** Headers that authenticate a plain fetch() the way request() does (the session cookie goes by itself). */
+export function authHeaders(): Headers {
+  const headers = new Headers();
+  const current = token();
+  if (current) headers.set("Authorization", `Bearer ${current}`);
+  return headers;
+}
+
+/**
+ * fetch() with a timeout, reporting reachability to connectivity.ts. A network failure, a
+ * timeout or a 502–504 throws NetworkError; any other answer is returned as is. `timeoutMs`
+ * 0 disables the timeout (for long downloads, which pass their own signal).
+ */
+export async function fetchWithTimeout(input: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const outer = init.signal;
+  if (outer) {
+    if (outer.aborted) controller.abort();
+    else outer.addEventListener("abort", () => controller.abort(), { once: true });
+  }
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs) : null;
+  let res: Response;
+  try {
+    res = await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (outer?.aborted && !timedOut) throw err; // the caller cancelled: not a connectivity signal
+    reportNetworkFailure();
+    throw new NetworkError(timedOut ? "the server did not answer in time" : "the server cannot be reached");
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  if (isGatewayFailure(res)) {
+    reportNetworkFailure();
+    throw new NetworkError(`the server is unavailable (HTTP ${res.status})`, res.status);
+  }
+  reportServerOk();
+  return res;
+}
+
+/**
+ * A 502–504 from the reverse proxy (the container is down or restarting), as opposed to one
+ * of mousa's own error answers that happen to use those codes — 502 `spotify_error`, 503
+ * `ytdlp_unavailable`. Ours are always JSON; nginx's error pages are HTML.
+ */
+export function isGatewayFailure(res: Response): boolean {
+  if (res.status < 502 || res.status > 504) return false;
+  return !(res.headers.get("Content-Type") ?? "").includes("application/json");
+}
+
+/**
  * Called when the server refuses a request for want of its server-wide token (401
  * "unauthorized" — not "sign in required", which is about accounts). The UI then asks for
  * the token, because an installed app has no ?token= in its start URL to learn it from.
@@ -149,18 +256,18 @@ const CODE_MESSAGES: Record<string, string> = {
   unauthorized: "this server needs its access token",
 };
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  return (await requestFull<T>(path, init)).body;
+async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
+  return (await requestFull<T>(path, init, timeoutMs)).body;
 }
 
 /** As request(), keeping the status: some answers differ only by it (201 created / 200 existing). */
-async function requestFull<T>(path: string, init: RequestInit = {}): Promise<{ status: number; body: T }> {
+async function requestFull<T>(path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<{ status: number; body: T }> {
   const headers = new Headers(init.headers);
   const current = token();
   if (current) headers.set("Authorization", `Bearer ${current}`);
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
-  const res = await fetch(path, { ...init, headers });
+  const res = await fetchWithTimeout(path, { ...init, headers }, timeoutMs);
   if (res.status === 204) return { status: 204, body: undefined as T };
   const text = await res.text();
   let payload: unknown = null;
@@ -213,7 +320,9 @@ export const api = {
   },
   artists: () => request<{ artists: { name: string; trackCount: number; albumCount: number }[] }>("/api/artists"),
 
-  scan: () => request<{ added: number; updated: number; removed: number; files: number }>("/api/library/scan", { method: "POST" }),
+  // the server answers only once the whole scan is done, which can take minutes on a first run
+  scan: () =>
+    request<{ added: number; updated: number; removed: number; files: number }>("/api/library/scan", { method: "POST" }, 0),
   stats: () => request<{ tracks: number; playlists: number; bytes: number; downloadsActive: number }>("/api/stats"),
   /** This account's play history, newest first. */
   recent: (limit = 20) => request<{ tracks: Track[] }>(`/api/recent?limit=${limit}`),
@@ -221,7 +330,7 @@ export const api = {
     request<{ deleted: boolean }>(`/api/tracks/${id}?files=${files}`, { method: "DELETE" }),
 
   search: (q: string, limit = 15) =>
-    request<{ query: string; results: SearchResult[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`),
+    request<{ query: string; results: SearchResult[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`, {}, 30_000),
 
   suggest: (q: string) => request<{ suggestions: string[] }>(`/api/suggest?q=${encodeURIComponent(q)}`),
 
@@ -258,10 +367,11 @@ export const api = {
    * (Spotify connected), `added` more of them.
    */
   createImportJob: async (payload: { url?: string; text?: string; name?: string; likedSongs?: true }) => {
-    const { status, body } = await requestFull<{ job: ImportJob; upgraded?: boolean; added?: number }>("/api/import/jobs", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    });
+    const { status, body } = await requestFull<{ job: ImportJob; upgraded?: boolean; added?: number }>(
+      "/api/import/jobs",
+      { method: "POST", body: JSON.stringify(payload) },
+      120_000,
+    );
     return { job: body.job, existing: status === 200, upgraded: body.upgraded === true, added: body.added ?? 0 };
   },
   importJob: (id: number, tracks: ImportTrackFilter = "review", offset = 0, limit = 50) =>
@@ -276,10 +386,11 @@ export const api = {
       body: JSON.stringify(choice),
     }),
   extendImportJob: (id: number, text: string) =>
-    request<{ job: ImportJob; added: number }>(`/api/import/jobs/${id}/extend`, {
-      method: "POST",
-      body: JSON.stringify({ text }),
-    }),
+    request<{ job: ImportJob; added: number }>(
+      `/api/import/jobs/${id}/extend`,
+      { method: "POST", body: JSON.stringify({ text }) },
+      120_000,
+    ),
   deleteImportJob: (id: number) => request<{ deleted: boolean }>(`/api/import/jobs/${id}`, { method: "DELETE" }),
 
   // ---- Connect Spotify (the tokens stay on the server)
@@ -315,6 +426,18 @@ export const api = {
     request<PlayerState>("/api/player/queue", { method: "POST", body: JSON.stringify({ trackId, next }) }),
   queueRemove: (index: number) => request<PlayerState>(`/api/player/queue/${index}`, { method: "DELETE" }),
   queueClear: () => request<PlayerState>("/api/player/queue/clear", { method: "POST" }),
+  /**
+   * Tell the server where this device's audio actually is: which queue item, how far in,
+   * playing or not. Used to re-anchor the server clock to the audible device (it fell behind
+   * while buffering) and to hand back what was played offline. 409 `session_changed` /
+   * `queue_changed` / `track_unavailable`: the queue moved on elsewhere — take the server's state.
+   */
+  playerSync: (payload: PlayerSyncRequest) =>
+    request<PlayerState>("/api/player/sync", { method: "PUT", body: JSON.stringify(payload) }),
+
+  /** Everything this account's playlists hold, in one answer: what a device downloads for offline use. */
+  syncManifest: (includeLibrary = false) =>
+    request<SyncManifest>(`/api/sync/manifest${includeLibrary ? "?library=1" : ""}`, {}, 30_000),
 
   /** Who the server thinks we are, plus which sign-in options are configured. */
   me: () =>

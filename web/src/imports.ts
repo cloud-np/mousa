@@ -9,7 +9,7 @@
  * still working, slowly otherwise, and not at all while the page is hidden or nobody is
  * signed in. The same poll tells the sidebar when a job's playlist grew.
  */
-import { api, ApiError, spotifyConnectUrl, type ImportJob, type ImportTrackFilter } from "./api.ts";
+import { api, ApiError, isNetworkError, spotifyConnectUrl, type ImportJob, type ImportTrackFilter } from "./api.ts";
 import { currentAccount } from "./account.ts";
 import { getState, refreshPlaylistData, setState, toast, type ImportFile } from "./store.ts";
 
@@ -115,7 +115,8 @@ async function attempt<T>(label: string, jobId: number | null, fn: () => Promise
       void pollJobs();
       return null;
     }
-    toast(`${label}: ${explain(err)}`, "error");
+    // offline: the banner already says so (as guard() in store.ts)
+    if (!isNetworkError(err)) toast(`${label}: ${explain(err)}`, "error");
     return null;
   }
 }

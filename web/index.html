@@ -20,6 +20,8 @@
   <!-- data-auth: "pending" until main.ts knows whether to show the sign-in page ("gate")
        or the app ("app"); nothing of the app is visible before that -->
   <body data-auth="pending">
+    <!-- shown while the server is out of reach (offline-ui.ts); before #banner, which main.ts owns -->
+    <div id="netbar" class="netbar hidden" role="status" aria-live="polite"></div>
     <div id="banner" class="banner hidden"></div>
 
     <div class="shell">

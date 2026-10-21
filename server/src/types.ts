@@ -127,6 +127,31 @@ export interface PlayerState {
   sessionId: string;
 }
 
+/**
+ * The SSE `clock` frame: the position heartbeat without the queue. It never describes a
+ * change — `updatedAt` is the state's own — so it only moves the clock of a state a client
+ * already holds, and a client whose `updatedAt`/`trackId` differ missed a full frame.
+ */
+export interface ClockFrame {
+  updatedAt: number;
+  trackId: number | null;
+  queueIndex: number;
+  isPlaying: boolean;
+  positionMs: number;
+  positionUpdatedAt: number;
+  durationMs: number;
+}
+
+/** GET /api/sync/manifest: what a device needs to keep this account's music offline. */
+export interface SyncManifest {
+  /** the account's playlists, each with its track ids in playlist order */
+  playlists: { id: number; name: string; updatedAt: number; trackIds: number[] }[];
+  /** every track those playlists reference, once (and with `?library=1` the whole library) */
+  tracks: import("./db.ts").ExportTrack[];
+  /** with `?library=1`: every library track whose file is present, newest first */
+  libraryTrackIds?: number[];
+}
+
 export interface ImportTrack {
   position: number;
   title: string;

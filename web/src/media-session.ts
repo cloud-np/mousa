@@ -2,8 +2,10 @@
  * Media Session: what the lock screen, AirPods, a Bluetooth head unit and CarPlay's
  * "Now Playing" screen show — and the buttons they send back.
  *
- * Every action maps to a SERVER call, exactly like the player bar: the queue lives on
- * the server, so "next" from the car must not be handled by this element alone.
+ * Every action goes through the same commands as the player bar: normally a SERVER call
+ * (the queue lives on the server, so "next" from the car must not be handled by this
+ * element alone), and with the server out of reach the local transport (local-player.ts),
+ * so the lock screen and the car keep working offline.
  */
 import { absoluteUrl, coverUrl, type PlayerState, type Track } from "./api.ts";
 

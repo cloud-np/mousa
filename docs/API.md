@@ -131,8 +131,16 @@ ScanState {
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/api/tracks/{id}/stream` | Audio bytes. **Must** support HTTP `Range` (respond `206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`), `HEAD`, and honor `?token=` when the server has a token. Also `Content-Type` from `Track.mime`. |
+| GET | `/api/tracks/{id}/stream` | Audio bytes. **Must** support HTTP `Range` (respond `206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`), `HEAD`, and honor `?token=` when the server has a token. Also `Content-Type` from `Track.mime`, and `ETag` + `Last-Modified` on `GET` and `HEAD` (see below). |
 | GET | `/api/tracks/{id}/cover` | JPEG/PNG/WEBP cover art (`Content-Type` from the file), a `307` to the YouTube thumbnail when only that is known, `404` when there is none. |
+
+- The stream's `ETag` is `"<id>-<size>-<mtime ms>"`, so it changes whenever the file does —
+  Lidarr upgrades and retags files in place, keeping the track id and sometimes the size.
+  `Last-Modified` is the file's mtime.
+- `If-Range` is honoured: a `Range` request whose `If-Range` is not exactly the current `ETag`
+  (an older ETag, a weak one, or a date) gets `200` and the whole file instead of a `206`, so a
+  resumed download never splices the new file onto a cached part of the old one. Clients
+  resuming a partial download send the `ETag` they started with as `If-Range`.
 
 ## Search & download
 
@@ -193,6 +201,30 @@ before the first track, anything past the end appends, negative counts as `0`. T
 already in the playlist (or repeated in `trackIds`) and unknown ids are skipped and
 counted in `skipped`; only the tracks actually added move the rest along. So with
 `[1,2,3]`, re-adding `1` at `0` changes nothing, and adding `4` at `1` gives `[1,4,2,3]`.
+
+## Offline sync
+
+What a device downloads to play this account's music without the server.
+
+| Method | Path | Query | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/sync/manifest` | `?library=1` also includes the whole library | `SyncManifest` |
+
+```jsonc
+SyncManifest {
+  "playlists": [{ "id": 3, "name": "Road trip", "updatedAt": 1758000000000,
+                  "trackIds": [12, 7, 40] }],       // playlist order
+  "tracks": [Track],              // each track the playlists reference, once — the same objects
+                                  // GET /api/playlists/{id} returns, `missing` included
+  "libraryTrackIds": [40, 12, 9]  // only with ?library=1: every track whose file is present,
+                                  // newest first; their Track objects are in `tracks` too
+}
+```
+
+- Only the caller's own playlists, as in `GET /api/playlists`.
+- One answer for everything, at a fixed handful of queries however many playlists and tracks
+  there are: a device compares `updatedAt` and the track ids with what it holds, then fetches
+  the audio it lacks from `/api/tracks/{id}/stream`.
 
 ## Spotify import
 
@@ -394,7 +426,7 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/player` | – | `PlayerState` |
-| GET | `/api/player/events` | – | `text/event-stream` of `PlayerState` on every change, a position heartbeat after 5s without one while playing, and a keep-alive comment line every 15s |
+| GET | `/api/player/events` | – | `text/event-stream`: `state` (a `PlayerState`) on open and on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, and `ping` every 15s (see below) |
 | PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume) | `PlayerState` |
 | PUT | `/api/player/pause` | – | `PlayerState` |
 | PUT | `/api/player/toggle` | – | `PlayerState` |
@@ -402,6 +434,7 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | PUT | `/api/player/next` | – | `PlayerState` — a skip: ignores `repeat=one` |
 | PUT | `/api/player/previous` | – | `PlayerState` |
 | PUT | `/api/player/finished` | `{"trackId":12,"queueIndex":3}` — the client's audio for that item ended on its own | `PlayerState` — natural-end rules (see below); a no-op when that item is no longer current |
+| PUT | `/api/player/sync` | `{"sessionId":"uuid","trackId":12,"queueIndex":3,"positionMs":41250,"isPlaying":true}` — where this device's audio actually is | `PlayerState`; `409 session_changed` / `queue_changed` / `track_unavailable` (see below) |
 | PUT | `/api/player/volume` | `{"volume":0.65}` (0..1) | `PlayerState` |
 | PUT | `/api/player/mute` | `{"muted":true}` | `PlayerState` — `volume` is preserved, so unmuting returns to the previous level |
 | PUT | `/api/player/shuffle` | `{"enabled":true}` | `PlayerState` |
@@ -430,7 +463,28 @@ PlayerState {
   "updatedAt": 1758000000000,            // monotonic per account, bumps only on a real change
   "sessionId": "uuid"                    // bumps when the queue is rebuilt
 }
+
+ClockFrame {                             // the `clock` event: the heartbeat, without the queue
+  "updatedAt": 1758000000000,            // the state's own; a heartbeat is never a change
+  "trackId": 12,                         // null with nothing loaded
+  "queueIndex": 3,
+  "isPlaying": true,
+  "positionMs": 41250,                   // same reading as PlayerState: taken at positionUpdatedAt
+  "positionUpdatedAt": 1758000041250,
+  "durationMs": 214000
+}
 ```
+
+Events on `/api/player/events`:
+- `event: state` carries a full `PlayerState`: once when the stream opens, then on every change.
+- `event: clock` carries a `ClockFrame`: while playing, after 5s without any other frame. It only
+  moves the clock of the state a client holds — apply it when its `updatedAt` and `trackId` match
+  that state; otherwise a `state` was missed and `GET /api/player` catches up. Leaving the queue
+  out keeps the heartbeat small (a full state with a 1 000-track queue is most of a megabyte).
+- `event: ping` with `data: {"t":<server ms>}` every 15s. It is a real event, not an SSE comment,
+  because `EventSource` hides comments from JavaScript: a client that has had neither a frame nor
+  a ping for a while can tell the stream is dead and reconnect.
+- Older clients that listen only for `state` keep working; they just get no heartbeat.
 
 Behaviour the implementation must follow:
 - The queue is server-side and ordered; `queueIndex` points at the current item. `track` is
@@ -443,7 +497,7 @@ Behaviour the implementation must follow:
   item, an append goes to the end, and a removal leaves the rest of the order as it was.
   `playOrder` lists only indices present in `queue`, and "Up Next" is
   `playOrder.slice(playOrderIndex + 1)`.
-- Natural end (the ticker reaching `durationMs`, or `PUT /api/player/finished`; both apply the
+- Natural end (the ticker, 4s past `durationMs`, or `PUT /api/player/finished`; both apply the
   same rules): `repeat=one` restarts the item at 0; `repeat=all` advances and wraps; `repeat=off`
   advances, or at the end of the queue stops (`isPlaying=false`, position clamped to duration).
   `next` is a skip, so it advances even under `repeat=one`.
@@ -451,8 +505,22 @@ Behaviour the implementation must follow:
   ticker or another client already moved on), when the player is paused, or when the same item's
   clock is still in its first half (it was already restarted by repeat), it changes nothing and
   returns the current state. Clients should report the end with it instead of calling `next`.
-- The server runs a ticker (1s): while `isPlaying`, `positionMs` advances; on reaching
-  `durationMs` it applies the natural-end rules. A client `seek` resets the anchor.
+- The server runs a ticker (1s): while `isPlaying`, `positionMs` advances (and is reported
+  clamped to `durationMs`); once the clock is 4s **past** `durationMs` it applies the natural-end
+  rules. The grace is there because the server clock starts before any audio reaches a device,
+  so it runs ahead of what is heard: a device playing the audio reports the real end with
+  `/finished`, which applies at once, and the ticker only ends tracks nobody is playing. A client
+  `seek` resets the anchor.
+- `/sync` makes the server clock follow a device: it re-anchors the clock to the audible position
+  (the same item, after buffering), confirms an item the device advanced to by itself, and takes
+  back the item and position a device reached while offline. It applies only to the queue it is
+  about: `409 session_changed` when `sessionId` is no longer the account's, `409 queue_changed`
+  when the queue does not hold `trackId` at `queueIndex`, `409 track_unavailable` when that
+  track's file is not on the server — the device then takes the server's state. Otherwise it sets
+  that item, `positionMs` (clamped to the track) and `isPlaying`, and broadcasts. A play is
+  counted only when the item changes. Fields are checked strictly (`400 invalid_field`):
+  `sessionId` a non-empty string, `trackId` a positive integer, `queueIndex` a non-negative
+  integer, `positionMs` a finite number ≥ 0, `isPlaying` a boolean.
 - `play {}` while already playing is a no-op (it does not re-anchor the clock). Resuming a track
   paused at its end goes on as if it had just ended, except that a finished queue starts again
   from the first item of the play order instead of stopping.
@@ -462,7 +530,7 @@ Behaviour the implementation must follow:
   `startIndex` (the chosen track stays current); ids the library does not know are dropped.
 - Every mutating call broadcasts the new `PlayerState` to all `/api/player/events` subscribers.
   A call that changes nothing (pause while paused, the same volume, shuffle on twice) leaves
-  `updatedAt` alone and broadcasts nothing, and heartbeat frames carry the existing `updatedAt`,
+  `updatedAt` alone and broadcasts nothing, and `clock` heartbeats carry the existing `updatedAt`,
   so a client may drop any frame whose `updatedAt` is older than the one it holds.
 - Missing local audio file → skip to the next queue item in play order (wrapping only under
   `repeat=all`) and record an error in the log.
@@ -592,7 +660,8 @@ machine.
   the session's queue should mirror `/api/player`'s queue.
 - Player state must be driven by `PUT /api/player/*` (never a private local queue), and the
   `GET /api/player/events` SSE stream keeps the car UI in sync with the phone/browser.
-- `GET /api/player/events` is a long-lived connection: send a heartbeat every 15s.
+- `GET /api/player/events` is a long-lived connection: the server sends `event: ping` every 15s,
+  so a stream that has been silent for much longer than that is dead and should be reopened.
 - Authenticates with a **device token** (`Authorization: Bearer mousa_…`) created from the
   web UI's *Car access* screen — the car cannot run a browser sign-in flow. A revoked or
   mistyped token gets `401 invalid_token`, which the app should surface as "sign in again"

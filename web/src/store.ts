@@ -7,7 +7,10 @@
  */
 import type { DownloadJob, Playlist, SearchResult } from "../../server/src/types.ts";
 import type { ImportJob, ImportJobTrack, ImportTrackFilter, PlayerState, SpotifyPlaylistSummary, SpotifyStatus, Track } from "./api.ts";
-import { api } from "./api.ts";
+import { api, isNetworkError, NetworkError } from "./api.ts";
+import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+import { localDb } from "./local-db.ts";
+import { manifestPlaylist, manifestTracks, requestSync } from "./offline.ts";
 
 /** A CSV / JSON export read from a file picker. */
 export interface ImportFile {
@@ -100,6 +103,12 @@ export interface AppState {
    */
   autoplayBlocked: boolean;
   loading: boolean;
+  /** connectivity.ts: false while the server cannot be reached (the app runs on its snapshots) */
+  reachable: boolean;
+  /** local-player.ts: the device is driving playback itself (offline, or reconciling after) */
+  localMode: boolean;
+  /** bumped whenever offline.ts stores or drops a track, so views can redraw "downloaded" marks */
+  offlineRev: number;
 }
 
 const state: AppState = {
@@ -139,6 +148,9 @@ const state: AppState = {
   spotifyPlaylists: null,
   autoplayBlocked: false,
   loading: false,
+  reachable: true,
+  localMode: false,
+  offlineRev: 0,
 };
 
 export type StateKey = keyof AppState;
@@ -179,11 +191,19 @@ export function toast(text: string, kind: "info" | "error" | "ok" = "info"): voi
   }, kind === "error" ? 6000 : 3500);
 }
 
-/** Run an async action, surfacing failures as a toast instead of a blank UI. */
+/**
+ * Run an async action, surfacing failures as a toast instead of a blank UI. A NetworkError is
+ * not one of them: the server is out of reach, the offline banner already says so once, and a
+ * toast per click (or per poll) would only repeat it.
+ */
 export async function guard<T>(label: string, fn: () => T | Promise<T>): Promise<T | null> {
   try {
     return await fn();
   } catch (err) {
+    if (isNetworkError(err)) {
+      console.info(`[mousa] ${label}: ${err.message}`);
+      return null;
+    }
     toast(`${label}: ${(err as Error).message}`, "error");
     return null;
   }
@@ -211,14 +231,180 @@ export function compareAlbumOrder(a: Track, b: Track): number {
   return a.title.localeCompare(b.title, undefined, { sensitivity: "base", numeric: true });
 }
 
+// ---------------------------------------------------------------- snapshots
+
+/**
+ * Whose snapshots the refreshes below write (main sets it on boot and on every account
+ * switch; null writes nothing). Each refresh notes it when it starts and writes only if it is
+ * still the same when the answer lands, so a slow answer for the account being left can never
+ * be stored as the next one's.
+ */
+let snapshotAccount: string | null = null;
+
+export function setSnapshotAccount(id: string | null): void {
+  if (id === snapshotAccount) return;
+  snapshotAccount = id;
+  // a throttled player write still waiting belongs to the account being left
+  if (playerSaveTimer) clearTimeout(playerSaveTimer);
+  playerSaveTimer = null;
+  pendingPlayer = null;
+  playerSavedKey = "";
+  playerSavedQueue = null;
+  playerSavedAt = 0;
+}
+
+function saveSnapshot(account: string | null, name: string, value: unknown): void {
+  if (!account || account !== snapshotAccount) return;
+  void localDb.putSnapshot(account, name, value);
+}
+
+/**
+ * The moving clock alone is written at most this often. Every write is the whole state,
+ * queue included (up to 1,000 tracks), and the SSE clock moves it every 5 s while playing.
+ */
+const PLAYER_SNAPSHOT_EVERY_MS = 30_000;
+let playerSavedAt = 0;
+/** The version, track and play/pause of the last player written. */
+let playerSavedKey = "";
+/** The queue of the last player written: clock frames keep the held one, a real change brings another. */
+let playerSavedQueue: PlayerState["queue"] | null = null;
+type HeldPlayer = { account: string; player: PlayerState; receivedAt: number };
+/** The latest state not written yet, with when it arrived (its clock runs from then). */
+let pendingPlayer: HeldPlayer | null = null;
+/**
+ * The latest state, written or not. Offline no new states arrive while a track plays on, so
+ * hiding the page (and the 30 s tick while playing) writes this one again with the clock moved
+ * on — or a reload would resume from where the last button press left it.
+ */
+let latestPlayer: HeldPlayer | null = null;
+let playerSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let flushOnHide = false;
+
+function playerKey(player: PlayerState): string {
+  return `${player.updatedAt}:${player.track?.id ?? ""}:${player.isPlaying}:${player.volume}:${player.muted}`;
+}
+
+/**
+ * Remember the player for the next start with the server out of reach (main calls this for
+ * every state it applies). A real change — a new version from the server, another track,
+ * play/pause, another queue (the local player keeps the version) — is written at once; the
+ * moving clock at most every 30 s (the last one by a trailing write), and whatever is pending
+ * when the page is hidden or unloaded — possibly the last chance before the OS kills it.
+ */
+export function rememberPlayer(player: PlayerState): void {
+  const account = snapshotAccount;
+  if (!account) return;
+  if (!flushOnHide && typeof document !== "undefined") {
+    flushOnHide = true;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") flushPlayer(true);
+    });
+    window.addEventListener("pagehide", () => flushPlayer(true));
+    // Chromium drops an IndexedDB write started in pagehide on a reload (its transaction never
+    // completes) but keeps one started in beforeunload — a desktop reload or tab close
+    window.addEventListener("beforeunload", () => flushPlayer(true));
+    // a phone playing in the background can be killed at any time: keep the position close
+    setInterval(() => {
+      if (latestPlayer?.player.isPlaying) flushPlayer(true);
+    }, PLAYER_SNAPSHOT_EVERY_MS);
+  }
+  const now = Date.now();
+  pendingPlayer = latestPlayer = { account, player, receivedAt: now };
+  const changed = playerKey(player) !== playerSavedKey || player.queue !== playerSavedQueue;
+  if (changed || now - playerSavedAt >= PLAYER_SNAPSHOT_EVERY_MS) {
+    flushPlayer();
+  } else if (!playerSaveTimer) {
+    playerSaveTimer = setTimeout(flushPlayer, PLAYER_SNAPSHOT_EVERY_MS - (now - playerSavedAt));
+  }
+}
+
+/** Write the pending state; `again` writes the latest one even if it was written already. */
+function flushPlayer(again = false): void {
+  if (playerSaveTimer) clearTimeout(playerSaveTimer);
+  playerSaveTimer = null;
+  const pending = pendingPlayer ?? (again ? latestPlayer : null);
+  pendingPlayer = null;
+  if (!pending) return;
+  const { account, player, receivedAt } = pending;
+  const now = Date.now();
+  playerSavedAt = now;
+  playerSavedKey = playerKey(player);
+  playerSavedQueue = player.queue;
+  // The snapshot comes back paused, so it has to hold where the music had got to by now. The
+  // clock runs from when the state arrived (positionUpdatedAt is the server's clock, not ours).
+  let positionMs = player.positionMs;
+  if (player.isPlaying) positionMs += Math.max(0, now - receivedAt);
+  if (player.durationMs > 0) positionMs = Math.min(positionMs, player.durationMs);
+  saveSnapshot(account, "player", { ...player, positionMs, positionUpdatedAt: now });
+}
+
+/** Two playlist lists differ in what the offline sync cares about (a list, its tracks). */
+function playlistsChanged(before: Playlist[], after: Playlist[]): boolean {
+  const signature = (list: Playlist[]) =>
+    list.map((p) => `${p.id}:${p.updatedAt}:${p.trackCount}`).sort().join(",");
+  return signature(before) !== signature(after);
+}
+
+/** A fresh playlist list: snapshot it, and have the offline sync re-plan if anything moved. */
+function notePlaylists(account: string | null, playlists: Playlist[]): void {
+  if (playlistsChanged(state.playlists, playlists)) requestSync("playlists");
+  saveSnapshot(account, "playlists", playlists);
+}
+
+// ---------------------------------------------------------------- reads
+
+const TEXT_ORDER = { sensitivity: "base", numeric: true } as const;
+const byText = (a: string | null | undefined, b: string | null | undefined) =>
+  (a ?? "").localeCompare(b ?? "", undefined, TEXT_ORDER);
+
+/** The server's orders (GET /api/tracks), for sorting here with the server out of reach. */
+const LIBRARY_ORDER: Record<LibrarySort, (a: Track, b: Track) => number> = {
+  added: (a, b) => b.addedAt - a.addedAt || b.id - a.id,
+  title: (a, b) => byText(a.title, b.title) || a.id - b.id,
+  artist: (a, b) => byText(a.artist, b.artist) || compareAlbumOrder(a, b) || a.id - b.id,
+  plays: (a, b) => b.playCount - a.playCount || a.id - b.id,
+  album: compareAlbumOrder,
+};
+
+/**
+ * The Library with the server out of reach: Home's snapshot plus every track the offline
+ * manifest knows (the account's playlists), filtered and sorted here as the server would.
+ */
+function offlineLibrary(): Pick<AppState, "library" | "libraryTotal"> {
+  const byId = new Map<number, Track>();
+  for (const track of state.home.tracks) byId.set(track.id, track);
+  for (const [id, track] of manifestTracks()) if (!byId.has(id)) byId.set(id, track);
+  const needle = state.libraryFilter.trim().toLocaleLowerCase();
+  const tracks = [...byId.values()].filter(
+    (track) =>
+      !track.missing &&
+      (!needle ||
+        [track.title, track.artist, track.album, track.albumArtist].some((field) => field?.toLocaleLowerCase().includes(needle))),
+  );
+  tracks.sort(LIBRARY_ORDER[state.librarySort]);
+  return { library: tracks.slice(0, 1000), libraryTotal: tracks.length };
+}
+
 export async function refreshLibrary(): Promise<void> {
+  if (!isReachable()) {
+    setState(offlineLibrary());
+    return;
+  }
   const sort = state.librarySort;
-  const { tracks, total } = await api.tracks({
-    q: state.libraryFilter || undefined,
-    sort,
-    order: sort === "added" || sort === "plays" ? "desc" : "asc",
-    limit: 1000,
-  });
+  let answer: { tracks: Track[]; total: number };
+  try {
+    answer = await api.tracks({
+      q: state.libraryFilter || undefined,
+      sort,
+      order: sort === "added" || sort === "plays" ? "desc" : "asc",
+      limit: 1000,
+    });
+  } catch (err) {
+    if (!isNetworkError(err)) throw err;
+    setState(offlineLibrary());
+    return;
+  }
+  const { tracks, total } = answer;
   // A server without sort=album answers in its default order; sorting here makes the
   // view right either way (and is a no-op when the server already did it).
   if (sort === "album") tracks.sort(compareAlbumOrder);
@@ -227,6 +413,9 @@ export async function refreshLibrary(): Promise<void> {
 
 /** Home's data: newest additions and the artist list, never filtered. */
 export async function refreshHome(): Promise<void> {
+  // offline: Home keeps what it shows (the snapshot); the offline banner says why
+  if (!isReachable()) return;
+  const account = snapshotAccount;
   const [{ tracks, total }, artists] = await Promise.all([
     api.tracks({ sort: "added", order: "desc", limit: 1000 }),
     api.artists().then((r) => r.artists).catch(() => null),
@@ -238,11 +427,16 @@ export async function refreshHome(): Promise<void> {
     byArtist = [...counts].map(([name, trackCount]) => ({ name, trackCount }));
   }
   byArtist = byArtist.filter((a) => a.name).sort((a, b) => b.trackCount - a.trackCount);
-  setState({ home: { tracks, total, artists: byArtist } });
+  const home = { tracks, total, artists: byArtist };
+  setState({ home });
+  saveSnapshot(account, "home", home);
 }
 
 export async function refreshPlaylists(): Promise<void> {
+  if (!isReachable()) return;
+  const account = snapshotAccount;
   const { playlists } = await api.playlists();
+  notePlaylists(account, playlists);
   setState({ playlists });
 }
 
@@ -253,21 +447,30 @@ export async function refreshPlaylists(): Promise<void> {
  * deleted track, a finished download) calls this rather than refreshing half of it.
  */
 export async function refreshPlaylistData(): Promise<void> {
+  if (!isReachable()) return;
+  const account = snapshotAccount;
   const openId = state.currentPlaylist?.playlist.id;
   const [{ playlists }, open] = await Promise.all([
     api.playlists(),
     openId === undefined ? null : api.playlist(openId).catch(() => null),
   ]);
+  notePlaylists(account, playlists);
+  if (open) saveSnapshot(account, `playlist:${open.playlist.id}`, open);
   setState(open ? { playlists, currentPlaylist: open } : { playlists });
 }
 
 /** Re-read this account's play history (after a track changes, or on boot). */
 export async function refreshRecent(): Promise<void> {
+  if (!isReachable()) return;
+  const account = snapshotAccount;
   const { tracks } = await api.recent();
   setState({ recent: tracks });
+  saveSnapshot(account, "recent", tracks);
 }
 
 export async function refreshDownloads(): Promise<void> {
+  // the download queue lives on the server: offline, the last list it gave stays as it was
+  if (!isReachable()) return;
   const { jobs, active } = await api.downloads();
   // The poll runs every few seconds; an identical answer must not count as a change.
   if (active === state.downloadsActive && JSON.stringify(jobs) === JSON.stringify(state.downloads)) return;
@@ -275,8 +478,50 @@ export async function refreshDownloads(): Promise<void> {
 }
 
 export async function openPlaylist(id: number): Promise<void> {
-  const data = await api.playlist(id);
-  setState({ currentPlaylist: data, view: "playlist" });
+  const account = snapshotAccount;
+  if (isReachable()) {
+    try {
+      const data = await api.playlist(id);
+      saveSnapshot(account, `playlist:${id}`, data);
+      setState({ currentPlaylist: data, view: "playlist" });
+      return;
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+    }
+  }
+  const stored = await offlinePlaylist(account, id);
+  // not a NetworkError: someone asked for this playlist, so say why it does not open
+  if (!stored) throw new Error("that playlist is not stored on this device yet");
+  setState({ currentPlaylist: stored, view: "playlist" });
+}
+
+/**
+ * A playlist with the server out of reach: as it was last opened on this device, or as the
+ * offline manifest knows it when that is newer (or all there is). The manifest has only the
+ * name and the tracks; the rest is taken from what the app last saw of the playlist, so it
+ * reads as a whole Playlist.
+ */
+async function offlinePlaylist(account: string | null, id: number): Promise<{ playlist: Playlist; tracks: Track[] } | null> {
+  const snapshot = account
+    ? await localDb.getSnapshot<{ playlist: Playlist; tracks: Track[] }>(account, `playlist:${id}`)
+    : null;
+  const known = manifestPlaylist(id);
+  if (snapshot && (!known || known.updatedAt <= snapshot.playlist.updatedAt)) return snapshot;
+  if (!known) return null;
+  const seen = snapshot?.playlist ?? state.playlists.find((playlist) => playlist.id === id);
+  const playlist: Playlist = {
+    id: known.id,
+    name: known.name,
+    description: seen?.description ?? null,
+    coverUrl: seen?.coverUrl ?? null,
+    source: seen?.source ?? "user",
+    sourceUrl: seen?.sourceUrl ?? null,
+    trackCount: known.tracks.length,
+    totalDurationMs: known.tracks.reduce((sum, track) => sum + (track.durationMs || 0), 0),
+    createdAt: seen?.createdAt ?? known.updatedAt,
+    updatedAt: known.updatedAt,
+  };
+  return { playlist, tracks: known.tracks };
 }
 
 async function awaitForScan(): Promise<void> {
@@ -295,31 +540,135 @@ async function awaitForScan(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- boot
+
+type Health = Awaited<ReturnType<typeof api.health>>;
+
+function applyHealth(health: Health): void {
+  setState({
+    health: {
+      ytdlpAvailable: health.ytdlpAvailable,
+      ytdlpError: health.ytdlpError ?? null,
+      spotifyApi: health.spotifyApi,
+      authRequired: health.authRequired,
+      musicDir: health.musicDir,
+      version: health.version,
+    },
+  });
+  if (!health.ytdlpAvailable) toast("yt-dlp was not found — searching and downloading are disabled", "error");
+  // a scan in flight means the library we are about to read is incomplete
+  if (health.scan?.scanning) void awaitForScan();
+}
+
+/** How long the start waits for the snapshots before going on without them. */
+const RESTORE_TIMEOUT_MS = 3_000;
+
+/**
+ * Draw what this device saw last, before any request: Home, history, playlists, and the
+ * player (paused). Returns that player, or null when there is none.
+ */
+async function restoreSnapshots(account: string | null): Promise<PlayerState | null> {
+  if (!account) return null;
+  const reads = Promise.all([
+    localDb.getSnapshot<AppState["home"]>(account, "home"),
+    localDb.getSnapshot<Track[]>(account, "recent"),
+    localDb.getSnapshot<Playlist[]>(account, "playlists"),
+    localDb.getSnapshot<PlayerState>(account, "player"),
+  ]);
+  // The start waits on this, and IndexedDB can hang (local-db.ts bounds the open, not every
+  // read): past the limit the app starts from the server alone, and the late reads are dropped
+  // — drawn after the server's answers, they would put stale data over fresh.
+  const timeout = new Promise<null>((resolve) => setTimeout(() => resolve(null), RESTORE_TIMEOUT_MS));
+  const snapshots = await Promise.race([reads, timeout]);
+  if (!snapshots) {
+    console.warn("[mousa] the saved snapshots did not load in time: starting without them");
+    return null;
+  }
+  const [home, recent, playlists, player] = snapshots;
+  if (account !== snapshotAccount) return null;
+  const patch: Partial<AppState> = {};
+  if (home) {
+    patch.home = home;
+    // the Library opens on "added", unfiltered: the same newest-first list Home keeps
+    if (state.librarySort === "added" && !state.libraryFilter) {
+      patch.library = home.tracks;
+      patch.libraryTotal = home.total;
+    }
+  }
+  if (recent) patch.recent = recent;
+  if (playlists) patch.playlists = playlists;
+  const paused = player ? { ...player, isPlaying: false } : null;
+  if (paused && !state.player) patch.player = paused;
+  setState(patch);
+  return paused;
+}
+
+/**
+ * Settles with "unreachable" when the server is found out of reach before `work` settles (at
+ * once if it already is). A request to a server that does not answer can hang until its
+ * timeout; once connectivity.ts knows, the start goes on from the snapshots instead.
+ */
+function whenUnreachable(work: Promise<unknown>): Promise<"unreachable"> {
+  return new Promise((resolve) => {
+    if (!isReachable()) {
+      resolve("unreachable");
+      return;
+    }
+    const stop = onReachabilityChange((reachable) => {
+      if (!reachable) resolve("unreachable");
+    });
+    // still waiting after a moment: /api/health answers (or not) within 4 s, not 12
+    const nudge = setTimeout(() => void probeNow(), 3000);
+    void work.finally(() => {
+      stop();
+      clearTimeout(nudge);
+    });
+  });
+}
+
+/**
+ * Start the app's data: the snapshots first, so the UI is there at once, then everything
+ * from the server in parallel. Returns the player state for the caller to apply (through the
+ * same path as every later update): the server's, or — with the server out of reach — the
+ * remembered one, paused (the local player takes over from there); null when there is neither.
+ */
 export async function bootstrap(): Promise<PlayerState | null> {
   setState({ loading: true });
-  const health = await guard("health", () => api.health());
-  if (health) {
-    setState({
-      health: {
-        ytdlpAvailable: health.ytdlpAvailable,
-        ytdlpError: health.ytdlpError ?? null,
-        spotifyApi: health.spotifyApi,
-        authRequired: health.authRequired,
-        musicDir: health.musicDir,
-        version: health.version,
-      },
-    });
-    if (!health.ytdlpAvailable) toast("yt-dlp was not found — searching and downloading are disabled", "error");
-    // a scan in flight means the library we are about to read is incomplete
-    if (health.scan?.scanning) void awaitForScan();
-  }
-  const player = await guard("player", () => api.player());
-  await guard("library", () => refreshLibrary());
-  await guard("home", () => refreshHome());
-  await guard("recent", () => refreshRecent());
-  await guard("playlists", () => refreshPlaylists());
-  await guard("downloads", () => refreshDownloads());
+  const remembered = await restoreSnapshots(snapshotAccount);
+  const shown = state.player;
+
+  const offline = () => Promise.reject(new NetworkError());
+  const labels = ["health", "player", "library", "home", "recent", "playlists", "downloads"];
+  const player = isReachable() ? api.player() : offline();
+  const fresh = Promise.allSettled([
+    isReachable() ? api.health().then(applyHealth) : offline(),
+    player,
+    refreshLibrary(),
+    refreshHome(),
+    refreshRecent(),
+    refreshPlaylists(),
+    refreshDownloads(),
+  ]);
+  // what fails late is reported late; the server being out of reach is not reported at all
+  void fresh.then((results) =>
+    results.forEach((result, index) => {
+      if (result.status === "rejected" && !isNetworkError(result.reason)) {
+        toast(`${labels[index]}: ${(result.reason as Error).message}`, "error");
+      }
+    }),
+  );
+
+  const outcome = await Promise.race([fresh, whenUnreachable(fresh)]);
   setState({ loading: false });
-  // the caller applies it, through the same path as every later update
-  return player;
+  const answer = outcome === "unreachable" ? null : outcome[1];
+  if (answer?.status === "fulfilled") {
+    const fromServer = answer.value as PlayerState;
+    // The remembered player drawn above must not stand in the way of the server's: applyPlayer
+    // drops anything older than what is held. Nothing else has applied a state yet if it is
+    // still the one drawn, so it is let go quietly — the caller applies the server's at once.
+    if (shown && state.player === shown && fromServer.updatedAt < shown.updatedAt) state.player = null;
+    return fromServer;
+  }
+  if (answer && !isNetworkError(answer.reason)) return null;
+  return remembered;
 }

@@ -4,17 +4,44 @@
  * Exactly one EventSource and at most one pending reconnect at any time. The old code let
  * the retry timer and the "tab became visible" handler both call connect(), so a single
  * server restart could leave several streams open, each applying every update twice.
+ *
+ * The server sends `state` (a full player state, on open and on every change), `clock` (the
+ * position heartbeat without the queue) and `ping` (every 15 s, so silence means trouble). A
+ * stream can die without an error event — a phone waking up, a proxy dropping an idle
+ * connection, a NAT forgetting it — so a watchdog replaces one that has gone quiet. While
+ * connectivity.ts says the server is out of reach no stream is held or retried; it opens again
+ * when the server answers.
  */
-import { playerEventsUrl, type PlayerState } from "./api.ts";
+import { playerEventsUrl, type ClockFrame, type PlayerState } from "./api.ts";
+import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+
+export interface LiveHandlers {
+  /** A full player state. */
+  state(state: PlayerState): void;
+  /** The position heartbeat: only valid against the state already held (see ClockFrame). */
+  clock(frame: ClockFrame): void;
+  /** A stream opened after an earlier one was lost: frames may have been missed meanwhile. */
+  reopened?(): void;
+}
+
+/** How often the watchdog looks, and how long a stream may stay silent (pings come every 15 s). */
+const WATCHDOG_EVERY_MS = 10_000;
+const SILENT_LIMIT_MS = 45_000;
+/** Coming back to the foreground is a good moment to be stricter: timers were throttled meanwhile. */
+const SILENT_LIMIT_VISIBLE_MS = 20_000;
 
 let source: EventSource | null = null;
 let retryTimer: ReturnType<typeof setTimeout> | null = null;
 let retryDelay = 1000;
-let onState: (state: PlayerState) => void = () => undefined;
+let handlers: LiveHandlers = { state: () => undefined, clock: () => undefined };
 let started = false;
+/** When the current stream last showed a sign of life (opened, or any event); 0 with none. */
+let lastEventAt = 0;
+/** A stream was lost since the last one opened, so the next open has to catch up. */
+let lost = false;
 
-export function startLive(handler: (state: PlayerState) => void): void {
-  onState = handler;
+export function startLive(next: LiveHandlers): void {
+  handlers = next;
   if (started) return;
   started = true;
   connect();
@@ -23,12 +50,29 @@ export function startLive(handler: (state: PlayerState) => void): void {
     if (!source) connect();
   };
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") resume();
+    if (document.visibilityState !== "visible") return;
+    if (source && Date.now() - lastEventAt > SILENT_LIMIT_VISIBLE_MS) replace();
+    else resume();
   });
   window.addEventListener("online", resume);
   window.addEventListener("pageshow", (event) => {
-    if ((event as PageTransitionEvent).persisted) reconnectLive();
+    if (!(event as PageTransitionEvent).persisted) return;
+    // back from the bfcache: the old stream is dead and everything since was missed
+    lost = true;
+    reconnectLive();
   });
+  onReachabilityChange((reachable) => {
+    if (reachable) {
+      retryDelay = 1000;
+      resume();
+    } else {
+      lost = true;
+      close();
+    }
+  });
+  setInterval(() => {
+    if (source && Date.now() - lastEventAt > SILENT_LIMIT_MS) replace();
+  }, WATCHDOG_EVERY_MS);
 }
 
 /**
@@ -41,25 +85,67 @@ export function reconnectLive(): void {
   connect();
 }
 
-function connect(): void {
+/** The stream went silent: treat it as lost (so the next open catches up) and open another. */
+function replace(): void {
+  console.info("[mousa] live stream went silent — reconnecting");
+  lost = true;
+  retryDelay = 1000;
+  connect();
+}
+
+/** Close the stream and cancel any pending retry. */
+function close(): void {
   if (retryTimer) clearTimeout(retryTimer);
   retryTimer = null;
   source?.close();
+  source = null;
+}
+
+function connect(): void {
+  close();
+  // offline: nothing to connect to — the reachability listener opens the stream on regain
+  if (!isReachable()) {
+    lost = true;
+    return;
+  }
 
   const stream = new EventSource(playerEventsUrl());
   source = stream;
+  lastEventAt = Date.now(); // the attempt itself: a stream that never opens is replaced too
+  const alive = () => {
+    if (source === stream) lastEventAt = Date.now();
+  };
   stream.addEventListener("state", (event) => {
     if (source !== stream) return; // a replaced stream's last frames
+    alive();
     let state: PlayerState;
     try {
       state = JSON.parse((event as MessageEvent).data) as PlayerState;
     } catch {
       return; // ignore malformed frame
     }
-    onState(state);
+    handlers.state(state);
   });
+  stream.addEventListener("clock", (event) => {
+    if (source !== stream) return;
+    alive();
+    let frame: ClockFrame;
+    try {
+      frame = JSON.parse((event as MessageEvent).data) as ClockFrame;
+    } catch {
+      return;
+    }
+    handlers.clock(frame);
+  });
+  stream.addEventListener("ping", alive);
   stream.addEventListener("open", () => {
-    if (source === stream) retryDelay = 1000;
+    if (source !== stream) return;
+    alive();
+    retryDelay = 1000;
+    if (lost) {
+      lost = false;
+      handlers.reopened?.();
+    }
   });
   stream.addEventListener("error", () => {
     if (source !== stream) return;
@@ -67,7 +153,12 @@ function connect(): void {
     // and not with backoff — so it is closed and this one scheduler takes over
     stream.close();
     source = null;
-    scheduleReconnect();
+    lost = true;
+    // Is it the stream or the server? If the server is gone, connectivity.ts flips to
+    // offline and the reachability listener reopens the stream once it answers again.
+    void probeNow().then((reachable) => {
+      if (reachable && !source) scheduleReconnect();
+    });
   });
 }
 
@@ -77,6 +168,6 @@ function scheduleReconnect(): void {
   retryDelay = Math.min(retryDelay * 2, 15_000);
   retryTimer = setTimeout(() => {
     retryTimer = null;
-    connect();
+    if (isReachable()) connect();
   }, delay);
 }

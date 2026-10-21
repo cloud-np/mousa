@@ -15,7 +15,7 @@
  */
 import { createCloudAuthClient } from "@cloud-np/auth/client";
 import { anonymousClient } from "better-auth/client/plugins";
-import { api } from "./api.ts";
+import { api, isNetworkError } from "./api.ts";
 
 export interface Account {
   id: string;
@@ -91,12 +91,100 @@ function toAccount(user: Record<string, unknown> | undefined): Account | null {
   };
 }
 
-/** Read the server's view of who we are (works for both cookie sessions and tokens). */
-export async function refreshAccount(): Promise<Account | null> {
-  const me = await api.me();
+/**
+ * The last account the server confirmed, with its config, kept in localStorage. With the
+ * server out of reach (Tailscale off, the container restarting) /api/me cannot answer, and
+ * without this the app could only show the sign-in page — which cannot work offline either.
+ * It is a convenience, not a credential: every request still carries the real session.
+ */
+const ME_KEY = "mousa.me";
+
+interface CachedMe {
+  user: Account;
+  config: AccountConfig;
+}
+
+function cacheMe(user: Account | null, current: AccountConfig): void {
+  try {
+    if (user) localStorage.setItem(ME_KEY, JSON.stringify({ user, config: current } satisfies CachedMe));
+    else localStorage.removeItem(ME_KEY);
+  } catch {
+    /* storage blocked: this device just cannot open offline */
+  }
+}
+
+function cachedMe(): CachedMe | null {
+  try {
+    const raw = localStorage.getItem(ME_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CachedMe> | null;
+    const user = toAccount(parsed?.user as Record<string, unknown> | undefined);
+    if (!user || !parsed?.config) return null;
+    return { user, config: configFrom(parsed.config) };
+  } catch {
+    return null;
+  }
+}
+
+/** Forget the cached account (signing out): this device must not bring it back offline. */
+export function forgetCachedAccount(): void {
+  cacheMe(null, config);
+}
+
+/** Take the server's answer to /api/me as the truth, and remember it for offline starts. */
+function adoptMe(me: Awaited<ReturnType<typeof api.me>>): void {
   config = configFrom(me);
+  cacheMe(toAccount(me.user ?? undefined), config);
   publish(me.user);
+}
+
+/**
+ * Read the server's view of who we are (works for both cookie sessions and tokens).
+ *
+ * With the server unreachable (NetworkError) the account it last confirmed is adopted from
+ * the cache — listeners are told as usual — so the app opens on this device's snapshots. With
+ * nothing cached the NetworkError is rethrown: the caller must not read it as "signed out".
+ */
+export async function refreshAccount(): Promise<Account | null> {
+  let me: Awaited<ReturnType<typeof api.me>>;
+  try {
+    me = await api.me();
+  } catch (err) {
+    if (isNetworkError(err) && adoptCached()) return account;
+    throw err;
+  }
+  adoptMe(me);
   return me.user;
+}
+
+/**
+ * refreshAccount() for the app's start. A server out of reach often does not fail, it hangs
+ * until the request times out; with an account cached on this device that wait is not worth
+ * a blank screen. If the server has not answered within `graceMs`, the cached account is
+ * adopted at once and the request carries on — its answer, if one comes, is adopted as usual
+ * (listeners told), so a session that ended meanwhile still ends here.
+ */
+export async function refreshAccountOrCached(graceMs: number): Promise<Account | null> {
+  const asking = refreshAccount();
+  if (!cachedMe()) return asking;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const grace = new Promise<"grace">((resolve) => {
+    timer = setTimeout(() => resolve("grace"), graceMs);
+  });
+  const first = await Promise.race([asking, grace]).finally(() => clearTimeout(timer));
+  if (first !== "grace") return first;
+  asking.catch(() => undefined); // a late failure is no news: the cached account stands
+  adoptCached();
+  return account;
+}
+
+/** Offline: become the cached account (listeners told as usual). False when nothing is cached. */
+function adoptCached(): boolean {
+  const cached = cachedMe();
+  if (!cached) return false;
+  config = cached.config;
+  publish(cached.user);
+  return true;
 }
 
 /**
@@ -104,18 +192,22 @@ export async function refreshAccount(): Promise<Account | null> {
  * app loads any per-account data. Returns true when a session had to be created.
  */
 export async function ensureAnonymousSession(): Promise<boolean> {
-  const me = await api.me().catch(() => null);
+  let unreachable = false;
+  const me = await api.me().catch((err: unknown) => {
+    unreachable = isNetworkError(err);
+    return null;
+  });
   if (me) {
-    config = configFrom(me);
     // with sign-in required there are no guests: the server would refuse one anyway
-    if (config.requireLogin) {
-      publish(me.user);
+    if (configFrom(me).requireLogin || me.user) {
+      adoptMe(me);
       return false;
     }
-    if (me.user) {
-      publish(me.user);
-      return false;
-    }
+    config = configFrom(me);
+  } else if (unreachable) {
+    // a guest session cannot be made (or checked) offline: run as the cached account, if any
+    adoptCached();
+    return false;
   }
   try {
     const res = await client.signIn.anonymous();
@@ -240,7 +332,9 @@ export function consumeAuthError(): string | null {
 }
 
 export async function signOut(): Promise<void> {
-  await client.signOut();
+  const res = (await client.signOut()) as { error?: unknown } | undefined;
+  // the server ended the session: a later offline start must not bring it back from the cache
+  if (!res?.error) forgetCachedAccount();
   // With sign-in required, signing out simply leaves us signed out (back to the sign-in
   // page). Otherwise take a fresh anonymous session, so the app keeps working with its own
   // empty account instead of falling back to "local".

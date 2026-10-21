@@ -24,6 +24,7 @@ const { handleApi } = await import("../src/api.ts");
 // requests without a session still look one up, which needs better-auth's tables
 await (await import("../src/auth.ts")).ensureAuthTables();
 type PlayerState = import("../src/types.ts").PlayerState;
+type PlayerFrame = import("../src/player.ts").PlayerFrame;
 
 let fileCounter = 0;
 /** A library row; its audio file exists unless `onDisk` is false. */
@@ -47,6 +48,19 @@ const newUser = () => `player-test-${crypto.randomUUID()}`;
 /** Pretend `ms` of playback went by. */
 function elapse(user: string, ms: number): void {
   db.query("UPDATE player_states SET anchor_at = anchor_at - ? WHERE user_id = ?").run(ms, user);
+}
+
+/** Run the clock far enough past the end of a track that the ticker ends it by itself. */
+function elapsePastEnd(user: string, durationMs = 6000): void {
+  elapse(user, durationMs + player.END_GRACE_MS);
+}
+
+/** Collect what a subscriber receives. */
+function record(user: string): { frames: PlayerFrame[]; states: () => PlayerState[]; off: () => void } {
+  const frames: PlayerFrame[] = [];
+  const off = player.subscribe(user, (frame) => frames.push(frame));
+  const states = () => frames.flatMap((f) => (f.kind === "state" ? [f.state] : []));
+  return { frames, states, off };
 }
 
 function rawRow(user: string): Record<string, unknown> {
@@ -85,7 +99,7 @@ describe("natural end (PUT /api/player/finished)", () => {
     const [a] = tracks(1);
     player.play(user, { trackIds: [a!] });
     player.setRepeat(user, "one");
-    elapse(user, 6000);
+    elapsePastEnd(user);
     player.tick(); // the server clock gets there first and restarts the track
     elapse(user, 400);
     const before = player.getState(user);
@@ -112,7 +126,7 @@ describe("natural end (PUT /api/player/finished)", () => {
     const user = newUser();
     const [a, b, c] = tracks(3);
     player.play(user, { trackIds: [a!, b!, c!] });
-    elapse(user, 6000);
+    elapsePastEnd(user);
     player.tick();
     expect(player.getState(user).track?.id).toBe(b!);
     expect(player.finished(user, a!, 0).track?.id).toBe(b!);
@@ -200,11 +214,11 @@ describe("clock and updatedAt", () => {
     const [a] = tracks(1, 60_000);
     player.play(user, { trackIds: [a!] });
     elapse(user, 1500);
-    const frames: PlayerState[] = [];
-    const off = player.subscribe(user, (s) => frames.push(s));
+    const sub = record(user);
     player.broadcast(user);
-    off();
+    sub.off();
     const anchor = rawRow(user).anchor_at as number;
+    const frames = sub.states();
     expect(frames).toHaveLength(1);
     expect(frames[0]!.positionMs).toBe(frames[0]!.positionUpdatedAt - anchor);
   });
@@ -249,7 +263,7 @@ describe("clock and updatedAt", () => {
     const user = newUser();
     const [a, b] = tracks(2);
     player.play(user, { trackIds: [a!, b!], startIndex: 1 });
-    elapse(user, 6000);
+    elapsePastEnd(user);
     player.tick();
     const ended = player.getState(user);
     expect(ended.isPlaying).toBe(false);
@@ -267,7 +281,7 @@ describe("clock and updatedAt", () => {
     player.setShuffle(shuffled, true);
     const start = player.play(shuffled, { trackIds: ids, startIndex: 2 });
     for (let i = 0; i < 4; i++) player.next(shuffled);
-    elapse(shuffled, 6000);
+    elapsePastEnd(shuffled);
     player.tick();
     expect(player.getState(shuffled).isPlaying).toBe(false);
     expect(player.play(shuffled).queueIndex).toBe(start.playOrder[0]!);
@@ -412,8 +426,8 @@ describe("oversized queues and the ticker", () => {
     const [a, b] = tracks(2);
     player.play(broken, { trackIds: [a!, b!] });
     player.play(fine, { trackIds: [a!, b!] });
-    elapse(broken, 6000);
-    elapse(fine, 6000);
+    elapsePastEnd(broken);
+    elapsePastEnd(fine);
     db.exec(`CREATE TEMP TRIGGER player_test_boom BEFORE UPDATE ON player_states
              WHEN OLD.user_id = '${broken}' BEGIN SELECT RAISE(ABORT, 'boom'); END`);
     try {
@@ -430,15 +444,236 @@ describe("oversized queues and the ticker", () => {
 describe("subscriptions", () => {
   test("a late second unsubscribe does not orphan a newer subscriber", () => {
     const user = newUser();
-    const first: PlayerState[] = [];
-    const second: PlayerState[] = [];
-    const off1 = player.subscribe(user, (s) => first.push(s));
+    const first: PlayerFrame[] = [];
+    const second: PlayerFrame[] = [];
+    const off1 = player.subscribe(user, (f) => first.push(f));
     off1(); // abort
-    const off2 = player.subscribe(user, (s) => second.push(s)); // the reconnect
+    const off2 = player.subscribe(user, (f) => second.push(f)); // the reconnect
     off1(); // cancel, arriving late
     player.broadcast(user);
     expect(second).toHaveLength(1);
     expect(first).toHaveLength(0);
     off2();
+  });
+});
+
+describe("the ticker's grace past the end", () => {
+  test("the ticker ends a track only once its clock is END_GRACE_MS past the duration", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    player.play(user, { trackIds: [a!, b!] });
+    // the server clock reaching the duration is not the end: the device's audio is behind it
+    elapse(user, 6000);
+    player.tick();
+    let s = player.getState(user);
+    expect(s.track?.id).toBe(a!);
+    expect(s.isPlaying).toBe(true);
+    expect(s.positionMs).toBe(6000); // clients are never told a position past the end
+    elapse(user, player.END_GRACE_MS - 1000);
+    player.tick();
+    expect(player.getState(user).track?.id).toBe(a!);
+    // nobody reported the end: the ticker does, once the grace has run out
+    elapse(user, 1000);
+    player.tick();
+    s = player.getState(user);
+    expect(s.track?.id).toBe(b!);
+    expect(s.positionMs).toBeLessThan(500);
+  });
+
+  test("a device reporting the end does not wait for the grace", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    player.play(user, { trackIds: [a!, b!] });
+    elapse(user, 5900);
+    expect(player.finished(user, a!, 0).track?.id).toBe(b!);
+  });
+});
+
+/** How often this account has played a track (what recordPlay counts). */
+function plays(user: string, trackId: number): number {
+  const row = db.query("SELECT play_count FROM user_track_plays WHERE user_id = ? AND track_id = ?").get(user, trackId) as
+    | { play_count: number }
+    | null;
+  return row?.play_count ?? 0;
+}
+
+describe("sync (PUT /api/player/sync)", () => {
+  test("the same item re-anchors the clock to the device and broadcasts, without counting a play", () => {
+    const user = newUser();
+    const [a, b] = tracks(2, 60_000);
+    const started = player.play(user, { trackIds: [a!, b!] });
+    elapse(user, 5000); // the server clock ran ahead while the device was still buffering
+    const sub = record(user);
+    const s = player.sync(user, { sessionId: started.sessionId, trackId: a!, queueIndex: 0, positionMs: 1200.7, isPlaying: true });
+    sub.off();
+    expect(s.track?.id).toBe(a!);
+    expect(s.isPlaying).toBe(true);
+    expect(rawRow(user).position_ms).toBe(1200);
+    expect(s.positionMs).toBeGreaterThanOrEqual(1200);
+    expect(s.positionMs).toBeLessThan(2000);
+    expect(s.updatedAt).toBeGreaterThan(started.updatedAt);
+    expect(sub.states().map((state) => state.updatedAt)).toEqual([s.updatedAt]);
+    expect(plays(user, a!)).toBe(1);
+  });
+
+  test("a device that moved on by itself confirms the next item, counted as one play", () => {
+    const user = newUser();
+    const [a, b] = tracks(2, 60_000);
+    const started = player.play(user, { trackIds: [a!, b!] });
+    const report = { sessionId: started.sessionId, trackId: b!, queueIndex: 1, positionMs: 800, isPlaying: true };
+    const s = player.sync(user, report);
+    expect(s.track?.id).toBe(b!);
+    expect(s.queueIndex).toBe(1);
+    expect(s.positionMs).toBeGreaterThanOrEqual(800);
+    expect(plays(user, b!)).toBe(1);
+    player.sync(user, { ...report, positionMs: 2000 });
+    expect(plays(user, b!)).toBe(1);
+    expect(plays(user, a!)).toBe(1);
+  });
+
+  test("an offline hand-back while paused holds its position, clamped to the track", () => {
+    const user = newUser();
+    const [a, b] = tracks(2, 60_000);
+    const started = player.play(user, { trackIds: [a!, b!] });
+    const s = player.sync(user, { sessionId: started.sessionId, trackId: b!, queueIndex: 1, positionMs: 999_999, isPlaying: false });
+    expect(s.track?.id).toBe(b!);
+    expect(s.isPlaying).toBe(false);
+    expect(s.positionMs).toBe(60_000);
+    // nothing is playing, so the ticker leaves it alone
+    elapse(user, 100_000);
+    player.tick();
+    expect(player.getState(user).positionMs).toBe(60_000);
+  });
+
+  test("a report about another queue is a 409 that changes nothing", async () => {
+    const [a, b] = tracks(2, 60_000);
+    const gone = addTrack("gone", 6000, false);
+    const started = (await api("PUT", "/api/player/play", { trackIds: [a!, gone, b!] })).data as PlayerState;
+    expect(started.queue.map((q) => q.track.id)).toEqual([a!, gone, b!]);
+    const base = { sessionId: started.sessionId, trackId: a!, queueIndex: 0, positionMs: 0, isPlaying: true };
+    const refused: [Record<string, unknown>, string][] = [
+      [{ ...base, sessionId: "an-older-session" }, "session_changed"],
+      [{ ...base, trackId: b! }, "queue_changed"],
+      [{ ...base, queueIndex: 99 }, "queue_changed"],
+      [{ ...base, trackId: gone, queueIndex: 1 }, "track_unavailable"],
+    ];
+    for (const [body, code] of refused) {
+      const res = await api("PUT", "/api/player/sync", body);
+      expect(res.status).toBe(409);
+      expect(res.data.error.code).toBe(code);
+      expect(typeof res.data.error.message).toBe("string");
+    }
+    expect((await api("GET", "/api/player")).data.updatedAt).toBe(started.updatedAt);
+
+    const ok = await api("PUT", "/api/player/sync", { ...base, trackId: b!, queueIndex: 2, positionMs: 500 });
+    expect(ok.status).toBe(200);
+    expect(ok.data.track.id).toBe(b!);
+    expect(ok.data.queueIndex).toBe(2);
+  });
+
+  test("the route validates its body", async () => {
+    const good = { sessionId: "s", trackId: 1, queueIndex: 0, positionMs: 0, isPlaying: true };
+    const bad: Record<string, unknown>[] = [
+      { sessionId: "" },
+      { sessionId: 3 },
+      { trackId: 0 },
+      { trackId: 1.5 },
+      { trackId: "1" },
+      { queueIndex: -1 },
+      { positionMs: -1 },
+      { positionMs: "5" },
+      { isPlaying: 1 },
+      { isPlaying: undefined },
+    ];
+    for (const patch of bad) {
+      const res = await api("PUT", "/api/player/sync", { ...good, ...patch });
+      expect(res.status).toBe(400);
+      expect(res.data.error.code).toBe("invalid_field");
+    }
+  });
+});
+
+/** Read an SSE response one event at a time. */
+function eventReader(res: Response): { next: (name: string) => Promise<any>; close: () => Promise<void> } {
+  const reader = res.body!.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  return {
+    /** The data of the next event called `name`, skipping any other. */
+    async next(name) {
+      const deadline = Date.now() + 2000;
+      for (;;) {
+        let end: number;
+        while ((end = buffer.indexOf("\n\n")) >= 0) {
+          const block = buffer.slice(0, end);
+          buffer = buffer.slice(end + 2);
+          if (/^event: (.*)$/m.exec(block)?.[1] === name) return JSON.parse(/^data: (.*)$/m.exec(block)?.[1] ?? "null");
+        }
+        const wait = deadline - Date.now();
+        if (wait <= 0) throw new Error(`no "${name}" event arrived`);
+        const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`no "${name}" event arrived`)), wait));
+        const { value, done } = await Promise.race([reader.read(), timeout]);
+        if (done) throw new Error("the stream ended");
+        buffer += decoder.decode(value, { stream: true });
+      }
+    },
+    close: () => reader.cancel(),
+  };
+}
+
+describe("heartbeats", () => {
+  test("a playing account's subscribers get a clock frame without the queue; changes still send the full state", () => {
+    const user = newUser();
+    const [a, b] = tracks(2, 60_000);
+    const started = player.play(user, { trackIds: [a!, b!] });
+    const sub = record(user);
+    const at = Date.now() + 5000;
+    player.tick(at);
+    const anchor = rawRow(user).anchor_at as number;
+    expect(sub.frames).toHaveLength(1);
+    expect(sub.frames[0]).toEqual({
+      kind: "clock",
+      clock: {
+        updatedAt: started.updatedAt,
+        trackId: a!,
+        queueIndex: 0,
+        isPlaying: true,
+        positionMs: at - anchor,
+        positionUpdatedAt: at,
+        durationMs: 60_000,
+      },
+    });
+    player.pause(user);
+    sub.off();
+    expect(sub.frames).toHaveLength(2);
+    expect(sub.frames[1]!.kind).toBe("state");
+    expect(sub.states()[0]!.queue).toHaveLength(2);
+  });
+
+  test("the event stream sends state on open and on changes, and clock frames in between", async () => {
+    const [a, b] = tracks(2, 60_000);
+    await api("PUT", "/api/player/play", { trackIds: [a!, b!] });
+    const url = new URL("http://localhost/api/player/events");
+    const res = await handleApi(new Request(url), url);
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    const events = eventReader(res);
+    try {
+      const opened = await events.next("state");
+      expect(opened.track.id).toBe(a!);
+      expect(opened.queue).toHaveLength(2);
+      player.tick(Date.now() + 5000);
+      const clock = await events.next("clock");
+      expect(Object.keys(clock).sort()).toEqual(
+        ["durationMs", "isPlaying", "positionMs", "positionUpdatedAt", "queueIndex", "trackId", "updatedAt"],
+      );
+      expect(clock.trackId).toBe(a!);
+      expect(clock.updatedAt).toBe(opened.updatedAt);
+      await api("PUT", "/api/player/next");
+      const changed = await events.next("state");
+      expect(changed.track.id).toBe(b!);
+      expect(changed.queue).toHaveLength(2);
+    } finally {
+      await events.close();
+    }
   });
 });

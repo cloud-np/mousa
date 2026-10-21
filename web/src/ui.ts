@@ -15,6 +15,7 @@ import { playOrderIndexOf, playOrderOf } from "./audio.ts";
 import { albumKey, getState, type AppState, type StateKey, type ViewName } from "./store.ts";
 import { jobWorking } from "./imports.ts";
 import { renderImportRegions, renderImportSkeleton } from "./import-view.ts";
+import { markOfflineRows, markPlayerCached, renderNetBar, renderOfflinePanel } from "./offline-ui.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -97,6 +98,8 @@ const ICON_PATHS: Record<string, string> = {
   settings: '<path d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"/>',
   back: '<path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>',
   person: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 4c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm0 14c-2.03 0-4.43-.82-6.14-2.88C7.55 15.8 9.68 15 12 15s4.45.8 6.14 2.12C16.43 19.18 14.03 20 12 20z"/>',
+  cloudOff: '<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/>',
+  offlinePin: '<path d="M12,2C6.5,2,2,6.5,2,12s4.5,10,10,10s10-4.5,10-10S17.5,2,12,2z M17,18H7v-2h10V18z M10.3,14L7,10.7l1.4-1.4l1.9,1.9 l5.3-5.3L17,7.3L10.3,14z"/>',
 };
 
 export function icon(name: string): string {
@@ -354,7 +357,25 @@ function downloadBlocked(): string {
   return `Downloading is unavailable: ${health.ytdlpError || "yt-dlp is not installed on the server"}`;
 }
 
+/**
+ * A view only the server can serve (YouTube Music search, imports, yt-dlp downloads) while
+ * the server is out of reach: say so instead of drawing controls that cannot work. The
+ * real view comes back by itself once the server answers again.
+ */
+function serverOnlyView(title: string, what: string): string {
+  return `
+    <header class="view-head">
+      <div><h1>${esc(title)}</h1></div>
+    </header>
+    <div class="empty offline-empty">
+      ${icon("cloudOff")}
+      <h2>Needs the server — you're offline</h2>
+      <p class="muted">${esc(what)} This page comes back once the server is reachable; your downloaded songs keep playing meanwhile.</p>
+    </div>`;
+}
+
 function renderSearch(state: AppState): string {
+  if (!state.reachable) return serverOnlyView("Search", "Searching YouTube Music happens on the server.");
   const songs = state.searchResults.filter((r) => r.kind === "song");
   const videos = state.searchResults.filter((r) => r.kind === "video");
   return `
@@ -556,6 +577,7 @@ function renderPlaylist(state: AppState): string {
 }
 
 function renderDownloads(state: AppState): string {
+  if (!state.reachable) return serverOnlyView("Downloads", "The server downloads new songs into your library.");
   const jobs = state.downloads;
   const active = jobs.filter((j) => j.status === "queued" || j.status === "running");
   const finished = jobs.filter((j) => j.status !== "queued" && j.status !== "running");
@@ -628,13 +650,14 @@ let lastViewKey: string | null = null;
  */
 const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   home: ["home", "recent", "health"],
-  search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "health"],
+  // the server-only views turn into a "needs the server" page while it is out of reach
+  search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "health", "reachable"],
   library: ["library", "libraryTotal", "librarySort"],
   playlists: ["playlists"],
   playlist: ["currentPlaylist"],
   // a fixed frame: its regions are redrawn on their own (import-view.ts), never by the jobs poll
-  import: [],
-  downloads: ["downloads"],
+  import: ["reachable"],
+  downloads: ["downloads", "reachable"],
 };
 
 /** Returns whether the DOM was actually rewritten. */
@@ -659,7 +682,7 @@ function renderView(state: AppState): boolean {
       html = renderPlaylists(state);
       break;
     case "import":
-      html = renderImportSkeleton();
+      html = state.reachable ? renderImportSkeleton() : serverOnlyView("Import", "Importing playlists runs on the server.");
       break;
     case "downloads":
       html = renderDownloads(state);
@@ -808,7 +831,7 @@ export function paintVolume(percent: number): void {
 function queueRow(item: QueueItem, cls: string, removable: boolean): string {
   const missing = missingAttrs(item.track);
   return `
-          <li class="queue-row ${cls} ${missing.cls}" data-action="jump-queue" data-index="${item.index}"${missing.title}>
+          <li class="queue-row ${cls} ${missing.cls}" data-action="jump-queue" data-index="${item.index}" data-track="${item.track.id}"${missing.title}>
             <div class="col-art">${art(item.track, "art art-sm")}</div>
             <div class="col-main">
               <div class="t-title">${esc(item.track.title)}</div>
@@ -852,15 +875,16 @@ export function queueInPlayOrder(player: PlayerState | null): {
   };
 }
 
-function renderQueue(state: AppState): void {
+/** Returns whether the drawer's DOM was actually rewritten. */
+function renderQueue(state: AppState): boolean {
   const drawer = document.getElementById("queue");
-  if (!drawer) return;
+  if (!drawer) return false;
   const player = state.player;
   const { current, upcoming: next, played, exact } = queueInPlayOrder(player);
   const upcoming = current ? [current, ...next] : next;
   const stopped = !!player && !player.track && upcoming.length > 0;
   drawer.classList.toggle("open", state.queueOpen);
-  setHtml(
+  return setHtml(
     drawer,
     `
     <header class="drawer-head">
@@ -921,11 +945,14 @@ export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
   const selectionStart = isText ? active.selectionStart : null;
   const selectionEnd = isText ? active.selectionEnd : null;
 
+  if (has("reachable")) renderNetBar(state.reachable);
   if (has("view", "playlists", "currentPlaylist", "downloadsActive", "home", "health", "importJobs")) renderSidebar(state);
   if (all) renderAccount();
   const drawn = has("view", ...VIEW_DEPS[state.view]) ? renderView(state) : false;
   // the Import view's regions follow their own state; a freshly drawn frame gets all of them
-  const regions = state.view === "import" ? renderImportRegions(state, drawn || all ? undefined : changed) : false;
+  // (offline the frame is not there: the view says it needs the server)
+  const regions =
+    state.view === "import" && state.reachable ? renderImportRegions(state, drawn || all ? undefined : changed) : false;
   const viewChanged = drawn || regions;
   const trackId = state.player?.track?.id ?? null;
   if (viewChanged || trackId !== lastTrackId) {
@@ -933,7 +960,11 @@ export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
     lastTrackId = trackId;
   }
   if (has("player", "queueOpen", "autoplayBlocked")) renderPlayerBar(state);
-  if (has("player", "queueOpen")) renderQueue(state);
+  if (has("player", "offlineRev")) markPlayerCached(state);
+  const queueDrawn = has("player", "queueOpen") ? renderQueue(state) : false;
+  // "downloaded" / "not on this device" marks, in place like the current-track highlight:
+  // a finished download only toggles classes, it never rebuilds a view
+  if (viewChanged || queueDrawn || has("offlineRev", "reachable")) markOfflineRows(state.reachable);
   if (has("toast")) renderToast(state);
 
   if (!focusId || !viewChanged) return;
@@ -1093,8 +1124,10 @@ export function renderAccount(): void {
  *
  * A real <form>: Enter submits it (the browser clicks the submit button, which carries the
  * data-action), and password managers recognise it as a login form.
+ *
+ * `notice` is a status line above the form ("Can't reach the server — retrying…").
  */
-export function renderSignInPage(mode: "signin" | "signup" = "signin", needsToken = false): void {
+export function renderSignInPage(mode: "signin" | "signup" = "signin", needsToken = false, notice: string | null = null): void {
   const host = document.getElementById("gate");
   if (!host) return;
   const config = accountConfig();
@@ -1106,6 +1139,7 @@ export function renderSignInPage(mode: "signin" | "signup" = "signin", needsToke
         <span class="brand-mark">mousa</span>
       </div>
       <h1 class="gate-title">${signingUp ? "Create an account" : "Sign in"}</h1>
+      ${notice ? `<p class="small" role="status">${esc(notice)}</p>` : ""}
       <p class="small muted">
         ${
           signingUp
@@ -1246,6 +1280,11 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
       }
 
       ${
+        // this device's offline copies (offline-ui.ts draws and live-updates it)
+        account ? `<section id="offline-panel" class="offline-panel" aria-label="Offline on this device"></section>` : ""
+      }
+
+      ${
         signedIn
           ? `<div class="device-tokens">
                <h3 class="small">Android Automotive / other devices</h3>
@@ -1271,6 +1310,7 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
     </div>`;
 
   if (signedIn) void renderDeviceTokens();
+  renderOfflinePanel();
 
   // Enter submits, like any other login form
   const submitAction = signingUp ? "sign-up-email" : "sign-in-email";

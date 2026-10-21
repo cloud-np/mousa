@@ -1,44 +1,123 @@
 /**
  * Audio engine.
  *
- * The server owns playback state; this element follows it. That means every client stays
- * in lockstep: pausing on the phone pauses the browser tab (the SSE stream delivers the
- * new state) and vice versa.
+ * The server owns the queue and the shared clock, and this element follows it: pausing on
+ * the phone pauses the browser tab (the SSE stream delivers the new state) and vice versa.
+ * With one exception that matters a lot — moving on when a track ends. The element knows
+ * the moment the music stopped; the server can only guess from its clock, which started
+ * before the first bytes arrived. So the device that plays starts the next track itself, at
+ * once, and then tells the server (PUT /finished, or PUT /sync when it picked something the
+ * server would not). The server's ticker only ends a track a few seconds after its clock
+ * says it is over, for when nobody is listening.
  *
  * There is exactly one <audio> element for the life of the page, and a track change only
  * swaps its `src` and calls play() in the same task. iOS lets a page keep playing in the
  * background (lock screen, CarPlay) only while that element stays "blessed" by an earlier
- * user gesture — a new element, or anything that waits for a tap, would stop the music.
+ * user gesture — a new element, or anything that waits for a tap, would stop the music. The
+ * same goes for skipping a track that cannot play: a backgrounded page may be suspended
+ * moments after its audio stops, so the skip happens in the event handler (or timer) that
+ * noticed, synchronously, and the server is told afterwards — never the other way round.
+ *
+ * Where the audio comes from: the device's own copy when offline.ts has its object URL ready
+ * (instant, and the only option with the server out of reach), else the server's stream.
+ * Offline, a track the device does not hold is not playable and is skipped.
  */
-import { api, ApiError, streamUrl, type PlayerState } from "./api.ts";
+import {
+  api,
+  ApiError,
+  authHeaders,
+  fetchWithTimeout,
+  isNetworkError,
+  streamUrl,
+  type PlayerState,
+  type QueueItem,
+} from "./api.ts";
+import {
+  advanceReport,
+  advanceTarget,
+  canPlayItem,
+  DRIFT_TOLERANCE_MS,
+  driftAction,
+  errorAction,
+  isFreshStart,
+  isLocalSession,
+  isMuted,
+  isNetworkMediaError,
+  isOwnReportEcho,
+  isStaleFrame,
+  metadataSeekTarget,
+  playbackMoved,
+  stallAction,
+  withCurrentItem,
+  withPosition,
+  withVolume,
+  type PlaybackPoint,
+} from "./audio-policy.ts";
+import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+import { ensureObjectUrl, evictBroken, isCached, objectUrlFor } from "./offline.ts";
+import { pickAdjacent, playOrderIndexOf, playOrderOf } from "./play-order.ts";
+import { getState } from "./store.ts";
 
-const DRIFT_TOLERANCE_MS = 1500;
 /** Transient failures (network blips, a 5xx) are retried this many times per track. */
 const MAX_RETRIES = 3;
-/** After this many tracks in a row fail for good, stop moving the queue on. */
+/**
+ * After this many tracks in a row are skipped for failing (no 'playing' in between, and no
+ * track or play chosen by someone — see sync), stop: a whole pass of a queue that cannot play
+ * must end in silence, not spin.
+ */
 const MAX_FAILED_TRACKS = 5;
+/** Playing, but no sound for this long after 'waiting' / 'stalled': the stream is stuck. */
+const STALL_TIMEOUT_MS = 8000;
+/** A new source asked to play that has made no sound after this long is stuck too. */
+const START_TIMEOUT_MS = 10_000;
+/** The HEAD request that asks the server why a stream failed. */
+const PROBE_TIMEOUT_MS = 5000;
+/** Retries when telling the server about a local advance fails on the way. */
+const REPORT_RETRY_MS = [2000, 5000, 10_000];
+/** A local advance the server has not confirmed after this long is looked into. */
+const CONFIRM_AFTER_MS = 15_000;
 
-/** Queue indices in the order they will actually play (shuffle included). */
-export function playOrderOf(state: PlayerState): number[] | null {
-  if (Array.isArray(state.playOrder) && state.playOrder.length > 0) return state.playOrder;
-  // an older server sends no order: without shuffle that is plain queue order, with
-  // shuffle the real order is unknown here
-  if (state.shuffle) return null;
-  return state.queue.map((item) => item.index);
+// play-order helpers live in play-order.ts (shared with the offline modules); re-exported
+// here for the modules that already import them from the engine
+export { playOrderIndexOf, playOrderOf };
+
+/** Where a state applied through the app came from: the server, or this device (local-player.ts, the engine's own moves). */
+export type StateOrigin = "server" | "local";
+
+/**
+ * Whether a queue item can play on this device right now: its file exists, and the device
+ * holds a copy or can stream it. Shared by the engine's own skips and the local transport.
+ */
+export function isPlayable(item: QueueItem): boolean {
+  return canPlayItem(item, isCached(item.track.id), isReachable());
 }
 
-/** Where in that order the current item is. */
-export function playOrderIndexOf(state: PlayerState, order: number[]): number {
-  if (typeof state.playOrderIndex === "number" && order[state.playOrderIndex] === state.queueIndex) {
-    return state.playOrderIndex;
-  }
-  return order.indexOf(state.queueIndex);
+/** A track the engine moved on to by itself, not confirmed by the server yet. */
+interface Advance {
+  /** updatedAt of the state it moved on from: frames no newer than that describe the past */
+  fromUpdatedAt: number;
+  toTrackId: number;
+  toQueueIndex: number;
+  /**
+   * The items earlier moves of the same chain went to (B in A → B → C, B having failed before
+   * the server confirmed it): the server's answer to those is old news (see isStaleFrame).
+   */
+  passed: Array<{ trackId: number; queueIndex: number }>;
 }
+
+/** A PUT /sync this device sent, and when (performance.now()). */
+type SentReport = PlaybackPoint & { at: number };
 
 class AudioEngine {
   readonly el: HTMLAudioElement = new Audio();
   private loadedTrackId: number | null = null;
+  /** The element plays the device's own copy (an object URL), not the server's stream. */
+  private loadedFromLocal = false;
+  /** Offline, and the loaded track is not on the device: nothing to play it from. */
+  private unloadable = false;
   private state: PlayerState | null = null;
+  /** The updatedAt of the last state applied: an equal one is a heartbeat, a new one a real change. */
+  private lastUpdatedAt: number | null = null;
   /**
    * Where the server says playback is, and when (on OUR clock) we heard it. Extrapolating
    * from local receipt time instead of comparing Date.now() with the server's timestamp
@@ -47,24 +126,59 @@ class AudioEngine {
   private anchor = { positionMs: 0, at: 0, playing: false, durationMs: 0 };
   /** Seek once the element knows its duration (setting currentTime earlier is unreliable). */
   private seekOnMetadata = false;
+  /**
+   * The loaded track started at (or near) its beginning: it plays from its first note. The
+   * clock kept running while the bytes were in flight, and seeking to it on arrival used to
+   * clip every intro by however long loading took.
+   */
+  private freshStart = false;
+  /** Where to resume once metadata is in (a reload after a stall or error), instead of the clock. */
+  private resumeAtMs: number | null = null;
+  /** Whether the loaded source has reached its metadata (a reload before that starts over). */
+  private metadataSeen = false;
+  /** The element's last position on this track, for reloads (a new src resets currentTime). */
+  private lastPositionMs = 0;
   /** A volume the user is dragging to that the server has not confirmed yet. */
   private pendingVolume: number | null = null;
   private volumeTimer: ReturnType<typeof setTimeout> | null = null;
   private retries = 0;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
   private failedTracks = 0;
+  /** Stalls on the loaded track: the first reloads it, the second skips it. */
+  private stalls = 0;
+  /** Fires when the element should be making sound and is not (see armWatchdog). */
+  private watchdog: ReturnType<typeof setTimeout> | null = null;
+  private watchdogFrom = 0;
   /** Set once /api/player/finished answered 404: an older server advances on its own. */
   private finishedUnsupported = false;
   /**
-   * The next track we started locally the moment the last one ended, before the server
-   * confirmed it. Until it does, a frame still showing the old track at its very end is
-   * stale and must not drag the element back.
+   * The track the engine started by itself (the last one ended, or failed), before the
+   * server confirmed it. Until a newer frame arrives, frames still showing the item it left
+   * are stale and must not drag the element back.
    */
-  private advance: { from: number; to: number; at: number } | null = null;
+  private advance: Advance | null = null;
+  private confirmTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When (performance.now()) the engine last told the server its position. */
+  private lastReportAt = -Infinity;
+  /** The last PUT /sync sent, to know its echo (isOwnReportEcho). */
+  private lastSent: SentReport | null = null;
+  /** Report retries waiting to go (cleared on an account switch). */
+  private reportTimers = new Set<ReturnType<typeof setTimeout>>();
+  /**
+   * Bumped by reset() (another account): an answer to a request sent before it belongs to the
+   * account that left and is not applied.
+   */
+  private epoch = 0;
+  /**
+   * Pauses this engine (or the app, through pauseElement) asked for whose 'pause' event has
+   * not arrived yet. Any other pause came from the system — AirPods taken out, a phone call,
+   * another app taking the audio — and is a real pause, not something to undo.
+   */
+  private ownPauses = 0;
   /** True once play() has run inside a user gesture, which iOS requires once per element. */
   private primed = false;
   private blocked = false;
-  private apply: ((state: PlayerState) => void) | null = null;
+  private apply: ((state: PlayerState, origin: StateOrigin) => void) | null = null;
   private onBlockedChange: ((blocked: boolean) => void) | null = null;
   private onPlaybackChange: (() => void) | null = null;
 
@@ -82,23 +196,47 @@ class AudioEngine {
     this.el.addEventListener("ended", () => this.handleEnded());
     this.el.addEventListener("error", () => this.handleError());
     this.el.addEventListener("loadedmetadata", () => {
+      this.metadataSeen = true;
       if (!this.seekOnMetadata) return;
       this.seekOnMetadata = false;
-      const expected = this.expectedMs();
-      if (expected > DRIFT_TOLERANCE_MS / 3) this.seekElement(expected);
+      const target = metadataSeekTarget({ expectedMs: this.expectedMs(), freshStart: this.freshStart, resumeAtMs: this.resumeAtMs });
+      this.resumeAtMs = null;
+      if (target !== null) this.seekElement(target);
     });
     this.el.addEventListener("playing", () => {
       this.retries = 0;
       this.failedTracks = 0;
       this.primed = true;
+      this.disarmWatchdog();
       this.setBlocked(false);
       this.onPlaybackChange?.();
     });
-    this.el.addEventListener("pause", () => this.onPlaybackChange?.());
+    this.el.addEventListener("pause", () => {
+      const own = this.ownPauses > 0;
+      if (own) this.ownPauses--;
+      // a src swap queues a 'pause' that lands after the play() which followed it: only a
+      // pause that is still true counts
+      if (this.el.paused) {
+        this.disarmWatchdog();
+        if (!own) this.notePausedBySystem();
+      }
+      this.onPlaybackChange?.();
+    });
+    // A request can hang without ever failing: no 'error', the element just waits, and
+    // nothing else would ever notice. The watchdog does.
+    this.el.addEventListener("waiting", () => this.armWatchdog(STALL_TIMEOUT_MS));
+    this.el.addEventListener("stalled", () => this.armWatchdog(STALL_TIMEOUT_MS));
+    this.el.addEventListener("timeupdate", () => this.noteProgress());
+    // a volume still on its way when the server went out of reach becomes part of the device's
+    // own state (flushVolume); back online outside local mode, one still pending is sent (in
+    // local mode, local-player.ts hands it back once it leaves)
+    onReachabilityChange((reachable) => {
+      if (!reachable || !getState().localMode) this.flushVolume();
+    });
   }
 
-  /** How server states that come back from the engine's own calls get applied. */
-  setApply(apply: (state: PlayerState) => void): void {
+  /** How states the engine produces (its own moves, the server's answers to it) get applied. */
+  setApply(apply: (state: PlayerState, origin: StateOrigin) => void): void {
     this.apply = apply;
   }
 
@@ -116,34 +254,115 @@ class AudioEngine {
     return this.blocked;
   }
 
-  /** Reconcile the element with the authoritative server state. */
+  /** The engine moved on by itself and the server has not confirmed it yet. */
+  get hasUnconfirmedAdvance(): boolean {
+    return this.advance !== null;
+  }
+
+  /** The volume the user set that the server has not taken yet, if any. */
+  get pendingVolumeLevel(): number | null {
+    return this.pendingVolume;
+  }
+
+  /**
+   * Whether a server frame describes the past: it still shows the item the engine moved on
+   * from, and is no newer than the state it moved on from. applyPlayer drops those.
+   */
+  isStale(state: PlayerState): boolean {
+    const current = this.state;
+    return isStaleFrame(state, this.advance, current ? { trackId: current.track?.id ?? null, queueIndex: current.queueIndex } : null);
+  }
+
+  /** Forget a local advance (the local transport hands playback back and takes the server's word). */
+  clearAdvance(): void {
+    this.advance = null;
+    if (this.confirmTimer) clearTimeout(this.confirmTimer);
+    this.confirmTimer = null;
+  }
+
+  /** Reconcile the element with the state the app holds (the server's, or one built locally). */
   sync(state: PlayerState | null): void {
     if (!state) return;
-    if (this.isStaleBeforeAdvance(state)) {
-      this.state = state;
-      return;
+    // the engine's own move (advanceLocally, stopLocally), applied through the app
+    const own = state === this.state;
+    const previous = this.state;
+    // where the clock held so far has got to by now, before the new state re-anchors it
+    const previousMs = this.expectedMs();
+    const updatedAt = typeof state.updatedAt === "number" ? state.updatedAt : null;
+    const newUpdate = updatedAt === null || updatedAt !== this.lastUpdatedAt;
+    let confirmsAdvance = false;
+    const advance = this.advance;
+    if (advance && (updatedAt === null || updatedAt > advance.fromUpdatedAt)) {
+      // anything newer than the state the engine moved on from is the server's answer — to
+      // us (it confirms the item we started) or to someone else (and then it wins)
+      confirmsAdvance = state.track?.id === advance.toTrackId && state.queueIndex === advance.toQueueIndex;
+      this.clearAdvance();
     }
-    this.advance = null;
+    this.lastUpdatedAt = updatedAt;
     this.state = state;
     this.anchor = { positionMs: state.positionMs, at: performance.now(), playing: state.isPlaying, durationMs: state.durationMs };
 
     const trackId = state.track?.id ?? null;
-    if (trackId !== this.loadedTrackId) this.load(trackId);
+    // Someone chose what plays now (a command here or elsewhere, the server's pick): a fresh
+    // run of failures starts — else, once MAX_FAILED_TRACKS tripped, every later failure
+    // would stop playback instead of skipping the track.
+    if (!own && ((trackId !== this.loadedTrackId && trackId !== null) || (state.isPlaying && !previous?.isPlaying))) {
+      this.failedTracks = 0;
+    }
+    // a track that could not load offline gets another chance once it can (online again, or downloaded)
+    // a track the server picked arrives after a round trip anyway: worth opening the device's
+    // copy for it (a few ms) rather than streaming what is already here
+    if (trackId !== this.loadedTrackId || (this.unloadable && trackId !== null && this.canLoad(trackId))) {
+      this.load(trackId, { preferStored: true });
+    }
 
     this.applyVolume(state);
 
     if (trackId === null) {
-      if (!this.el.paused) this.el.pause();
+      this.pauseElement();
       this.setBlocked(false);
       return;
     }
 
-    this.correctDrift();
+    if (this.unloadable) {
+      // offline, and this track is not on the device: go on to one that is
+      if (state.isPlaying) this.advanceLocally("skip");
+      else this.pauseElement();
+      return;
+    }
+
+    const actual =
+      this.el.readyState >= HTMLMediaElement.HAVE_METADATA && Number.isFinite(this.el.currentTime) ? this.el.currentTime * 1000 : null;
+    let moved = false;
+    if (newUpdate) {
+      const next: PlaybackPoint = { trackId, queueIndex: state.queueIndex, isPlaying: state.isPlaying, positionMs: state.positionMs };
+      const sent = this.lastSent;
+      if (isOwnReportEcho(next, sent ? { ...sent, sinceMs: performance.now() - sent.at } : null)) {
+        this.lastSent = null; // one echo per report (the PUT answer and the broadcast share an updatedAt)
+      } else {
+        const held = previous
+          ? { trackId: previous.track?.id ?? null, queueIndex: previous.queueIndex, isPlaying: previous.isPlaying, positionMs: previousMs }
+          : null;
+        moved = playbackMoved(held, next);
+      }
+    }
+    const action = driftAction({
+      newUpdate,
+      moved,
+      confirmsAdvance,
+      elementPlaying: !this.el.paused,
+      readyState: this.el.readyState,
+      driftMs: actual === null ? null : actual - this.expectedMs(),
+      sinceReportMs: performance.now() - this.lastReportAt,
+    });
+    if (action === "follow") this.correctDrift();
+    else if (action === "report") this.reportPosition();
 
     if (state.isPlaying) {
       if (this.el.paused && !this.waitingForServerToAdvance()) this.play();
     } else {
-      if (!this.el.paused) this.el.pause();
+      this.pauseElement();
+      this.disarmWatchdog();
       this.setBlocked(false);
     }
   }
@@ -151,9 +370,18 @@ class AudioEngine {
   /** Forget everything about the previous account's playback (sign-in / sign-out). */
   reset(): void {
     // silent until the new account's state says what (if anything) to play
-    if (!this.el.paused) this.el.pause();
+    this.pauseElement();
+    // answers still on their way, and reports waiting to be retried, are the old account's
+    this.epoch++;
+    for (const timer of this.reportTimers) clearTimeout(timer);
+    this.reportTimers.clear();
+    this.lastSent = null;
     this.state = null;
-    this.advance = null;
+    this.lastUpdatedAt = null;
+    this.clearAdvance();
+    this.disarmWatchdog();
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
     this.pendingVolume = null;
     this.failedTracks = 0;
     this.setBlocked(false);
@@ -166,12 +394,19 @@ class AudioEngine {
    * background — is allowed. The element is blessed without making a sound: whether it
    * should then play is the server answer's call (the gesture may well be "pause").
    */
+  /** Stop the sound now, as this app's own decision (see ownPauses). */
+  pauseElement(): void {
+    if (this.el.paused) return;
+    this.ownPauses++;
+    this.el.pause();
+  }
+
   prime(): void {
     if (this.primed) return;
     this.primed = true;
     if (!this.el.paused) return;
     const attempt = this.el.play();
-    this.el.pause();
+    this.pauseElement();
     attempt?.catch(() => undefined);
   }
 
@@ -183,9 +418,23 @@ class AudioEngine {
     this.play();
   }
 
+  /**
+   * Play pressed (lock screen, headphones) while the element claims to play but has no data
+   * — a request that hangs. Load it again where it stopped, inside the gesture.
+   */
+  kick(): void {
+    const trackId = this.loadedTrackId;
+    if (trackId === null || this.el.paused || this.el.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return;
+    if (!this.state?.isPlaying) return;
+    this.reload(trackId, this.resumePositionMs());
+  }
+
   /** Move the element right away (lock-screen scrubbing); the server call follows. */
   seekLocal(positionMs: number): void {
     this.anchor = { ...this.anchor, positionMs, at: performance.now() };
+    // an explicit position wins over "a new track starts at its beginning"
+    this.freshStart = false;
+    this.resumeAtMs = null;
     this.seekElement(positionMs);
   }
 
@@ -198,24 +447,51 @@ class AudioEngine {
     if (this.volumeTimer) clearTimeout(this.volumeTimer);
     this.volumeTimer = setTimeout(() => {
       this.volumeTimer = null;
-      // Compared with what the server holds, not with what this tab sent last: that
-      // started at 0, so dragging to 0 was never sent at all.
-      const server = this.state;
-      if (server && !server.muted && Math.abs(server.volume - clamped) < 0.005) {
-        this.pendingVolume = null;
-        return;
-      }
-      void api
-        .volume(clamped)
-        .then((next) => {
-          if (this.pendingVolume === clamped) this.pendingVolume = null;
-          this.apply?.(next);
-        })
-        .catch(() => {
-          this.pendingVolume = null;
-          if (this.state) this.applyVolume(this.state);
-        });
+      this.flushVolume();
     }, 150);
+  }
+
+  /**
+   * Send the volume the server has not taken yet. Offline it becomes part of the device's own
+   * state instead — as the server would set it, see withVolume — so it shows, holds against
+   * later local commands, and is handed back with the rest (local-player.ts). In local mode
+   * with the server answering again (the hand-back under way) it waits: local-player.ts sends
+   * it once it has left local mode.
+   */
+  flushVolume(): void {
+    const clamped = this.pendingVolume;
+    if (clamped === null || this.volumeTimer) return;
+    if (!isReachable()) {
+      const state = this.state;
+      // no state to hold it yet: it waits, as set here
+      if (!state) return;
+      this.pendingVolume = null;
+      this.apply?.(withVolume(state, clamped), "local");
+      return;
+    }
+    if (getState().localMode) return;
+    // Compared with what the server holds, not with what this tab sent last: that
+    // started at 0, so dragging to 0 was never sent at all.
+    const server = this.state;
+    if (server && !server.muted && Math.abs(server.volume - clamped) < 0.005) {
+      this.pendingVolume = null;
+      return;
+    }
+    const epoch = this.epoch;
+    void api
+      .volume(clamped)
+      .then((next) => {
+        if (epoch !== this.epoch) return;
+        if (this.pendingVolume === clamped) this.pendingVolume = null;
+        this.apply?.(next, "server");
+      })
+      .catch((err) => {
+        // kept: the server went out of reach on the way, and that turned it into a local
+        // state already (the reachability listener) — or it is sent once the server answers
+        if (isNetworkError(err) || epoch !== this.epoch) return;
+        this.pendingVolume = null;
+        if (this.state) this.applyVolume(this.state);
+      });
   }
 
   get currentMs(): number {
@@ -236,6 +512,24 @@ class AudioEngine {
     return this.expectedMs();
   }
 
+  /**
+   * Where the element itself is on this state's track, playing or paused — what was last
+   * heard, which is where a pause holds and a resume goes on from. The clock only when the
+   * element knows no position (yet).
+   */
+  heardPosition(state: PlayerState | null = this.state): number {
+    if (!state) return 0;
+    if (
+      state.track?.id === this.loadedTrackId &&
+      !this.unloadable &&
+      this.el.readyState >= HTMLMediaElement.HAVE_METADATA &&
+      Number.isFinite(this.el.currentTime)
+    ) {
+      return this.el.currentTime * 1000;
+    }
+    return this.expectedMs();
+  }
+
   // ------------------------------------------------------------ internals
 
   /** Server position extrapolated with the local monotonic clock. */
@@ -245,24 +539,83 @@ class AudioEngine {
     return durationMs > 0 ? Math.min(position, durationMs) : position;
   }
 
-  private load(trackId: number | null): void {
+  /** Something to play this track from: a ready copy, the stream, or a stored copy to open. */
+  private canLoad(trackId: number): boolean {
+    return objectUrlFor(trackId) !== null || isReachable() || isCached(trackId);
+  }
+
+  /**
+   * Point the element at a track. Assigning src starts loading by itself; the caller calls
+   * play() right after, in the same task, which is what keeps iOS background playback going
+   * — so the source has to be known synchronously: the device's ready copy, else the stream.
+   * Offline, a stored copy outside offline.ts's prepared window is opened first (async: it
+   * then plays when ready), and a track the device does not hold is marked unloadable.
+   * `preferStored` does the same online for a load the server asked for (it is async already):
+   * only the engine's own advance at a track's end has to stay in the event's task, and
+   * that one finds its copy prepared.
+   */
+  private load(trackId: number | null, { preferStored = false }: { preferStored?: boolean } = {}): void {
     this.loadedTrackId = trackId;
     this.retries = 0;
+    this.stalls = 0;
+    this.lastPositionMs = 0;
+    this.metadataSeen = false;
+    this.unloadable = false;
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
+    this.disarmWatchdog();
     if (trackId === null) {
       this.el.removeAttribute("src");
       this.el.load();
       return;
     }
-    // assigning src starts loading by itself; the caller calls play() right after,
-    // in the same task, which is what keeps iOS background playback going
-    this.el.src = streamUrl(trackId);
+    this.freshStart = isFreshStart(this.expectedMs());
+    this.resumeAtMs = null;
     this.seekOnMetadata = true;
+    const local = objectUrlFor(trackId);
+    const online = isReachable();
+    if (local || (online && !(preferStored && isCached(trackId)))) {
+      this.setSource(local ?? streamUrl(trackId), local !== null);
+      return;
+    }
+    // offline (or a stored copy worth the wait): only the device's copy plays — stop the old
+    // source either way
+    this.el.removeAttribute("src");
+    this.el.load();
+    if (!isCached(trackId)) {
+      this.unloadable = true;
+      return;
+    }
+    void ensureObjectUrl(trackId).then((url) => {
+      if (this.loadedTrackId !== trackId || this.el.getAttribute("src")) return;
+      if (!url) {
+        // the copy is gone after all: online the stream still has it
+        if (isReachable()) {
+          this.setSource(streamUrl(trackId), false);
+        } else {
+          this.unloadable = true;
+          if (this.state?.isPlaying && this.state.track?.id === trackId) this.advanceLocally("skip");
+          return;
+        }
+      } else {
+        this.setSource(url, true);
+      }
+      if (this.state?.isPlaying && this.state.track?.id === trackId) this.play();
+    });
+  }
+
+  private setSource(url: string, local: boolean): void {
+    this.loadedFromLocal = local;
+    this.el.src = url;
   }
 
   private play(): void {
+    // nothing to play yet (a stored copy still opening): that load plays when it is ready
+    if (!this.el.getAttribute("src")) return;
     const attempt = this.el.play();
+    // a source that makes no sound within a while — a request that hangs without an error —
+    // is caught by the watchdog
+    if (this.el.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) this.armWatchdog(START_TIMEOUT_MS);
     attempt
       ?.then(() => this.setBlocked(false))
       .catch((err: Error) => {
@@ -273,6 +626,7 @@ class AudioEngine {
   }
 
   private setBlocked(blocked: boolean): void {
+    if (blocked) this.disarmWatchdog(); // waiting for a tap is not a stall
     if (this.blocked === blocked) return;
     this.blocked = blocked;
     if (blocked) console.info("[mousa] the browser wants a tap before it plays audio here");
@@ -292,7 +646,11 @@ class AudioEngine {
     }
   }
 
+  /** Seek to the server clock. Before metadata, the loadedmetadata handler decides (see freshStart). */
   private correctDrift(): void {
+    // following a state that is well into the track (a seek elsewhere, joining part-way):
+    // that position is meant, not the slack of a track that has just started
+    if (!isFreshStart(this.anchor.positionMs)) this.freshStart = false;
     if (this.el.readyState < HTMLMediaElement.HAVE_METADATA) {
       this.seekOnMetadata = true;
       return;
@@ -304,158 +662,454 @@ class AudioEngine {
 
   private applyVolume(state: PlayerState): void {
     const level = this.pendingVolume ?? state.volume;
-    const muted = this.pendingVolume !== null ? this.pendingVolume === 0 : state.muted || state.volume === 0;
+    const muted = isMuted(state.muted, level);
     // iOS ignores element.volume (the hardware buttons own it) but honours muted
     if (this.el.muted !== muted) this.el.muted = muted;
     const target = muted ? 0 : level;
     if (Math.abs(this.el.volume - target) > 0.001) this.el.volume = target;
   }
 
-  /** The element ran off the end and the server has not moved on yet: do not replay. */
+  /** The element ran off the end and nothing has moved on yet: do not replay. */
   private waitingForServerToAdvance(): boolean {
     if (!this.el.ended) return false;
     const durationMs = Number.isFinite(this.el.duration) ? this.el.duration * 1000 : this.anchor.durationMs;
     return this.expectedMs() >= durationMs - DRIFT_TOLERANCE_MS;
   }
 
-  private isStaleBeforeAdvance(state: PlayerState): boolean {
-    const advance = this.advance;
-    if (!advance) return false;
-    if (performance.now() - advance.at > 4000) return false;
-    if (state.track?.id !== advance.from || !state.isPlaying) return false;
-    // still the old track, still playing, still at its very end: the server simply has
-    // not processed the end yet
-    return state.durationMs > 0 && state.positionMs >= state.durationMs - 3000;
+  /**
+   * The element stopped although nothing here told it to: a phone call, AirPods out, the car's
+   * Bluetooth gone. Online the server still says playing and its next frame decides. Offline
+   * nothing would: the device's own state has to say paused, where the music stopped — or it
+   * keeps saying playing, and Play on the lock screen finds nothing to do.
+   *
+   * Not a pause of that kind: our own (the state already says paused by the time the event
+   * lands), the end of a track ('ended' follows), a failed source ('error' deals with it), a
+   * source still opening (no src yet), autoplay refused (blocked).
+   */
+  private notePausedBySystem(): void {
+    const state = this.state;
+    if (!state?.isPlaying || !state.track || state.track.id !== this.loadedTrackId) return;
+    if (this.el.ended || this.el.error || !this.el.getAttribute("src") || this.blocked) return;
+    const paused = withPosition(state, this.heardPosition(state), false, Date.now());
+    this.apply?.(paused, "local");
+    if (!isReachable() || getState().localMode) return;
+    // Online the server still says "playing", and its next heartbeat would start the music
+    // again — out of the phone's speaker, with the AirPods just taken out. A pause the system
+    // made is a pause: tell the server, as the pause button would (every device follows).
+    const epoch = this.epoch;
+    void api
+      .pause()
+      .then((next) => {
+        if (epoch === this.epoch) this.apply?.(next, "server");
+      })
+      .catch((err) => {
+        if (!isNetworkError(err)) console.warn("[mousa] could not pass on a pause the system made:", (err as Error).message);
+      });
   }
+
+  // ------------------------------------------------------------ the watchdog
+
+  /** Start counting: unless the element makes progress within `ms`, it is stuck. */
+  private armWatchdog(ms: number): void {
+    if (this.watchdog || this.el.paused || this.blocked) return;
+    const trackId = this.loadedTrackId;
+    if (trackId === null || !this.state?.isPlaying) return;
+    this.watchdogFrom = this.el.currentTime;
+    this.watchdog = setTimeout(() => {
+      this.watchdog = null;
+      this.onStuck(trackId);
+    }, ms);
+  }
+
+  private disarmWatchdog(): void {
+    if (this.watchdog) clearTimeout(this.watchdog);
+    this.watchdog = null;
+  }
+
+  private noteProgress(): void {
+    const time = this.el.currentTime;
+    if (!Number.isFinite(time) || this.el.readyState < HTMLMediaElement.HAVE_METADATA) return;
+    this.lastPositionMs = time * 1000;
+    // playing again (the 'playing' event does not always follow a short stall)
+    if (
+      this.watchdog &&
+      !this.el.paused &&
+      this.el.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA &&
+      Math.abs(time - this.watchdogFrom) >= 0.5
+    ) {
+      this.disarmWatchdog();
+    }
+  }
+
+  /**
+   * No sound for a while although there should be. Offline (or with the server gone, which
+   * a probe settles for a streamed track) only the next stored track can help: skip to it.
+   * Online the first stall reloads the track where it stopped, the second skips it.
+   */
+  private onStuck(trackId: number): void {
+    const stillStuck = () =>
+      this.loadedTrackId === trackId && !this.el.paused && !!this.state?.isPlaying && this.state.track?.id === trackId;
+    if (!stillStuck()) return;
+    console.warn(`[mousa] track ${trackId} makes no sound (stalled or never started)`);
+    const act = (reachable: boolean) => {
+      if (!stillStuck()) return;
+      this.stalls++;
+      const action = stallAction({
+        reachable,
+        localSource: this.loadedFromLocal,
+        localCopy: objectUrlFor(trackId) !== null,
+        stalls: this.stalls,
+      });
+      if (action === "reload") this.reload(trackId, this.resumePositionMs(), this.loadedFromLocal);
+      else this.advanceLocally("skip");
+    };
+    // known offline, or the device's copy stalls: decide now; a stuck stream asks the server first
+    if (!isReachable() || this.loadedFromLocal || objectUrlFor(trackId) !== null) act(isReachable());
+    else void probeNow().then(act);
+  }
+
+  /** Where a reload should resume: where the element stopped, or (never started) the clock's say. */
+  private resumePositionMs(): number | null {
+    if (this.resumeAtMs !== null) return this.resumeAtMs;
+    if (!this.metadataSeen) return null;
+    const time = this.el.currentTime;
+    if (this.el.readyState >= HTMLMediaElement.HAVE_METADATA && Number.isFinite(time) && time > 0) return time * 1000;
+    return this.lastPositionMs;
+  }
+
+  /**
+   * Load the same track again, at `atMs` (null: where the clock says, as a first load would),
+   * from the device's copy when there is one (unless `avoidLocal`: that copy is the problem).
+   */
+  private reload(trackId: number, atMs: number | null, avoidLocal = false): void {
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    if (this.loadedTrackId !== trackId) return;
+    const local = avoidLocal ? null : objectUrlFor(trackId);
+    if (!local && !isReachable()) {
+      this.advanceLocally("skip");
+      return;
+    }
+    this.disarmWatchdog();
+    this.metadataSeen = false;
+    this.setSource(local ?? streamUrl(trackId), local !== null);
+    if (atMs !== null) {
+      this.freshStart = false;
+      this.resumeAtMs = atMs;
+    }
+    this.seekOnMetadata = true;
+    if (this.state?.isPlaying) this.play();
+  }
+
+  // ------------------------------------------------------------ moving on by itself
 
   private handleEnded(): void {
     const state = this.state;
     const trackId = this.loadedTrackId;
     if (!state || trackId === null || state.track?.id !== trackId) return;
-    this.startNextLocally(state, trackId);
-    this.reportFinished(trackId, state.queueIndex);
+    this.advanceLocally("ended");
   }
 
   /**
-   * Start what the server is about to pick, without waiting for it. On iOS a backgrounded
-   * page may be suspended moments after its audio stops, so the gap between tracks has to
-   * be as short as possible; the server's answer (or SSE) then confirms or corrects it.
+   * Start the next playable track now, without waiting for the server: on iOS a backgrounded
+   * page may be suspended moments after its audio stops, so the gap between tracks has to be
+   * as short as possible. The new state is built here (same updatedAt as the one held) and
+   * applied through the app, so the UI, the lock screen and the offline snapshot show it at
+   * once; the server is told afterwards and its answer confirms (or overrides) it.
+   *
+   * `ended`: the track played to its end (repeat one restarts it). `skip`: it cannot play
+   * (stuck, broken, not on the device offline) — repeat one moves on all the same.
    */
-  private startNextLocally(state: PlayerState, trackId: number): void {
-    if (state.repeat === "one") {
-      this.anchor = { ...this.anchor, positionMs: 0, at: performance.now(), playing: true };
+  private advanceLocally(reason: "ended" | "skip"): void {
+    const state = this.state;
+    const fromTrackId = this.loadedTrackId;
+    if (!state?.track || fromTrackId === null || state.track.id !== fromTrackId) return;
+    this.disarmWatchdog();
+    const now = Date.now();
+
+    if (reason === "ended" && state.repeat === "one") {
+      this.anchor = { positionMs: 0, at: performance.now(), playing: true, durationMs: state.durationMs };
       this.seekElement(0);
       this.play();
+      const restarted = withPosition(state, 0, true, now);
+      this.state = restarted;
+      this.apply?.(restarted, "local");
+      // the server restarts it too (and counts the play)
+      if (this.canReport(state)) this.report("finished", null, { trackId: fromTrackId, queueIndex: state.queueIndex });
       return;
     }
-    const order = playOrderOf(state);
-    if (!order) return;
-    const at = playOrderIndexOf(state, order);
-    if (at < 0) return;
-    for (let step = 1; step <= order.length; step++) {
-      let position = at + step;
-      if (position >= order.length) {
-        if (state.repeat !== "all") return;
-        position %= order.length;
-      }
-      const item = state.queue.find((q) => q.index === order[position]);
-      if (!item || item.track.missing) continue;
-      if (item.track.id === trackId) {
-        this.seekElement(0);
-      } else {
-        this.advance = { from: trackId, to: item.track.id, at: performance.now() };
-        this.load(item.track.id);
-        this.seekOnMetadata = false;
-      }
-      this.anchor = { positionMs: 0, at: performance.now(), playing: true, durationMs: item.track.durationMs };
-      this.play();
+
+    if (reason === "skip" && ++this.failedTracks > MAX_FAILED_TRACKS) {
+      console.warn("[mousa] too many tracks failed in a row, not skipping any further");
+      this.stopLocally(state, false);
       return;
     }
+
+    // repeat all with nothing else playable here (offline, one track stored) goes round on this
+    // one when it ended; a track that failed is never picked again (advanceTarget)
+    const pick = advanceTarget(state, reason, isPlayable);
+    if (!pick) {
+      // the end of the queue (repeat off), or nothing else can play here
+      if (reason === "skip") console.warn("[mousa] nothing else in the queue can play here, stopping");
+      this.stopLocally(state, reason === "ended");
+      return;
+    }
+
+    const earlier = this.advance;
+    const chained = earlier !== null;
+    const advance: Advance = {
+      // a chain of local moves is stale against the state the first one left
+      fromUpdatedAt: earlier?.fromUpdatedAt ?? state.updatedAt,
+      toTrackId: pick.item.track.id,
+      toQueueIndex: pick.item.index,
+      passed: earlier ? [...earlier.passed, { trackId: earlier.toTrackId, queueIndex: earlier.toQueueIndex }] : [],
+    };
+    this.advance = advance;
+    // a track that fails while paused is passed over, and the next one waits paused too
+    const playing = reason === "ended" || state.isPlaying;
+    const next = withCurrentItem(state, pick.item, pick.orderIndex, now, playing);
+    this.state = next;
+    this.anchor = { positionMs: 0, at: performance.now(), playing, durationMs: next.durationMs };
+    if (pick.item.track.id === fromTrackId && !this.unloadable) {
+      // the same file again after its end (a one-track queue going round, or the track queued
+      // twice) — never after a failure: an element in error cannot just be played again
+      this.seekElement(0);
+    } else {
+      this.load(pick.item.track.id);
+    }
+    if (playing) this.play();
+    this.apply?.(next, "local");
+
+    if (this.canReport(next)) {
+      const serverPick = pickAdjacent(state, (item) => !item.track.missing);
+      const kind = advanceReport({ reason, chained, chosenIndex: pick.item.index, serverPickIndex: serverPick?.item.index ?? null });
+      this.report(kind, advance, { trackId: fromTrackId, queueIndex: state.queueIndex });
+    }
+    this.armConfirm(advance);
   }
 
-  /** C1: tell the server the track ended. It decides what plays next (repeat rules included). */
-  private reportFinished(trackId: number, queueIndex: number): void {
-    if (this.finishedUnsupported) return;
-    void api
-      .finished(trackId, queueIndex)
-      .then((next) => this.apply?.(next))
-      .catch((err) => {
-        if (err instanceof ApiError && (err.status === 404 || err.status === 405)) {
-          // an older server: its own ticker moves to the next track a moment later
-          this.finishedUnsupported = true;
-          return;
-        }
-        console.warn("[mousa] could not report the end of the track:", (err as Error).message);
-      });
+  /** Nothing (more) can play: stop here, at the end of the track or where it failed. */
+  private stopLocally(state: PlayerState, atEnd: boolean): void {
+    this.pauseElement();
+    this.disarmWatchdog();
+    const positionMs = atEnd ? state.durationMs : this.position(state);
+    const stopped = withPosition(state, positionMs, false, Date.now());
+    this.state = stopped;
+    this.anchor = { positionMs: stopped.positionMs, at: performance.now(), playing: false, durationMs: stopped.durationMs };
+    this.apply?.(stopped, "local");
+    if (!this.canReport(state)) return;
+    // at the natural end the server holds at the end too; otherwise say where we stopped
+    if (atEnd && !this.advance) this.report("finished", null, { trackId: state.track?.id ?? 0, queueIndex: state.queueIndex });
+    else this.report("sync", this.advance);
   }
+
+  /** The server can be told about this state: it is reachable, and the queue is the server's. */
+  private canReport(state: PlayerState): boolean {
+    return isReachable() && !getState().localMode && !!state.sessionId && !isLocalSession(state.sessionId);
+  }
+
+  /**
+   * Tell the server about a move the engine made: PUT /finished (the natural end) or PUT
+   * /sync (this item, this position). A failure on the way is retried (2 s, 5 s, 10 s) while
+   * the server is reachable; offline, local-player.ts hands everything back when it returns.
+   * A report tied to an advance stops once that advance is confirmed or superseded, and none
+   * outlives an account switch (reset). A PUT /sync is remembered (lastSent) so its echo is not
+   * mistaken for someone else's seek.
+   */
+  private report(kind: "finished" | "sync", advance: Advance | null, finished?: { trackId: number; queueIndex: number }): void {
+    const epoch = this.epoch;
+    // replaced by a later move — or the account changed (reset)
+    const superseded = () => epoch !== this.epoch || (advance !== null && this.advance !== null && this.advance !== advance);
+    const attempt = (n: number): void => {
+      if (superseded() || (advance !== null && this.advance === null && n > 0)) return;
+      const state = this.state;
+      if (!state?.track || !this.canReport(state)) return;
+      let request: Promise<PlayerState>;
+      let sent: SentReport | null = null;
+      if (kind === "finished" && finished && !this.finishedUnsupported) {
+        request = api.finished(finished.trackId, finished.queueIndex);
+      } else {
+        this.lastReportAt = performance.now();
+        sent = {
+          trackId: state.track.id,
+          queueIndex: state.queueIndex,
+          positionMs: Math.round(this.position(state)),
+          isPlaying: state.isPlaying,
+          at: performance.now(),
+        };
+        this.lastSent = sent;
+        request = api.playerSync({
+          sessionId: state.sessionId,
+          trackId: state.track.id,
+          queueIndex: sent.queueIndex,
+          positionMs: sent.positionMs,
+          isPlaying: sent.isPlaying,
+        });
+      }
+      request
+        .then((next) => {
+          // an answer about a move a later one replaced would drag the element back
+          if (!superseded()) this.apply?.(next, "server");
+        })
+        .catch((err) => {
+          // no echo of this report is coming
+          if (sent !== null && this.lastSent === sent) this.lastSent = null;
+          if (superseded()) return;
+          if (isNetworkError(err)) {
+            const delay = REPORT_RETRY_MS[n];
+            if (delay === undefined) return;
+            const timer = setTimeout(() => {
+              this.reportTimers.delete(timer);
+              if (isReachable()) attempt(n + 1);
+            }, delay);
+            this.reportTimers.add(timer);
+            return;
+          }
+          if (err instanceof ApiError && kind === "finished" && (err.status === 404 || err.status === 405)) {
+            // an older server: its own ticker moves to the next track a moment later
+            this.finishedUnsupported = true;
+            return;
+          }
+          if (err instanceof ApiError && err.status === 409) {
+            // the queue moved on elsewhere (replaced, edited, or the track left the library):
+            // what the server holds wins
+            this.takeServerState();
+            return;
+          }
+          console.warn(`[mousa] could not tell the server where playback is: ${(err as Error).message}`);
+        });
+    };
+    attempt(0);
+  }
+
+  /** Re-anchor the server clock to this element (it is the one people hear). */
+  private reportPosition(): void {
+    const state = this.state;
+    if (!state || !this.canReport(state)) return;
+    this.lastReportAt = performance.now();
+    this.report("sync", null);
+  }
+
+  /** Drop whatever this device did on its own and follow the server's state. */
+  private takeServerState(): void {
+    this.clearAdvance();
+    const epoch = this.epoch;
+    void api
+      .player()
+      .then((latest) => {
+        if (epoch === this.epoch) this.apply?.(latest, "server");
+      })
+      .catch(() => undefined);
+  }
+
+  /**
+   * A local advance the server has not confirmed after a while: if the server still holds
+   * the item we left (the report got lost), tell it ours; if it moved on, follow it.
+   */
+  private armConfirm(advance: Advance): void {
+    if (this.confirmTimer) clearTimeout(this.confirmTimer);
+    this.confirmTimer = setTimeout(() => {
+      this.confirmTimer = null;
+      void this.checkConfirm(advance);
+    }, CONFIRM_AFTER_MS);
+  }
+
+  private async checkConfirm(advance: Advance): Promise<void> {
+    const state = this.state;
+    if (this.advance !== advance || !state || !this.canReport(state)) return;
+    const latest = await api.player().catch(() => null);
+    if (!latest || this.advance !== advance) return;
+    // the server moved on (to someone else's choice, or ours) — unless all it did was catch up
+    // with an earlier step of this chain of local moves: then it still needs telling
+    const newer = typeof latest.updatedAt !== "number" || latest.updatedAt > advance.fromUpdatedAt;
+    if (newer && !this.isStale(latest)) {
+      this.apply?.(latest, "server");
+      return;
+    }
+    this.report("sync", advance);
+    this.armConfirm(advance);
+  }
+
+  // ------------------------------------------------------------ errors
 
   private handleError(): void {
     const trackId = this.loadedTrackId;
     const code = this.el.error?.code ?? 0;
-    if (trackId === null || code === MediaError.MEDIA_ERR_ABORTED) return;
-    void this.recover(trackId, code);
+    if (trackId === null || !this.el.getAttribute("src")) return;
+    const decision = errorAction({
+      code,
+      localSource: this.loadedFromLocal,
+      localCopy: !this.loadedFromLocal && objectUrlFor(trackId) !== null,
+      reachable: isReachable(),
+    });
+    if (decision.action === "ignore") return;
+    this.disarmWatchdog();
+    // drops the object URL at once, so nothing loads that copy again
+    if (decision.evict) void evictBroken(trackId);
+    switch (decision.action) {
+      case "stream":
+        console.warn(`[mousa] the stored copy of track ${trackId} failed, streaming it instead`);
+        this.reload(trackId, this.resumePositionMs(), true);
+        return;
+      case "local":
+        this.reload(trackId, this.resumePositionMs());
+        return;
+      case "skip":
+        console.warn(`[mousa] track ${trackId} cannot play here offline, moving on`);
+        this.advanceLocally("skip");
+        return;
+      case "probe":
+        void this.recover(trackId, code);
+        return;
+    }
   }
 
   /**
-   * A transient failure (connection dropped, server restarting) reloads the same track at
-   * the same position; only a failure that will not go away moves the queue on.
+   * A streamed track failed with the server apparently reachable. A transient failure
+   * (connection dropped, server restarting) reloads the same track where it stopped; a file
+   * that is gone or will not decode is skipped — locally and at once, the server told after.
    */
   private async recover(trackId: number, code: number): Promise<void> {
+    const epoch = this.epoch;
     let status = 0;
     try {
-      status = (await fetch(streamUrl(trackId), { method: "HEAD", cache: "no-store" })).status;
+      const res = await fetchWithTimeout(
+        streamUrl(trackId),
+        { method: "HEAD", cache: "no-store", headers: authHeaders() },
+        PROBE_TIMEOUT_MS,
+      );
+      status = res.status;
     } catch {
-      status = 0; // offline, or the server is down: worth another try
+      status = 0; // the server cannot be reached (connectivity.ts now knows)
     }
-    if (this.loadedTrackId !== trackId) return;
+    if (this.loadedTrackId !== trackId || epoch !== this.epoch) return;
     // a refused credential fails every track alike: skipping through the queue cannot help
     if (status === 401 || status === 403) {
       console.warn(`[mousa] the server refused the audio stream (HTTP ${status})`);
       return;
     }
+    if (status === 0 && !isReachable()) {
+      // offline after all: go on with what the device holds
+      if (objectUrlFor(trackId)) this.reload(trackId, this.resumePositionMs());
+      else this.advanceLocally("skip");
+      return;
+    }
 
     const gone = status === 404 || status === 410;
-    const undecodable = status >= 200 && status < 300 && code !== MediaError.MEDIA_ERR_NETWORK;
+    const undecodable = status >= 200 && status < 300 && !isNetworkMediaError(code);
     if (!gone && !undecodable && this.retries < MAX_RETRIES) {
       this.retries++;
       const delay = 1000 * 2 ** (this.retries - 1);
       console.warn(`[mousa] playback error on track ${trackId}, retrying in ${delay} ms`);
+      const at = this.resumePositionMs();
       if (this.retryTimer) clearTimeout(this.retryTimer);
-      this.retryTimer = setTimeout(() => this.reload(trackId), delay);
+      this.retryTimer = setTimeout(() => this.reload(trackId, at), delay);
       return;
     }
 
-    this.failedTracks++;
     console.warn(`[mousa] track ${trackId} cannot be played (HTTP ${status || "unreachable"}), moving on`);
-    if (this.failedTracks > MAX_FAILED_TRACKS) {
-      console.warn("[mousa] too many tracks failed in a row, not skipping any further");
-      return;
-    }
-    const state = this.state;
-    if (!state || state.track?.id !== trackId) return;
-    const queueIndex = state.queueIndex;
-    // "finished" is the wrong report here: the server ignores it for a track that has not
-    // played past half way (and repeat-one would only restart the broken file), so skip
-    // explicitly. Every client of the account fails on the same file at about the same
-    // moment, so wait a little (jittered) and only skip if nobody else has already.
-    await new Promise((resolve) => setTimeout(resolve, 300 + Math.random() * 1200));
-    const latest = await api.player().catch(() => null);
-    if (!latest || latest.track?.id !== trackId || latest.queueIndex !== queueIndex || this.loadedTrackId !== trackId) {
-      if (latest) this.apply?.(latest);
-      return;
-    }
-    await api
-      .next()
-      .then((next) => this.apply?.(next))
-      .catch(() => undefined);
-  }
-
-  private reload(trackId: number): void {
-    this.retryTimer = null;
-    if (this.loadedTrackId !== trackId) return;
-    this.el.src = streamUrl(trackId);
-    this.seekOnMetadata = true;
-    if (this.state?.isPlaying) this.play();
+    if (this.state?.track?.id !== trackId) return;
+    this.advanceLocally("skip");
   }
 }
 
