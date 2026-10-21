@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- a play triangle on a record, in the safe zone of the adaptive icon -->
+    <path
+        android:fillColor="#0B0B0D"
+        android:pathData="M54,30 m-13,0 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0" />
+    <path
+        android:fillColor="#0B0B0D"
+        android:pathData="M40,36 L40,72 L70,54 Z" />
+</vector>

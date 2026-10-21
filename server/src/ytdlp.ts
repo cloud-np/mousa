@@ -1,0 +1,439 @@
+/**
+ * yt-dlp integration: metadata probes, flat search (used for matching) and the
+ * actual audio download pipeline.
+ *
+ * Downloads land in MUSIC_DIR/.incoming first and are renamed into MUSIC_DIR only
+ * once yt-dlp exits 0, so a killed/crashed download never leaves a half-written
+ * file that looks playable in the library.
+ */
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from "node:fs";
+import { join, resolve } from "node:path";
+import {
+  AUDIO_FORMAT,
+  AUDIO_QUALITY,
+  COVERS_DIR,
+  INCOMING_DIR,
+  MUSIC_DIR,
+  YTDLP,
+} from "./config.ts";
+import { log, sanitizeFilename, splitTitle, thumbFor, iterateStream } from "./util.ts";
+import type { SearchResult, VideoMeta } from "./types.ts";
+
+export interface ProgressUpdate {
+  progress: number;
+  speed: string | null;
+  eta: string | null;
+}
+
+export interface DownloadResult {
+  meta: VideoMeta;
+  title: string;
+  artist: string;
+  album: string | null;
+  filePath: string;
+  fileName: string;
+  fileSize: number;
+  mime: string;
+  coverPath: string | null;
+}
+
+export interface DownloadHandle {
+  result: Promise<DownloadResult>;
+  cancel: () => void;
+}
+
+const MIME_BY_EXT: Record<string, string> = {
+  m4a: "audio/mp4",
+  mp4: "audio/mp4",
+  aac: "audio/aac",
+  mp3: "audio/mpeg",
+  opus: "audio/opus",
+  ogg: "audio/ogg",
+  oga: "audio/ogg",
+  webm: "audio/webm",
+  flac: "audio/flac",
+  wav: "audio/wav",
+};
+
+let cachedVersion: string | null | undefined;
+
+export async function ytDlpVersion(): Promise<string | null> {
+  if (cachedVersion !== undefined) return cachedVersion;
+  try {
+    const proc = Bun.spawn({ cmd: [YTDLP, "--version"], stdout: "pipe", stderr: "pipe" });
+    const out = await new Response(proc.stdout).text();
+    await proc.exited;
+    cachedVersion = out.trim() || null;
+  } catch {
+    cachedVersion = null;
+  }
+  return cachedVersion;
+}
+
+function baseArgs(): string[] {
+  const args = [
+    "--no-warnings",
+    "--no-playlist",
+    "--no-mtime",
+    "--ignore-config",
+    "--retries",
+    "3",
+    "--socket-timeout",
+    "20",
+    "--extractor-retries",
+    "3",
+  ];
+  const cookies = process.env.MOUSA_COOKIES;
+  if (cookies && existsSync(cookies)) args.push("--cookies", cookies);
+  return args;
+}
+
+function watchUrl(videoId: string): string {
+  return `https://www.youtube.com/watch?v=${videoId}`;
+}
+
+/** Strip ANSI colour codes yt-dlp sometimes emits. */
+function stripAnsi(text: string): string {
+  return text.replace(/\u001b\[[0-9;]*m/g, "");
+}
+
+interface InfoJson {
+  id?: string;
+  title?: string;
+  track?: string;
+  artist?: string;
+  album?: string;
+  creator?: string;
+  uploader?: string;
+  channel?: string;
+  duration?: number;
+  thumbnail?: string;
+  thumbnails?: { url?: string; preference?: number; height?: number }[];
+  view_count?: number;
+  webpage_url?: string;
+  upload_date?: string;
+}
+
+function metaFromInfo(info: InfoJson, fallbackId: string): VideoMeta {
+  const videoId = info.id ?? fallbackId;
+  let thumbnailUrl: string | null = info.thumbnail ?? null;
+  if (!thumbnailUrl && Array.isArray(info.thumbnails) && info.thumbnails.length > 0) {
+    const best = [...info.thumbnails].sort((a, b) => (a.height ?? 0) - (b.height ?? 0)).pop();
+    thumbnailUrl = best?.url ?? null;
+  }
+  return {
+    videoId,
+    rawTitle: info.title ?? "Unknown",
+    uploader: info.uploader ?? null,
+    channel: info.channel ?? info.uploader ?? null,
+    durationMs: Math.round((info.duration ?? 0) * 1000),
+    thumbnailUrl: thumbnailUrl ?? thumbFor(videoId),
+    viewCount: info.view_count ?? null,
+    webpageUrl: info.webpage_url ?? watchUrl(videoId),
+    uploadDate: info.upload_date ?? null,
+  };
+}
+
+/** Full metadata for one video (no download). */
+export async function probe(videoId: string): Promise<VideoMeta> {
+  const proc = Bun.spawn({
+    cmd: [YTDLP, ...baseArgs(), "-J", watchUrl(videoId)],
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, errText, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  if (code !== 0) throw new Error(`yt-dlp metadata failed (${code}): ${stripAnsi(errText).trim().split("\n").pop() ?? ""}`);
+  const info = JSON.parse(out) as InfoJson;
+  return metaFromInfo(info, videoId);
+}
+
+/**
+ * Fast flat YouTube search used for Spotify matching and as a search fallback.
+ * `ytsearch` returns duration/channel/thumbnail inline, so a single call is enough.
+ */
+export async function searchYouTubeFlat(query: string, limit = 10): Promise<SearchResult[]> {
+  const proc = Bun.spawn({
+    cmd: [YTDLP, ...baseArgs(), "--flat-playlist", "-J", `ytsearch${limit}:${query}`],
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [out, errText, code] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  if (code !== 0) {
+    log("ytdlp", `search failed (${code}): ${stripAnsi(errText).trim().split("\n").pop() ?? ""}`);
+    return [];
+  }
+  let parsed: { entries?: InfoJson[] };
+  try {
+    parsed = JSON.parse(out) as { entries?: InfoJson[] };
+  } catch {
+    return [];
+  }
+  const results: SearchResult[] = [];
+  for (const entry of parsed.entries ?? []) {
+    if (!entry?.id) continue;
+    const channel = entry.channel ?? entry.uploader ?? null;
+    const rawTitle = entry.title ?? "";
+    const isTopic = !!channel && /- Topic$/.test(channel);
+    const split = splitTitle(rawTitle, channel);
+    results.push({
+      videoId: entry.id,
+      title: rawTitle,
+      rawTitle,
+      artist: entry.artist ?? split.artist,
+      channel,
+      durationMs: Math.round((entry.duration ?? 0) * 1000),
+      thumbnailUrl: entry.thumbnail ?? thumbFor(entry.id),
+      downloaded: false,
+      trackId: null,
+      viewCount: entry.view_count ?? null,
+      kind: isTopic ? "song" : "video",
+      score: 0,
+    });
+  }
+  return results;
+}
+
+function mimeFor(ext: string): string {
+  return MIME_BY_EXT[ext.toLowerCase()] ?? "application/octet-stream";
+}
+
+function clearIncoming(videoId: string): void {
+  for (const name of listIncoming(videoId)) {
+    try {
+      unlinkSync(join(INCOMING_DIR, name));
+    } catch {
+      /* best effort */
+    }
+  }
+}
+
+function listIncoming(videoId: string): string[] {
+  try {
+    return readdirSync(INCOMING_DIR).filter((f) => f === videoId || f.startsWith(`${videoId}.`));
+  } catch {
+    return [];
+  }
+}
+
+/** Pick a library path that does not collide with an existing file. */
+function targetPath(artist: string, title: string, videoId: string, ext: string): { path: string; fileName: string } {
+  const stem = sanitizeFilename(`${artist} - ${title} [${videoId}]`, 110);
+  let fileName = `${stem}.${ext}`;
+  let path = join(MUSIC_DIR, fileName);
+  let counter = 2;
+  while (existsSync(path)) {
+    fileName = `${stem} (${counter}).${ext}`;
+    path = join(MUSIC_DIR, fileName);
+    counter++;
+  }
+  return { path, fileName };
+}
+
+export interface DownloadOptions {
+  videoId: string;
+  /** Artist/title hints (e.g. from a Spotify match) to improve metadata. */
+  hintArtist?: string | null;
+  hintTitle?: string | null;
+  hintAlbum?: string | null;
+  onProgress?: (update: ProgressUpdate) => void;
+  onTitle?: (title: string, artist: string) => void;
+  signal?: AbortSignal;
+}
+
+/**
+ * Download one track: best audio -> m4a, plus cover art and an info.json that
+ * carries the authoritative metadata.
+ */
+export function downloadAudio(options: DownloadOptions): DownloadHandle {
+  const { videoId } = options;
+  mkdirSync(INCOMING_DIR, { recursive: true });
+  clearIncoming(videoId);
+
+  const args = [
+    ...baseArgs(),
+    "-f",
+    "bestaudio",
+    "-x",
+    "--audio-format",
+    AUDIO_FORMAT,
+    "--audio-quality",
+    AUDIO_QUALITY,
+    "--write-info-json",
+    "--write-thumbnail",
+    "--convert-thumbnails",
+    "jpg",
+    "--embed-metadata",
+    "--paths",
+    INCOMING_DIR,
+    "-o",
+    "%(id)s.%(ext)s",
+    "--progress",
+    "--newline",
+    "--progress-template",
+    "download:PROG|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s",
+    watchUrl(videoId),
+  ];
+
+  const proc = Bun.spawn({ cmd: [YTDLP, ...args], stdout: "pipe", stderr: "pipe" });
+
+  let canceled = false;
+  const cancel = () => {
+    if (canceled) return;
+    canceled = true;
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      /* already gone */
+    }
+    setTimeout(() => {
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        /* already gone */
+      }
+    }, 3000);
+  };
+  options.signal?.addEventListener("abort", cancel, { once: true });
+
+  const result = (async (): Promise<DownloadResult> => {
+    const decoder = new TextDecoder();
+    let buffer = "";
+    const stderrChunks: string[] = [];
+
+    const consume = (text: string) => {
+      buffer += text;
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const line = stripAnsi(rawLine).trim();
+        if (!line) continue;
+        if (line.startsWith("PROG|")) {
+          const [, doneStr, totalStr, estStr, speed, eta] = line.split("|");
+          const done = Number(doneStr);
+          const total = Number(totalStr) || Number(estStr);
+          const progress = Number.isFinite(done) && Number.isFinite(total) && total > 0 ? Math.min(1, done / total) : 0;
+          options.onProgress?.({
+            progress: Number.isFinite(progress) ? progress : 0,
+            speed: speed && speed !== "N/A" ? speed.trim() : null,
+            eta: eta && eta !== "N/A" ? eta.trim() : null,
+          });
+        } else if (line.startsWith("[ExtractAudio]") || line.startsWith("[download] Destination")) {
+          options.onProgress?.({ progress: 1, speed: null, eta: null });
+        }
+      }
+    };
+
+    const stderrTask = (async () => {
+      for await (const chunk of iterateStream(proc.stderr as ReadableStream<Uint8Array>)) {
+        stderrChunks.push(decoder.decode(chunk, { stream: true }));
+      }
+    })();
+    for await (const chunk of iterateStream(proc.stdout as ReadableStream<Uint8Array>)) {
+      consume(decoder.decode(chunk, { stream: true }));
+    }
+    await stderrTask;
+    const code = await proc.exited;
+
+    if (canceled) throw new Error("canceled");
+    if (code !== 0) {
+      const tail = stripAnsi(stderrChunks.join("")).trim().split("\n");
+      const message = [...tail].reverse().find((l) => l.includes("ERROR")) ?? tail[tail.length - 1] ?? `exit ${code}`;
+      throw new Error(message.trim());
+    }
+
+    // ---- figure out what landed on disk
+    const { readdirSync } = await import("node:fs");
+    const produced = readdirSync(INCOMING_DIR).filter((f) => f === videoId || f.startsWith(`${videoId}.`));
+    const infoName = produced.find((f) => f.endsWith(".info.json"));
+    const coverName = produced.find((f) => /\.(jpg|jpeg|png|webp)$/i.test(f));
+    const audioName = produced.find((f) => f === `${videoId}.${AUDIO_FORMAT}` || /\.(m4a|mp3|opus|ogg|webm|flac|aac|wav)$/i.test(f));
+    if (!audioName) throw new Error("yt-dlp reported success but no audio file was produced");
+
+    let info: InfoJson = {};
+    if (infoName) {
+      try {
+        info = JSON.parse(readFileSync(join(INCOMING_DIR, infoName), "utf8")) as InfoJson;
+      } catch {
+        info = {};
+      }
+    }
+    const meta = metaFromInfo(info, videoId);
+    const split = splitTitle(meta.rawTitle, meta.channel);
+    const title = options.hintTitle?.trim() || info.track?.trim() || split.title;
+    const artist = options.hintArtist?.trim() || info.artist?.trim() || split.artist || (meta.channel ?? "").replace(/\s*-\s*Topic$/, "");
+    const album = options.hintAlbum?.trim() || info.album?.trim() || null;
+    options.onTitle?.(title, artist);
+
+    const ext = audioName.split(".").pop() as string;
+    const { path: finalPath, fileName } = targetPath(artist || "Unknown artist", title, videoId, ext);
+    renameSync(join(INCOMING_DIR, audioName), finalPath);
+
+    let coverPath: string | null = null;
+    if (coverName) {
+      const dest = join(COVERS_DIR, `${videoId}.jpg`);
+      try {
+        if (existsSync(dest)) unlinkSync(dest);
+        renameSync(join(INCOMING_DIR, coverName), dest);
+        coverPath = dest;
+      } catch {
+        coverPath = null;
+      }
+    }
+    // clean up the leftover info json
+    if (infoName) {
+      try {
+        unlinkSync(join(INCOMING_DIR, infoName));
+      } catch {
+        /* ignore */
+      }
+    }
+
+    return {
+      meta,
+      title,
+      artist,
+      album,
+      filePath: finalPath,
+      fileName,
+      fileSize: statSync(finalPath).size,
+      mime: mimeFor(ext),
+      coverPath,
+    };
+  })();
+
+  result.catch(() => {
+    /* handled by the caller */
+  });
+
+  return { result, cancel };
+}
+
+/** Delete a downloaded file (and cover) from disk. Best effort. */
+export function removeFiles(filePath: string, coverPath: string | null): void {
+  try {
+    if (filePath.startsWith(MUSIC_DIR) && existsSync(filePath)) unlinkSync(filePath);
+  } catch (err) {
+    log("ytdlp", "could not delete", filePath, (err as Error).message);
+  }
+  if (coverPath) {
+    try {
+      if (existsSync(coverPath)) unlinkSync(coverPath);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function isInsideMusicDir(path: string): boolean {
+  const root = resolve(MUSIC_DIR);
+  const target = resolve(path);
+  return target === root || target.startsWith(`${root}/`);
+}
