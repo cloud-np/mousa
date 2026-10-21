@@ -106,33 +106,66 @@ The server prints the addresses it is reachable on at startup. Downloads land in
 ## Deploying on the homeserver
 
 mousa runs on `cloudserver` as one container next to the media stack, and the group reaches
-it over Tailscale. Everything below runs on cloudserver as `cloud-np` (uid/gid 1000, the user
-the container runs as).
+it at **https://music.cloud-np.eu**. nginx-proxy-manager (NPM) terminates TLS with the
+`*.cloud-np.eu` wildcard certificate and forwards to the container; the DNS name points at
+cloudserver's Tailscale IP (`100.81.215.90`), so only devices on the tailnet can reach it.
+(`tailscale serve` is not needed.)
 
-### 1. Clone and prepare
-
-```bash
-git clone <repo-url> ~/mousa && cd ~/mousa
-mkdir -p deploy/data /mnt/storage/non-critical/media/mousa
-cp .env.example deploy/.env     # optional: MOUSA_TOKEN, Spotify/Google credentials, path overrides
+```
+phone / laptop (Tailscale) ──https──▶ nginx-proxy-manager :443 ──proxy-hosts──▶ mousa:8787
+Lidarr ──servarrnetwork──▶ http://mousa:8787/api/library/scan?async=1  (webhook)
 ```
 
-Create the two directories yourself before the first start: Docker creates a missing bind
+The server cannot clone the private repository (it has no GitHub credentials), so code is
+shipped from a laptop with [`deploy/push.sh`](deploy/push.sh). The server-side commands below
+run on cloudserver as `cloud-np` (uid/gid 1000, the user the container runs as).
+
+### 1. Prepare the server (first time only)
+
+```bash
+# on cloudserver
+mkdir -p -m 700 ~/mousa && mkdir -p ~/mousa/deploy/data /mnt/storage/non-critical/media/mousa
+```
+
+Create both directories yourself before the first start: Docker creates a missing bind
 mount source as root, and the container (running as 1000:1000) could then not write to it.
 
-**Accounts:** sign-up is closed, so put the group's accounts in `deploy/.env` before the first
-start — `MOUSA_SEED_USERS=you@example.com:a-long-password,...` (the first one becomes the
-admin) and, for people who will use Google, `MOUSA_ALLOWED_EMAILS`. See [Small auth](#small-auth).
+Then, from the laptop, put the two secret files in place, piping them over ssh so they are
+never printed or stored anywhere else (`deploy/.env` and `deploy/secrets/` are gitignored,
+kept out of the image, and left alone by `push.sh`):
+
+```bash
+# on the laptop, in the repository; ssh to the Tailscale IP (the bare name `cloudserver`
+# can resolve to a LAN IPv6 address)
+S="ssh -i ~/.ssh/cloudserver cloud-np@100.81.215.90"
+$S 'umask 077; cat > ~/mousa/deploy/.env' < deploy/.env            # see "Settings" below
+grep '^//npm.pkg.github.com/:_authToken=' ~/.npmrc | cut -d= -f2- | tr -d '\n' |
+  $S 'umask 077; mkdir -p -m 700 ~/mousa/deploy/secrets; cat > ~/mousa/deploy/secrets/node_auth_token'
+```
+
+**Settings** (`deploy/.env` on the server, mode 600; every key is in [`.env.example`](.env.example)):
+
+- `MOUSA_SEED_USERS=you@example.com:a-long-password,...` — sign-up is closed, so this is how
+  the group's accounts come to exist (the first one becomes the admin); for people who will
+  use Google, also `MOUSA_ALLOWED_EMAILS`. See [Small auth](#small-auth).
+- `MOUSA_PUBLIC_URL=https://music.cloud-np.eu` — compose defaults to it already; OAuth
+  redirects (Google, Spotify) are built from it and it is a trusted origin for sign-in.
+- `MOUSA_TRUSTED_PROXIES=172.19.0.0/16` — compose defaults to it already: NPM connects from
+  its (unpinned) address on `proxy-hosts`, and its `X-Forwarded-For` then names the browser,
+  so sign-in rate limiting (3 attempts / 10 s) is per device rather than for everyone at once.
+- Optional: `MOUSA_TOKEN`, `SPOTIFY_CLIENT_ID`, `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`, and
+  the host paths `LIDARR_MUSIC` / `MOUSA_DOWNLOADS_DIR`.
 
 #### Building on cloudserver: the package token
 
 The image installs the fleet's shared auth package, `@cloud-np/auth`, from GitHub Packages
 (`.npmrc` maps the `@cloud-np` scope there), and GitHub Packages needs a token even to read.
-Create a GitHub **classic** personal access token with only the `read:packages` scope and
-store it next to the compose file, readable by you alone:
+It is a GitHub **classic** personal access token with only the `read:packages` scope — the
+same one as in the laptop's `~/.npmrc` — stored in `~/mousa/deploy/secrets/node_auth_token`
+(mode 600, directory 700) as shown above, or by hand:
 
 ```bash
-mkdir -p deploy/secrets
+mkdir -p -m 700 deploy/secrets
 install -m 600 /dev/stdin deploy/secrets/node_auth_token <<< "ghp_your_token_here"
 ```
 
@@ -142,17 +175,31 @@ the `bun install` step only and strips it in the same step, so the token never l
 image layer. Running mousa itself needs no token — only building does. (For a local
 `bun install` outside Docker, put `//npm.pkg.github.com/:_authToken=<token>` in `~/.npmrc`.)
 
-### 2. Build and start
+### 2. Ship, build and start
 
 ```bash
-docker compose -f deploy/compose.yaml up -d --build
-docker compose -f deploy/compose.yaml logs -f       # wait for "ready", then Ctrl-C
-curl -s http://localhost:8787/api/health            # {"ok":true,...,"ytdlpAvailable":true,...}
+# on the laptop: commit first — only committed content is shipped
+deploy/push.sh            # HEAD; or `deploy/push.sh <commit|tag|branch>`
+```
+
+`push.sh` streams `git archive` of the commit into `~/mousa` on cloudserver (tracked files
+are replaced and files deleted from the repo are deleted there; the server's `deploy/.env`,
+`deploy/secrets/` and `deploy/data/` are never touched), records the commit in
+`~/mousa/.deployed-commit`, runs `docker compose -f deploy/compose.yaml up -d --build` there
+and waits for the health check. `MOUSA_DEPLOY_HOST`, `MOUSA_DEPLOY_DIR`,
+`MOUSA_DEPLOY_SSH_KEY` override the defaults; `MOUSA_DEPLOY_NO_BUILD=1` ships the code only.
+
+On the server, to look at it:
+
+```bash
+cd ~/mousa
+docker compose -f deploy/compose.yaml logs -f       # "seeded 1 account(s)", "admin role given to …", "ready"
+curl -s http://127.0.0.1:8787/api/health            # {"ok":true,...,"ytdlpAvailable":true,...}
 ```
 
 [`deploy/compose.yaml`](deploy/compose.yaml) builds the [`Dockerfile`](Dockerfile) (Bun 1.4.3
-on Alpine, ffmpeg, the latest yt-dlp, production `node_modules`), runs it as `1000:1000` with
-`restart: unless-stopped` and a health check on `/api/health`, and mounts:
+on Alpine, ffmpeg, the latest yt-dlp, production `node_modules`), runs it as `1000:1000`,
+named `mousa`, with `restart: unless-stopped` and a health check on `/api/health`, and mounts:
 
 | Host | Container | What |
 | --- | --- | --- |
@@ -162,69 +209,72 @@ on Alpine, ffmpeg, the latest yt-dlp, production `node_modules`), runs it as `10
 
 The host paths can be changed with `LIDARR_MUSIC` and `MOUSA_DOWNLOADS_DIR` in `deploy/.env`.
 Compose reads that file for its `${...}` values and also passes it into the container, so
-`MOUSA_TOKEN`, `SPOTIFY_CLIENT_ID`, `GOOGLE_CLIENT_ID` and the rest go there too.
+`MOUSA_TOKEN`, `SPOTIFY_CLIENT_ID`, `GOOGLE_CLIENT_ID` and the rest go there too. (Use
+`docker compose config --no-interpolate` to inspect the file: without it compose prints the
+resolved values, passwords included.)
 
-The container uses **host networking** (`network_mode: host`): the server sees the host's
-real interfaces (LAN and `tailscale0`), `tailscale serve` can proxy to `127.0.0.1:8787`, and
-Lidarr's container can reach it on the host's LAN IP. It also means port 8787 is open on the
-home LAN — set `MOUSA_TOKEN` if you don't trust every device there.
+**Networks.** The container joins two networks that already exist on cloudserver (created by
+its infra, `external: true` here): `proxy-hosts`, where NPM reaches it as `mousa:8787`, and
+`servarrnetwork`, where Lidarr reaches it for the webhook. Nothing is published on the LAN or
+the Tailscale IP; `127.0.0.1:8787` on the host is there for debugging (`curl`) only.
 
-### 3. HTTPS with `tailscale serve`
+### 3. HTTPS through nginx-proxy-manager
 
-```bash
-sudo tailscale serve --bg --https=8443 http://127.0.0.1:8787
-tailscale serve status          # https://cloudserver.amberjack-teeth.ts.net:8443 -> http://127.0.0.1:8787
+One proxy host in NPM (Hosts → Proxy Hosts; it is id 19 on cloudserver), set up like the other
+`*.cloud-np.eu` hosts:
+
+| Setting | Value |
+| --- | --- |
+| Domain | `music.cloud-np.eu` (DNS: Cloudflare, an A record to `100.81.215.90`, not proxied) |
+| Forward | `http` → `mousa` : `8787` |
+| Options | Websockets support on; Block common exploits off; cache off |
+| SSL | the uploaded `*.cloud-np.eu` wildcard certificate; Force SSL, HTTP/2 on; HSTS off |
+
+and in **Advanced → Custom Nginx Configuration**:
+
+```nginx
+proxy_buffering off;          # live player updates (SSE, /api/player/events) arrive at once
+proxy_cache off;
+proxy_read_timeout 3600s;     # long-lived event streams and audio
+proxy_send_timeout 3600s;
+client_max_body_size 25m;     # Exportify CSV uploads can be several MB
 ```
 
-That publishes **https://cloudserver.amberjack-teeth.ts.net:8443** to the tailnet only (this is
-`serve`, not Funnel — nothing is exposed to the internet). It is on 8443 rather than 443
-because on cloudserver port 443 belongs to nginx-proxy-manager, and a `tailscale serve` on 443
-would clash with it or shadow it on the Tailscale IP, breaking the other services reached
-through NPM. `tailscale serve status` shows what is served on which port. It needs MagicDNS
-and HTTPS certificates enabled for the tailnet (admin console → DNS; `tailscale serve`
-prints a link if they are off), and the very first request waits a few seconds while the
-certificate is issued. `--bg` keeps the setting across reboots;
-`sudo tailscale serve --https=8443 off` removes it.
+NPM's standard proxy settings pass `Host`, `X-Forwarded-Proto`, `X-Forwarded-For` and
+`X-Real-IP`, which is what mousa needs: it marks session cookies `Secure` when
+`X-Forwarded-Proto` is `https`, and with `MOUSA_TRUSTED_PROXIES` it reads the browser's address
+from `X-Forwarded-For`.
 
-HTTPS is not optional here: the PWA's service worker only runs on a secure origin, and Google
-sign-in only accepts an https redirect URI.
-
-`tailscale serve` hands the server plain http on localhost, so the server cannot know the
-public https address on its own. That is why compose sets
-`MOUSA_PUBLIC_URL=https://cloudserver.amberjack-teeth.ts.net:8443` — OAuth redirects are built
-from it. Override it in `deploy/.env` if the tailnet name changes. (Session cookies are marked
-`Secure` per request, only when the request arrived over https — `tailscale serve` says so
-in `X-Forwarded-Proto` — so they work on plain http too.)
+HTTPS is not optional: the PWA's service worker only runs on a secure origin, and Google
+sign-in only accepts an https redirect URI. Because the name is a public domain with a real
+certificate, it also works for both (`https://music.cloud-np.eu/api/auth/callback/google`,
+`https://music.cloud-np.eu/api/spotify/callback`).
 
 ### 4. Which address to use
 
-- **https://cloudserver.amberjack-teeth.ts.net:8443** — for everyone, on every device (Tailscale
-  connected). Use this one: installing the app (service worker) and Google sign-in need it.
-- **http://100.81.215.90:8787** (the Tailscale IP) — a fallback when a device's MagicDNS isn't
-  working. Everything else works there, email sign-in included, but it is plain http: the
-  app can't be installed from it and Google sign-in isn't available.
-- **Not** the bare name `cloudserver`: on the home LAN the Pi-hole may resolve it to a LAN
-  IPv6 address instead of the Tailscale one, and the HTTPS certificate is only valid for the
-  full `*.ts.net` name.
-
-No `MOUSA_EXTRA_ORIGINS` is needed for any of these: same-origin requests from local names
-(IP literals, single-label hostnames, `*.ts.net`, `*.local`, `*.lan`, `*.home.arpa`) are
-trusted automatically.
+- **https://music.cloud-np.eu** — for everyone, on every device, with Tailscale connected.
+  Installing the app (service worker), Google sign-in and Connect Spotify need it.
+- `http://127.0.0.1:8787` on cloudserver itself — debugging only (it is the only port
+  published). Over plain http sign-in works, but the cookie isn't `Secure`.
+- Off the tailnet the name resolves but `100.81.215.90` is unreachable, so nothing loads —
+  connect Tailscale.
 
 ### 5. Updating
 
 ```bash
-cd ~/mousa && git pull
-docker compose -f deploy/compose.yaml up -d --build
+# on the laptop, after committing
+deploy/push.sh
 ```
 
-The database in `deploy/data` and both music folders are untouched by a rebuild.
+The database in `deploy/data` and both music folders are untouched by a rebuild. To go back to
+an earlier version, `deploy/push.sh <older commit>`.
 
 **yt-dlp** is baked in from its latest release when the image is built, and YouTube changes
 break it every so often (searches or downloads start failing while everything else works).
-Refresh it by rebuilding without the layer cache:
+Refresh it by rebuilding without the layer cache, on cloudserver:
 
 ```bash
+cd ~/mousa
 docker compose -f deploy/compose.yaml build --pull --no-cache
 docker compose -f deploy/compose.yaml up -d
 docker exec mousa yt-dlp --version
@@ -239,6 +289,17 @@ JavaScript runtime, which YouTube needs; `/api/health` reports the yt-dlp versio
 If yt-dlp can't run at all, `POST /api/downloads` answers `503 ytdlp_unavailable`,
 `/api/health` shows `"ytdlpAvailable": false` with the reason in `ytdlpError`, and jobs that
 were already queued wait (rather than fail) and resume once yt-dlp is back.
+
+### 6. Removing it
+
+```bash
+# on cloudserver
+cd ~/mousa && docker compose -f deploy/compose.yaml down    # stops and removes the container
+```
+
+then delete the `music.cloud-np.eu` proxy host in NPM and the `mousa` connection in Lidarr
+(Settings → Connect). `deploy/data` (the database) and the downloads folder stay until you
+delete them.
 
 ## Lidarr
 
@@ -264,19 +325,22 @@ Lidarr: **Settings → Connect → + → Webhook**:
 | --- | --- |
 | Name | `mousa` |
 | Triggers | On Release Import, On Upgrade, On Rename, On Track Retag, On Album Delete, On Artist Delete |
-| URL | `http://<cloudserver LAN IP>:8787/api/library/scan?async=1` (find it with `hostname -I` / `ip -4 addr`) |
+| URL | `http://mousa:8787/api/library/scan?async=1` — container to container over `servarrnetwork`, which both join |
 | Method | `POST` |
-| Headers | `Authorization` = `Bearer <device token>` — required, since sign-in is required by default (create the token while signed in: account panel → *Car access*). `MOUSA_TOKEN` alone is refused; it works only with `MOUSA_REQUIRE_LOGIN=0`, and then only if `MOUSA_TOKEN` is set at all |
+| Headers | `Authorization` = `Bearer <device token>` — required, since sign-in is required by default (create the token while signed in: account panel → *Car access*, label it `lidarr`). `MOUSA_TOKEN` alone is refused; it works only with `MOUSA_REQUIRE_LOGIN=0`, and then only if `MOUSA_TOKEN` is set at all |
 
-Press **Test** (mousa logs a library scan), then **Save**.
+Press **Test**, then **Save**. mousa answers `202` and scans in the background; it logs a
+`scan: +… ~… -…` line only when the scan found something new, changed or gone, and
+`/api/health` shows the result under `scan.lastReport`. (On cloudserver this connection
+exists already: Lidarr's connection id 1, using a device token of the owner's account named
+`lidarr` — revoking that token in mousa stops the webhook.)
 
-Why the LAN IP and not `localhost`: Lidarr runs in a container on a Docker bridge network, so
-inside it `localhost` is Lidarr's own container, where nothing listens on 8787. mousa uses the
-host's network stack and listens on all of the host's addresses, and Docker routes traffic
-from bridge containers to the host's own IPs — so the LAN IP lands on mousa. (The bridge's
-gateway IP, or `host.docker.internal` after adding
-`extra_hosts: ["host.docker.internal:host-gateway"]` to Lidarr's service, work the same way.)
-If **Test** times out, a host firewall is dropping traffic from the Docker subnet to port 8787.
+Why `mousa` and not `localhost` or the host's IP: Lidarr runs in its own container, where
+`localhost` is Lidarr itself, and mousa publishes nothing on the host's LAN or Tailscale
+addresses. Both containers are on `servarrnetwork`, so Docker's DNS resolves `mousa` there.
+To check it from Lidarr's side: `docker exec lidarr curl -s -o /dev/null -w '%{http_code}\n'
+-X POST http://mousa:8787/api/library/scan?async=1` answers `401` without the token (and
+`202` with it).
 
 ### Recommended Lidarr settings and notes
 
@@ -323,12 +387,13 @@ created. The layers:
    `/api/*` request (`Authorization: Bearer <token>`, or `?token=` for audio and event
    streams). `/api/health` and `/api/me` stay open. Generate one with `openssl rand -hex 24`;
    the web app asks for it before the sign-in page (or open the app once as
-   `https://cloudserver.amberjack-teeth.ts.net:8443/?token=<token>` — it stores it and strips
+   `https://music.cloud-np.eu/?token=<token>` — it stores it and strips
    it from the address bar). That has to happen in every browser, and iOS gives Home Screen
    apps their own storage, separate from Safari. The token is a gate, **not an account**: on
-   its own it is refused with `401 sign_in_required` — people still sign in behind it. Over
-   Tailscale alone it is reasonable to leave `MOUSA_TOKEN` unset and rely on the tailnet plus
-   accounts; set it when the home LAN (where port 8787 is also reachable) isn't trusted.
+   its own it is refused with `401 sign_in_required` — people still sign in behind it. On
+   cloudserver it is reasonable to leave `MOUSA_TOKEN` unset and rely on the tailnet plus
+   accounts: mousa is reachable only through nginx-proxy-manager on the Tailscale IP (port
+   8787 is published on 127.0.0.1 alone). Set it if more than the group is on the tailnet.
 
 **Guest mode (opt-out).** `MOUSA_REQUIRE_LOGIN=0` brings back the old behaviour: no sign-in
 page, every browser gets an anonymous guest account on first load, and the server token on
@@ -362,8 +427,9 @@ the Better Auth configuration the owner's sites share (installed from GitHub Pac
   exist, and sign-in rate limiting stays on.
 * **Rate limiting:** Better Auth allows 3 sign-in attempts per 10 seconds per client. The
   client is the connecting address, or — from a trusted proxy — the one it names in
-  `X-Forwarded-For`: `tailscale serve` on 127.0.0.1 always counts as one; a proxy elsewhere
-  (nginx-proxy-manager in Docker) needs its address in `MOUSA_TRUSTED_PROXIES`.
+  `X-Forwarded-For`: a proxy on 127.0.0.1 always counts as one; a proxy elsewhere
+  (nginx-proxy-manager in Docker) needs its address or network in `MOUSA_TRUSTED_PROXIES` —
+  compose sets `172.19.0.0/16`, the `proxy-hosts` network NPM connects from on cloudserver.
 * The package also brings Better Auth's admin, bearer, two-factor and email-OTP plugins; their
   tables and columns are added to an existing database at boot, and accounts made before the
   switch are marked verified once (closed sign-up requires a verified email to sign in).
@@ -404,37 +470,38 @@ brings the button back on the sign-in page and in the account dialog.
 
 Google only accepts an **https** redirect URI (plain http is allowed for `localhost` alone)
 and refuses raw IP addresses, so a LAN or `100.x` address can never be registered. Register
-the ts.net address:
+the public name:
 
 1. Create an OAuth client in the [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
    → *Create credentials* → *OAuth client ID* → *Web application*.
 2. Add the authorized redirect URIs:
 
    ```
-   https://cloudserver.amberjack-teeth.ts.net:8443/api/auth/callback/google
+   https://music.cloud-np.eu/api/auth/callback/google
    http://localhost:8787/api/auth/callback/google      # local development only
    ```
 
 3. Put `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `deploy/.env` and run
-   `docker compose -f deploy/compose.yaml up -d`. While the OAuth consent screen is in
+   `docker compose -f deploy/compose.yaml up -d` on cloudserver. While the OAuth consent screen is in
    *Testing*, add each person's Google account as a test user.
 4. Allow each person's Google email: `MOUSA_ALLOWED_EMAILS` (or `MOUSA_SEED_USERS`, or an
    existing account with that email, which Google sign-in then links to). The allowlist
    decides who gets in; anyone else is refused at account creation.
 
-The redirect follows `MOUSA_PUBLIC_URL` (compose sets it to the ts.net address). Without it
-the redirect follows the host each request arrived on — restricted to the server's own
-addresses, so a forged `Host` header cannot redirect the callback to another domain; in that
-case also list the ts.net origin (`https://cloudserver.amberjack-teeth.ts.net:8443`) in
-`MOUSA_EXTRA_ORIGINS` so Google redirects to it are allowed.
+The redirect follows `MOUSA_PUBLIC_URL` (compose sets it to `https://music.cloud-np.eu`).
+Without it the redirect follows the host each request arrived on — restricted to the server's
+own addresses, so a forged `Host` header cannot redirect the callback to another domain; in
+that case also list the public origin (`https://music.cloud-np.eu`) in `MOUSA_EXTRA_ORIGINS`
+so Google redirects to it are allowed.
 
 ## Install on your phone / in the car
 
 **iPhone:**
 
-1. With the Tailscale app connected, open **https://cloudserver.amberjack-teeth.ts.net:8443** in
-   Safari. It has to be the https address: the service worker that makes it an installable
-   app only runs on a secure origin.
+1. With the Tailscale app connected, open **https://music.cloud-np.eu** in Safari. (The
+   name points at cloudserver's Tailscale IP, so nothing loads while Tailscale is off.) It
+   has to be the https address: the service worker that makes it an installable app only
+   runs on a secure origin.
 2. *Share → Add to Home Screen*.
 3. Open mousa from the Home Screen and sign in there. The installed app keeps its own
    storage, so a sign-in (or token) from Safari doesn't carry over. If `MOUSA_TOKEN` is set,
@@ -485,13 +552,13 @@ Environment variables (all optional). In Docker, the image sets `MOUSA_DATA_DIR=
 | `MOUSA_IMPORT_PAUSE_MS` | `15000` | Minimum pause between two batches of one import; the next batch also waits until fewer than half a batch of its downloads are pending. |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | *(unset)* | Enable "Continue with Google" (the button is hidden until both are set). Needs an https redirect URI — see [Google sign-in](#google-sign-in-optional). |
 | `BETTER_AUTH_SECRET` | *(generated)* | Session signing key. Generated once and stored in the database if unset. |
-| `MOUSA_PUBLIC_URL` | *(derived)* (compose: `https://cloudserver.amberjack-teeth.ts.net:8443`) | Pin the public URL used for auth redirects and cookies. Needed behind `tailscale serve` or any TLS proxy, where the server itself only sees plain http. A public name (e.g. behind nginx-proxy-manager) is a trusted origin as it is. Unset, it follows the host each request arrived on, restricted to the server's own addresses. |
+| `MOUSA_PUBLIC_URL` | *(derived)* (compose: `https://music.cloud-np.eu`) | Pin the public URL used for auth redirects and cookies. Needed behind nginx-proxy-manager or any TLS proxy, where the server itself only sees plain http. A public name (e.g. behind nginx-proxy-manager) is a trusted origin as it is. Unset, it follows the host each request arrived on, restricted to the server's own addresses. |
 | `MOUSA_REQUIRE_LOGIN` | `1` (on) | Everything but the web shell, `/api/health`, `/api/me`, `/api/auth/*` and the Spotify callback needs a real account (`401 sign_in_required`), the web app opens on a sign-in page, and guest (anonymous) sign-in is refused. `0` opts out: guests again, and `MOUSA_TOKEN` alone reaches the shared bucket. |
 | `MOUSA_SEED_USERS` | *(unset)* | `email:password[,email2:password2]` — accounts created at boot when missing, never reset; these emails are allowlisted. See [Seeding accounts](#seeding-accounts). Put real values only in the gitignored `.env` files. |
 | `MOUSA_ALLOWED_EMAILS` | *(unset)* | Comma-separated emails (any case) that may have an account besides the seeded ones — e.g. people whose first "Continue with Google" creates their account. Sign-up is closed; everyone else is refused. See [Accounts: shared auth, closed sign-up](#accounts-shared-auth-closed-sign-up). |
 | `MOUSA_ADMIN_EMAILS` | first `MOUSA_SEED_USERS` email | Accounts given Better Auth's `admin` role at boot (never revoked; no admin UI). Set it empty for none. |
 | `MOUSA_PRODUCTION` | *(unset)* (compose: `1`) | A deployment: one-time codes are never logged, the dev test accounts cannot exist, and sign-in rate limiting cannot be turned off. `NODE_ENV=production` counts too. |
-| `MOUSA_TRUSTED_PROXIES` | *(unset)* | IPs / IPv4 CIDRs of reverse proxies whose `X-Forwarded-For` names the client, so sign-in rate limiting (3 attempts per 10 s per client) tells browsers apart. 127.0.0.1 (`tailscale serve`) is always trusted; add nginx-proxy-manager's Docker address or network. |
+| `MOUSA_TRUSTED_PROXIES` | *(unset)* (compose: `172.19.0.0/16`) | IPs / IPv4 CIDRs of reverse proxies whose `X-Forwarded-For` names the client, so sign-in rate limiting (3 attempts per 10 s per client) tells browsers apart. 127.0.0.1 is always trusted; add nginx-proxy-manager's Docker address or network (on cloudserver: `proxy-hosts`, 172.19.0.0/16). |
 | `MOUSA_AUTH_RATE_LIMIT` | `1` (on) | `0` turns Better Auth's rate limiting off — for test suites that sign in many times in a row only. Ignored with `MOUSA_PRODUCTION`. |
 | `MOUSA_EXTRA_ORIGINS` | *(unset)* | Comma-separated extra origins allowed to call the auth endpoints. Same-origin requests from local names (IP literals, single-label hostnames, `*.ts.net`, `*.local`, `*.lan`, `*.home.arpa`) are trusted automatically, so Tailscale access needs none. Use it for public domains, and for Google redirects on a ts.net name when `MOUSA_PUBLIC_URL` doesn't already name it. |
 | `MOUSA_YTDLP_AUTOUPDATE` | `0` | Docker image only: `1` runs `yt-dlp -U` when the container starts. |
@@ -653,7 +720,7 @@ development-mode app — and a development-mode app allows **at most 5 users**.
    http only for loopback IPs and refuses `localhost`):
 
    ```
-   https://cloudserver.amberjack-teeth.ts.net:8443/api/spotify/callback
+   https://music.cloud-np.eu/api/spotify/callback
    http://127.0.0.1:8787/api/spotify/callback      # local development only
    ```
 
