@@ -16,6 +16,8 @@ import {
   recentlyPlayed,
   scanLibrary,
   stats as libraryStats,
+  TRACK_SORTS,
+  type TrackSort,
 } from "./library.ts";
 import {
   addTracksToPlaylist,
@@ -33,19 +35,23 @@ import {
 import {
   activeCount,
   cancelJob,
+  checkYtdlp,
   clearJobs,
   enqueueDownloads,
   listJobs,
+  ytdlpAvailability,
 } from "./downloads.ts";
 import * as player from "./player.ts";
 import {
   bearerToken,
   createDeviceToken,
   googleConfigured,
+  isDeviceToken,
   listDeviceTokens,
   LOCAL_USER_ID,
   resolveUser,
   revokeDeviceToken,
+  SIGN_UP_ENABLED,
   type AuthUser,
 } from "./auth.ts";
 import { REQUIRE_LOGIN } from "./config.ts";
@@ -53,6 +59,7 @@ import { matchTracks, type MatchResult } from "./matcher.ts";
 import { searchYtMusic, suggest } from "./ytmusic.ts";
 import {
   hasSpotifyCredentials,
+  libraryArtist,
   parsePastedText,
   resolveSpotifyPlaylist,
   searchSpotifyPlaylist,
@@ -60,6 +67,38 @@ import {
   type ResolvedSpotifyPlaylist,
 } from "./spotify.ts";
 import { ytDlpVersion } from "./ytdlp.ts";
+import { canonicalUrl, readSpotifyRef } from "./spotify.ts";
+import {
+  beginSpotifyConnect,
+  browserOrigin,
+  disconnectSpotify,
+  finishSpotifyConnect,
+  isSpotifyConnected,
+  listSpotifyPlaylists,
+  readLikedSongs,
+  resolveSpotifyForUser,
+  SpotifyApiError,
+  spotifyConnectConfigured,
+  SpotifyReconnectError,
+  spotifyStatus,
+} from "./spotify-connect.ts";
+import {
+  cancelImportJob,
+  createImportJob,
+  deleteImportJob,
+  extendImportJob,
+  findActiveImportJob,
+  findEmbedTruncatedJob,
+  getImportJob,
+  listImportJobs,
+  listImportJobTracks,
+  pastedSourceKey,
+  pauseImportJob,
+  pickImportTrack,
+  resumeImportJob,
+  type TrackFilter,
+  upgradeImportJob,
+} from "./imports.ts";
 import {
   asBool,
   asInt,
@@ -97,6 +136,15 @@ function on(method: string, pattern: string, handler: Handler): void {
   routes.push({ method, segments: pattern.split("/").filter(Boolean), handler });
 }
 
+/** A malformed escape (`/api/tracks/%E0%A4%A`) is the caller's mistake, not a 500. */
+function decodeParam(part: string): string {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    fail(400, "invalid_path", `malformed percent-encoding in "${part}"`);
+  }
+}
+
 function matchRoute(method: string, pathname: string): { handler: Handler; params: Record<string, string> } | null {
   const parts = pathname.split("/").filter(Boolean);
   let methodMismatch = false;
@@ -111,7 +159,7 @@ function matchRoute(method: string, pathname: string): { handler: Handler; param
     for (let i = 0; i < parts.length; i++) {
       const seg = route.segments[i] as string;
       const part = parts[i] as string;
-      if (seg.startsWith(":")) params[seg.slice(1)] = decodeURIComponent(part);
+      if (seg.startsWith(":")) params[seg.slice(1)] = decodeParam(part);
       else if (seg !== part) {
         ok = false;
         break;
@@ -125,26 +173,36 @@ function matchRoute(method: string, pathname: string): { handler: Handler; param
 
 // ---------------------------------------------------------------- auth
 
+/**
+ * The MOUSA_TOKEN gate. The server token or a device token passes it, in either form:
+ * `Authorization: Bearer …`, or `?token=…` for EventSource and media elements, which
+ * cannot set headers. Who the caller *is* is resolveUser()'s job, not this one's.
+ */
 export function authorized(req: Request, url: URL): boolean {
   if (!TOKEN) return true;
   const header = req.headers.get("authorization");
-  if (header?.startsWith("Bearer ") && header.slice(7) === TOKEN) return true;
-  if (url.searchParams.get("token") === TOKEN) return true;
-  // EventSource cannot set headers, so the stream endpoints also accept the query token
-  return false;
+  const presented = [
+    header?.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : null,
+    url.searchParams.get("token")?.trim() || null,
+  ];
+  return presented.some((token) => !!token && (token === TOKEN || isDeviceToken(token)));
 }
 
 // ---------------------------------------------------------------- library
 
 on("GET", "/api/health", async () => {
-  const version = await ytDlpVersion();
+  // re-probed periodically, so installing yt-dlp while the server runs is picked up
+  const ytdlp = await ytdlpAvailability();
+  const version = ytdlp.available ? (ytdlp.version ?? (await ytDlpVersion())) : null;
   return json({
     ok: true,
     version: VERSION,
     musicDir: MUSIC_DIR,
     dbTracks: (db.query("SELECT COUNT(*) AS n FROM tracks").get() as { n: number }).n,
     ytdlp: version,
-    ytdlpAvailable: version !== null,
+    ytdlpAvailable: ytdlp.available,
+    // why downloads are unavailable, when they are (null otherwise)
+    ytdlpError: ytdlp.error,
     spotifyApi: hasSpotifyCredentials(),
     activeDownloads: activeCount(),
     audioFormat: AUDIO_FORMAT,
@@ -154,17 +212,33 @@ on("GET", "/api/health", async () => {
   });
 });
 
+/**
+ * A whole-number query parameter. Anything unparseable ("abc") falls back to the default
+ * and fractions are truncated, instead of reaching SQLite as a 500 "datatype mismatch".
+ */
+function intParam(url: URL, name: string, fallback: number): number {
+  const raw = url.searchParams.get(name);
+  if (raw === null || raw.trim() === "") return fallback;
+  const n = Number(raw);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
+/** `:id` of a track route; anything that is not a row id is simply not found. */
+function trackIdParam(raw: string | undefined): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) fail(404, "not_found", "track not found");
+  return id;
+}
+
 on("GET", "/api/tracks", ({ url }) => {
   const sortParam = url.searchParams.get("sort") ?? "added";
-  const sort = (["added", "title", "artist", "plays", "duration"] as const).includes(sortParam as never)
-    ? (sortParam as "added" | "title" | "artist" | "plays" | "duration")
-    : "added";
+  const sort = TRACK_SORTS.includes(sortParam as TrackSort) ? (sortParam as TrackSort) : "added";
   const result = listTracks({
     q: url.searchParams.get("q") ?? undefined,
     sort,
     order: url.searchParams.get("order") === "asc" ? "asc" : url.searchParams.get("order") === "desc" ? "desc" : undefined,
-    limit: Number(url.searchParams.get("limit") ?? 500),
-    offset: Number(url.searchParams.get("offset") ?? 0),
+    limit: intParam(url, "limit", 500),
+    offset: intParam(url, "offset", 0),
   });
   return json(result);
 });
@@ -175,20 +249,32 @@ on("GET", "/api/artists", () => json({ artists: listArtists() }));
  * This account's play history — the read side of what `recordPlay` has always written.
  */
 on("GET", "/api/recent", ({ url, userId }) => {
-  const limit = Number(url.searchParams.get("limit") ?? 20);
-  return json({ tracks: recentlyPlayed(userId, Number.isFinite(limit) ? limit : 20) });
+  return json({ tracks: recentlyPlayed(userId, intParam(url, "limit", 20)) });
 });
 
 /**
  * Who am I? Open (like /api/health) so the UI can decide whether to show sign-in
  * before it has any credential.
  */
-on("GET", "/api/me", async ({ req }) => {
-  const user = await resolveUser(req);
+on("GET", "/api/me", async ({ req, url }) => {
+  const resolved = await resolveUser(req);
+  // The server token alone is not anybody: report no user, so a browser holding it still
+  // signs in (or, with MOUSA_REQUIRE_LOGIN=0, starts its own guest session) instead of
+  // sharing one.
+  const user = resolved?.via === "legacy" ? null : resolved;
   return json({
     user,
+    // the request carried the shared server token (and nothing more specific)
+    tokenAccess: resolved?.via === "legacy",
+    // the MOUSA_TOKEN gate would let this request through (always true without MOUSA_TOKEN),
+    // so a client knows whether to ask for the server token before showing sign-in
+    tokenAccepted: authorized(req, url),
     signedIn: !!user && !user.isAnonymous,
+    // the UI shows "Continue with Google" only when this is true
     googleEnabled: googleConfigured(),
+    // sign-up is closed (accounts come from the owner): the UI shows no "Create account"
+    signUpEnabled: SIGN_UP_ENABLED,
+    // sign-in is required before anything but these probes works; no guest sessions
     requireLogin: REQUIRE_LOGIN,
   });
 });
@@ -228,17 +314,32 @@ on("DELETE", "/api/device-tokens/:id", ({ params, user }) => {
   return json({ deleted: true, tokens: listDeviceTokens(account.id) });
 });
 
-on("POST", "/api/library/scan", async () => json(await scanLibrary()));
+/**
+ * Rescan the music folders. `?async=1` answers 202 at once and scans in the background —
+ * what a Lidarr "On Import" webhook wants. A scan asked for while one runs is queued to
+ * run once more afterwards, never dropped.
+ */
+on("POST", "/api/library/scan", async ({ url }) => {
+  const async = url.searchParams.get("async");
+  if (async !== null && !["0", "false", "no"].includes(async.toLowerCase())) {
+    void scanLibrary();
+    return json({ accepted: true, scan: currentScanState() }, { status: 202 });
+  }
+  return json(await scanLibrary());
+});
 
 on("GET", "/api/tracks/:id", ({ params }) => {
-  const track = getTrack(Number(params.id));
+  const track = getTrack(trackIdParam(params.id));
   if (!track) fail(404, "not_found", "track not found");
   return json(track);
 });
 
 on("DELETE", "/api/tracks/:id", ({ params, url }) => {
-  const ok = deleteTrack(Number(params.id), url.searchParams.get("files") === "true");
-  if (!ok) fail(404, "not_found", "track not found");
+  const result = deleteTrack(trackIdParam(params.id), url.searchParams.get("files") === "true");
+  if (result === "not_found") fail(404, "not_found", "track not found");
+  if (result === "read_only") {
+    fail(409, "read_only", "this track lives in a read-only library folder; remove it there (e.g. in Lidarr)");
+  }
   return json({ deleted: true });
 });
 
@@ -258,7 +359,7 @@ on("GET", "/api/tracks/:id/stream", ({ req, params }) => {
   const baseHeaders: Record<string, string> = {
     "Content-Type": type,
     "Accept-Ranges": "bytes",
-    "Cache-Control": "public, max-age=3600",
+    "Cache-Control": "private, max-age=3600",
     ETag: `"${track.id}-${size}"`,
   };
 
@@ -314,12 +415,16 @@ on("HEAD", "/api/tracks/:id/stream", ({ params }) => {
   });
 });
 
+const IMAGE_TYPES: Record<string, string> = { png: "image/png", webp: "image/webp", gif: "image/gif" };
+
 on("GET", "/api/tracks/:id/cover", ({ req, params }) => {
-  const track = getTrack(Number(params.id));
+  const track = getTrack(trackIdParam(params.id));
   if (!track) fail(404, "not_found", "track not found");
   if (track.coverPath && existsSync(track.coverPath)) {
+    // covers come from yt-dlp (jpg), a cover.jpg/.png beside the music, or embedded art
+    const ext = track.coverPath.slice(track.coverPath.lastIndexOf(".") + 1).toLowerCase();
     return new Response(Bun.file(track.coverPath), {
-      headers: { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=86400" },
+      headers: { "Content-Type": IMAGE_TYPES[ext] ?? "image/jpeg", "Cache-Control": "private, max-age=86400" },
     });
   }
   // Fall back to proxying the YouTube thumbnail so clients can rely on our origin
@@ -338,7 +443,9 @@ function annotate(results: SearchResult[]): SearchResult[] {
   const ids = results.map((r) => r.videoId);
   const placeholders = ids.map(() => "?").join(",");
   const rows = db
-    .query(`SELECT id, video_id FROM tracks WHERE video_id IN (${placeholders})`)
+    // a missing (temporarily absent) file is not "downloaded": offering the download again
+    // lets it re-link to the same row
+    .query(`SELECT id, video_id FROM tracks WHERE missing = 0 AND video_id IN (${placeholders})`)
     .all(...ids) as { id: number; video_id: string }[];
   const byVideo = new Map(rows.map((r) => [r.video_id, r.id]));
   return results.map((r) => {
@@ -349,7 +456,10 @@ function annotate(results: SearchResult[]): SearchResult[] {
 
 on("GET", "/api/search", async ({ url }) => {
   const query = url.searchParams.get("q") ?? "";
-  const limit = Math.min(40, Math.max(1, Number(url.searchParams.get("limit") ?? 15)));
+  // "?limit=abc" is NaN, which would clamp to NaN and slice nothing: an absent or
+  // unreadable limit falls through to searchYtMusic's default (MOUSA_SEARCH_LIMIT)
+  const requested = Number(url.searchParams.get("limit") || Number.NaN);
+  const limit = Number.isFinite(requested) ? Math.min(40, Math.max(1, Math.trunc(requested))) : undefined;
   if (!query.trim()) return json({ query, results: [] });
   const results = await searchYtMusic(query, limit);
   return json({ query, results: annotate(results) });
@@ -362,27 +472,38 @@ on("GET", "/api/suggest", async ({ url }) => {
 
 // ---------------------------------------------------------------- downloads
 
-on("POST", "/api/downloads", async ({ req }) => {
+/** A YouTube video id: 11 characters of base64url. Anything else would only fail in yt-dlp. */
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
+
+function videoIdOf(value: unknown, field: string): string {
+  const videoId = asString(value, field).trim();
+  if (!VIDEO_ID.test(videoId)) fail(400, "invalid_field", `${field} must be an 11-character YouTube video id`);
+  return videoId;
+}
+
+on("POST", "/api/downloads", async ({ req, userId }) => {
   const body = await readJson(req);
   const playlistId = body.playlistId === undefined || body.playlistId === null ? null : asInt(body.playlistId, "playlistId");
+  // only into the caller's own playlist; otherwise the track would silently go nowhere
+  if (playlistId !== null && !getPlaylist(userId, playlistId)) fail(404, "not_found", "playlist not found");
 
   const videoIdsRaw = body.videoIds;
-  const items: { videoId: string; title?: string; artist?: string; thumbnailUrl?: string | null; playlistId: number | null; position?: number | null }[] = [];
+  const items: { videoId: string; title?: string; artist?: string; thumbnailUrl?: string | null; playlistId: number | null; userId: string }[] = [];
 
   if (Array.isArray(videoIdsRaw)) {
     for (const entry of videoIdsRaw) {
-      if (typeof entry === "string") items.push({ videoId: entry, playlistId });
+      if (typeof entry === "string") items.push({ videoId: videoIdOf(entry, "videoIds[]"), playlistId, userId });
       else if (entry && typeof entry === "object") {
         const obj = entry as Record<string, unknown>;
-        const videoId = asString(obj.videoId, "videoIds[].videoId");
         items.push({
-          videoId,
+          videoId: videoIdOf(obj.videoId, "videoIds[].videoId"),
           title: typeof obj.title === "string" ? obj.title : undefined,
           artist: typeof obj.artist === "string" ? obj.artist : undefined,
           thumbnailUrl: typeof obj.thumbnailUrl === "string" ? obj.thumbnailUrl : null,
           playlistId,
+          userId,
         });
-      }
+      } else fail(400, "invalid_field", "videoIds[] must be video id strings or { videoId } objects");
     }
   }
 
@@ -396,10 +517,20 @@ on("POST", "/api/downloads", async ({ req }) => {
       artist: top.artist,
       thumbnailUrl: top.thumbnailUrl,
       playlistId,
+      userId,
     });
   }
 
   if (items.length === 0) fail(400, "invalid_body", "provide videoIds, or a query");
+
+  // Tracks already in the library need no yt-dlp, so refuse only when something would
+  // actually have to be downloaded — and before anything is linked or queued.
+  if (items.some((item) => !getTrackByVideoId(item.videoId))) {
+    let status = await ytdlpAvailability();
+    // it may have been installed since the last probe
+    if (!status.available) status = await checkYtdlp();
+    if (!status.available) fail(503, "ytdlp_unavailable", status.error ?? "yt-dlp is not available on this server");
+  }
   const jobs = enqueueDownloads(items);
   return json({ jobs });
 });
@@ -575,6 +706,7 @@ on("GET", "/api/import/spotify/preview", async ({ url }) => {
     sourceUrl: resolved.sourceUrl,
     via: resolved.via,
     truncated: resolved.truncated,
+    truncatedReason: resolved.truncatedReason ?? null,
     total: tracks.length,
     matched: tracks.filter((t) => t.status === "matched" || t.status === "already-in-library").length,
     relativeUrl: resolved.sourceUrl,
@@ -622,6 +754,12 @@ async function runImport(
         "or paste an Exportify CSV (exportify.net) instead",
     );
   }
+  // same rule as POST /api/downloads: refuse before touching any playlist, and only when
+  // something would actually have to be downloaded
+  if (toQueue.length > 0) {
+    const status = await ytdlpAvailability();
+    if (!status.available) fail(503, "ytdlp_unavailable", status.error ?? "yt-dlp is not available on this server");
+  }
 
   // Re-importing the same source updates the existing playlist instead of duplicating
   // it. Pasted lists have no URL, so they fall back to matching on name + source.
@@ -638,16 +776,25 @@ async function runImport(
   }
 
   const existingIds = linked.map((entry) => entry.trackId as number);
-  const toDownload: { videoId: string; title: string; artist: string; thumbnailUrl: string | null; playlistId: number; position: number; userId: string }[] =
-    toQueue.map(({ entry, index }) => ({
-      videoId: (entry.match as SearchResult).videoId,
-      title: (entry.match as SearchResult).title,
-      artist: (entry.match as SearchResult).artist,
-      thumbnailUrl: (entry.match as SearchResult).thumbnailUrl,
+  // The Spotify side is the clean metadata: its title/artist/album become the track's
+  // tags instead of the raw YouTube title ("… (Official Video) ft. …"), which only
+  // fills in when the reference is missing a field.
+  const toDownload: Parameters<typeof enqueueDownloads>[0] = toQueue.map(({ entry, index }) => {
+    const match = entry.match as SearchResult;
+    const artist = entry.artist ? libraryArtist(entry.artist, entry.title) : "";
+    return {
+      videoId: match.videoId,
+      title: entry.title || match.title,
+      artist: artist || match.artist,
+      thumbnailUrl: match.thumbnailUrl,
+      hintTitle: entry.title || null,
+      hintArtist: artist || null,
+      hintAlbum: entry.album || null,
       playlistId: playlist.id,
       position: index,
       userId,
-    }));
+    };
+  });
 
   if (existingIds.length > 0) addTracksToPlaylist(userId, playlist.id, existingIds);
   if (toDownload.length > 0) enqueueDownloads(toDownload);
@@ -730,6 +877,198 @@ on("POST", "/api/import/spotify/text", async ({ req, userId }) => {
   );
 });
 
+// ---------------------------------------------------------------- whole-playlist imports
+
+/**
+ * A whole playlist (hundreds or thousands of tracks) as a background job that matches it
+ * a batch at a time (imports.ts). Creating one only reads the list; the rest happens in
+ * the worker, and the client polls the job. Jobs are per account: another account's id
+ * is not found.
+ */
+
+/** `:id` of an import job; anything that is not a row id is simply not found. */
+function jobIdParam(raw: string | undefined): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) fail(404, "not_found", "import not found");
+  return id;
+}
+
+/** Reading a Spotify source failed: say whose fault, and what to do about it. */
+function spotifyFailure(err: unknown): never {
+  if (err instanceof SpotifyInputError) fail(400, "invalid_link", err.message);
+  if (err instanceof SpotifyReconnectError) fail(400, "spotify_not_connected", err.message);
+  if (err instanceof SpotifyApiError) {
+    if (err.status === 403) fail(403, "not_allowlisted", err.message);
+    fail(502, "spotify_error", err.message);
+  }
+  throw err;
+}
+
+on("POST", "/api/import/jobs", async ({ req, userId }) => {
+  const body = await readJson(req);
+  const name = typeof body.name === "string" ? body.name : null;
+  let resolved: ResolvedSpotifyPlaylist;
+  let source: "spotify" | "liked" | "pasted";
+  let sourceKey: string;
+
+  if (typeof body.text === "string" && body.text.trim()) {
+    source = "pasted";
+    sourceKey = pastedSourceKey(body.text);
+    const active = findActiveImportJob(userId, sourceKey);
+    if (active) return json({ job: active });
+    const refs = parsePastedText(body.text);
+    if (refs.length === 0) fail(400, "empty_playlist", "could not read any tracks from that text");
+    resolved = {
+      name: name?.trim() || "Imported playlist",
+      description: null,
+      coverUrl: null,
+      sourceUrl: null,
+      source: "spotify",
+      via: "pasted",
+      truncated: false,
+      tracks: refs,
+    };
+  } else if (body.likedSongs === true) {
+    source = "liked";
+    sourceKey = "liked";
+    const active = findActiveImportJob(userId, sourceKey);
+    if (active) return json({ job: active });
+    if (!spotifyConnectConfigured() || !isSpotifyConnected(userId)) {
+      fail(400, "spotify_not_connected", "connect Spotify to import your Liked Songs");
+    }
+    resolved = await readLikedSongs(userId).catch(spotifyFailure);
+  } else if (typeof body.url === "string" && body.url.trim()) {
+    source = "spotify";
+    const ref = await readSpotifyRef(body.url).catch(spotifyFailure);
+    sourceKey = canonicalUrl(ref);
+    // An earlier import of this link that got only the embed's first 100 tracks (active or
+    // done): with Spotify connected now, the whole list may be readable (a playlist this
+    // account owns or collaborates on). Then the rest is added to that job, 200 with
+    // `upgraded: true`, instead of the job being returned as it is or started over.
+    const partial = spotifyConnectConfigured() && isSpotifyConnected(userId) ? findEmbedTruncatedJob(userId, sourceKey) : null;
+    // checked before reading the list: re-submitting a running import costs nothing
+    const active = findActiveImportJob(userId, sourceKey);
+    if (active && !partial) return json({ job: active });
+    resolved = await resolveSpotifyForUser(userId, ref).catch(spotifyFailure);
+    if (partial && resolved.via === "api" && resolved.tracks.length > 0) {
+      const upgraded = upgradeImportJob(userId, partial.id, resolved);
+      if (upgraded !== "not_found") return json({ ...upgraded, upgraded: true });
+    }
+    // still only partly readable: the running job as before, or a fresh import of a done one
+    if (active) return json({ job: active });
+  } else {
+    fail(400, "invalid_body", "provide { url }, { text } or { likedSongs: true }");
+  }
+
+  if (resolved.tracks.length === 0) fail(400, "empty_playlist", "that playlist has no tracks we could read");
+  return json({ job: createImportJob({ userId, resolved, source, sourceKey, name }) }, { status: 201 });
+});
+
+on("GET", "/api/import/jobs", ({ userId }) => json({ jobs: listImportJobs(userId) }));
+
+const TRACK_FILTERS: TrackFilter[] = ["review", "all", "failed"];
+
+on("GET", "/api/import/jobs/:id", ({ params, url, userId }) => {
+  const job = getImportJob(userId, jobIdParam(params.id));
+  if (!job) fail(404, "not_found", "import not found");
+  const filter = (url.searchParams.get("tracks") ?? "review") as TrackFilter;
+  if (!TRACK_FILTERS.includes(filter)) fail(400, "invalid_field", "tracks must be review, all or failed");
+  const offset = Math.max(0, intParam(url, "offset", 0));
+  const limit = Math.min(500, Math.max(1, intParam(url, "limit", 200)));
+  const { tracks, total } = listImportJobTracks(job.id, filter, offset, limit);
+  return json({ job, tracks, tracksTotal: total });
+});
+
+for (const [action, run] of [
+  ["pause", pauseImportJob],
+  ["resume", resumeImportJob],
+  ["cancel", cancelImportJob],
+] as const) {
+  on("POST", `/api/import/jobs/:id/${action}`, ({ params, userId }) => {
+    const job = run(userId, jobIdParam(params.id));
+    if (!job) fail(404, "not_found", "import not found");
+    return json({ job });
+  });
+}
+
+on("POST", "/api/import/jobs/:id/pick", async ({ req, params, userId }) => {
+  const id = jobIdParam(params.id);
+  const body = await readJson(req);
+  const position = asInt(body.position, "position");
+  const choice =
+    body.skip === true
+      ? { skip: true as const }
+      : body.videoId !== undefined
+        ? { videoId: videoIdOf(body.videoId, "videoId") }
+        : fail(400, "invalid_body", "provide { position, videoId } or { position, skip: true }");
+  const result = pickImportTrack(userId, id, position, choice);
+  if (result === "not_found") fail(404, "not_found", "import not found");
+  if (result === "no_track") fail(400, "invalid_field", `this import has no track at position ${position}`);
+  return json(result);
+});
+
+on("POST", "/api/import/jobs/:id/extend", async ({ req, params, userId }) => {
+  const id = jobIdParam(params.id);
+  const body = await readJson(req);
+  const text = asString(body.text ?? "", "text");
+  const refs = parsePastedText(text);
+  if (refs.length === 0) fail(400, "empty_playlist", "could not read any tracks from that text");
+  const result = extendImportJob(userId, id, refs);
+  if (result === "not_found") fail(404, "not_found", "import not found");
+  if (result === "mismatch") {
+    fail(400, "invalid_field", "that list does not start like this playlist — export the same playlist with Exportify");
+  }
+  return json(result);
+});
+
+on("DELETE", "/api/import/jobs/:id", ({ params, userId }) => {
+  const result = deleteImportJob(userId, jobIdParam(params.id));
+  if (result === "not_found") fail(404, "not_found", "import not found");
+  if (result === "active") fail(409, "job_active", "pause or cancel the import before deleting it");
+  return json({ deleted: true });
+});
+
+// ---------------------------------------------------------------- connect spotify
+
+/** A browser navigation (connect, callback) answers with a redirect, never a JSON error page. */
+function redirect(location: string): Response {
+  return new Response(null, { status: 302, headers: { Location: location, "Cache-Control": "no-store" } });
+}
+
+on("GET", "/api/spotify/status", ({ req, userId }) => json(spotifyStatus(userId, browserOrigin(req))));
+
+on("GET", "/api/spotify/connect", ({ req, user }) => {
+  if (!user || user.isAnonymous) return redirect("/?spotify_error=sign_in_required");
+  if (!spotifyConnectConfigured()) return redirect("/?spotify_error=not_configured");
+  return redirect(beginSpotifyConnect(user.id, browserOrigin(req)));
+});
+
+/**
+ * Spotify sends the browser back here. Public (no session, no MOUSA_TOKEN): the PKCE state
+ * stored at /connect is the credential, bound to the account that started the sign-in.
+ */
+on("GET", "/api/spotify/callback", async ({ req, url }) => {
+  const outcome = await finishSpotifyConnect(url.searchParams);
+  const target = outcome.error ? `/?spotify_error=${outcome.error}` : "/?spotify=connected";
+  // back to the address the sign-in started from (127.0.0.1 stands in for localhost at Spotify)
+  const back = outcome.returnOrigin && outcome.returnOrigin !== browserOrigin(req) ? outcome.returnOrigin : "";
+  return redirect(`${back}${target}`);
+});
+
+on("DELETE", "/api/spotify/link", ({ userId }) => {
+  disconnectSpotify(userId);
+  return json({ connected: false });
+});
+
+on("GET", "/api/spotify/playlists", async ({ url, userId }) => {
+  if (!spotifyConnectConfigured() || !isSpotifyConnected(userId)) {
+    fail(400, "spotify_not_connected", "connect Spotify first");
+  }
+  const offset = Math.max(0, intParam(url, "offset", 0));
+  const limit = Math.min(50, Math.max(1, intParam(url, "limit", 50)));
+  return json(await listSpotifyPlaylists(userId, offset, limit).catch(spotifyFailure));
+});
+
 // ---------------------------------------------------------------- player
 
 on("GET", "/api/player", ({ userId }) => json(player.getState(userId)));
@@ -738,38 +1077,42 @@ on("GET", "/api/player/events", ({ req, userId }) => {
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | null = null;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let closed = false;
+  let close: () => void = () => {};
 
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      const send = (event: string, data: unknown) => {
-        try {
-          controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
-        } catch {
-          /* client went away */
-        }
-      };
-      send("state", player.getState(userId));
-      unsubscribe = player.subscribe(userId, (state) => send("state", state));
-      heartbeat = setInterval(() => {
-        try {
-          controller.enqueue(encoder.encode(": keep-alive\n\n"));
-        } catch {
-          /* ignore */
-        }
-      }, 15_000);
-      req.signal.addEventListener("abort", () => {
+      // the abort signal, cancel() and a failed write can each end the stream: tear down once
+      close = () => {
+        if (closed) return;
+        closed = true;
         unsubscribe?.();
+        unsubscribe = null;
         if (heartbeat) clearInterval(heartbeat);
+        heartbeat = null;
         try {
           controller.close();
         } catch {
           /* already closed */
         }
-      });
+      };
+      const write = (chunk: string) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(chunk));
+        } catch {
+          close(); // client went away
+        }
+      };
+      const send = (state: unknown) => write(`event: state\ndata: ${JSON.stringify(state)}\n\n`);
+      send(player.getState(userId));
+      unsubscribe = player.subscribe(userId, send);
+      heartbeat = setInterval(() => write(": keep-alive\n\n"), 15_000);
+      if (req.signal.aborted) close();
+      else req.signal.addEventListener("abort", () => close(), { once: true });
     },
     cancel() {
-      unsubscribe?.();
-      if (heartbeat) clearInterval(heartbeat);
+      close();
     },
   });
 
@@ -805,6 +1148,16 @@ on("PUT", "/api/player/seek", async ({ req, userId }) => {
 
 on("PUT", "/api/player/next", ({ userId }) => json(player.next(userId, true)));
 on("PUT", "/api/player/previous", ({ userId }) => json(player.previous(userId)));
+
+/**
+ * A client's audio reached the end of the current track. Unlike `next` this follows the
+ * natural-end rules (repeat one restarts), and it is a no-op when the item it names is no
+ * longer current, so a slow client reporting after the ticker already advanced skips nothing.
+ */
+on("PUT", "/api/player/finished", async ({ req, userId }) => {
+  const body = await readJson(req);
+  return json(player.finished(userId, asInt(body.trackId, "trackId"), asInt(body.queueIndex, "queueIndex")));
+});
 
 on("PUT", "/api/player/volume", async ({ req, userId }) => {
   const body = await readJson(req);
@@ -843,35 +1196,65 @@ on("POST", "/api/player/queue", async ({ req, userId }) => {
 
 on("POST", "/api/player/queue/clear", ({ userId }) => json(player.queueClear(userId)));
 
-on("DELETE", "/api/player/queue/:index", ({ params, userId }) =>
-  json(player.queueRemove(userId, Number(params.index))),
-);
+on("DELETE", "/api/player/queue/:index", ({ params, userId }) => {
+  // Number() takes "0.5" and "-1"; only a plain slot number may reach the queue
+  if (!/^\d+$/.test(params.index ?? "")) fail(400, "invalid_field", "index must be a non-negative integer");
+  return json(player.queueRemove(userId, Number(params.index)));
+});
 
 // ---------------------------------------------------------------- dispatch
 
+/**
+ * The only /api routes anyone may call, with no MOUSA_TOKEN and no account:
+ *  - /api/health and /api/me, so a client can learn the server's configuration and its own
+ *    auth state (sign-in required? Google configured? token accepted?) before it holds any
+ *    credential;
+ *  - /api/spotify/callback, where Spotify sends the browser back: the single-use OAuth state
+ *    stored at /api/spotify/connect is its credential.
+ * Everything else under /api passes the MOUSA_TOKEN gate (when set) and, with REQUIRE_LOGIN,
+ * needs a real account — library, search, audio streams, covers, the SSE stream, downloads,
+ * playlists, imports, the player, scans. Outside handleApi, also public: /api/auth/*
+ * (better-auth's own sign-in/sign-out/session routes, index.ts; sign-up is closed) and the web shell
+ * and static files (/, /app.js, /styles.css, /manifest.webmanifest, /sw.js, /icons/*).
+ * Exact paths only: "/api/me/" or "/api//health" are not public.
+ */
+export const PUBLIC_API_PATHS: ReadonlySet<string> = new Set(["/api/health", "/api/me", "/api/spotify/callback"]);
+
+/**
+ * Gated routes a browser reaches by top-level navigation rather than fetch: refused for want
+ * of an account, they redirect back into the app with the reason (as their own handlers do)
+ * instead of leaving the person on a raw JSON page.
+ */
+const SIGN_IN_REDIRECTS: Readonly<Record<string, string>> = {
+  "GET /api/spotify/connect": "/?spotify_error=sign_in_required",
+};
+
 export async function handleApi(req: Request, url: URL): Promise<Response> {
   try {
-    // /api/health and /api/me stay open so clients can probe config and auth state
-    // before they hold any credential
-    const isPublic = url.pathname === "/api/health" || url.pathname === "/api/me";
+    const isPublic = PUBLIC_API_PATHS.has(url.pathname);
     if (!isPublic && !authorized(req, url)) {
       return json({ error: { code: "unauthorized", message: "missing or invalid token" } }, { status: 401 });
     }
 
     const user = await resolveUser(req);
-    if (!isPublic && REQUIRE_LOGIN && (!user || user.isAnonymous)) {
-      return json(
-        { error: { code: "sign_in_required", message: "sign in to use this server" } },
-        { status: 401 },
-      );
-    }
     // A credential that does not resolve is a hard failure, whether it arrived as a header
     // or as ?token= (the form audio streams and EventSource use). Falling through to the
     // shared local bucket would look to a car whose token was revoked like "your playlists
-    // vanished" instead of "sign in again".
+    // vanished" instead of "sign in again". Checked before sign_in_required, so a revoked
+    // device token says so with login required too.
     if (!isPublic && !user && bearerToken(req)) {
       return json(
         { error: { code: "invalid_token", message: "that token is not valid any more" } },
+        { status: 401 },
+      );
+    }
+    // No account, a guest account, or the shared server token on its own (the "local"
+    // bucket): refused when sign-in is required. Device tokens resolve to their account.
+    if (!isPublic && REQUIRE_LOGIN && (!user || user.isAnonymous)) {
+      const back = SIGN_IN_REDIRECTS[`${req.method} ${url.pathname}`];
+      if (back) return new Response(null, { status: 302, headers: { Location: back, "Cache-Control": "no-store" } });
+      return json(
+        { error: { code: "sign_in_required", message: "sign in to use this server" } },
         { status: 401 },
       );
     }

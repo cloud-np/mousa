@@ -3,8 +3,16 @@
  * safety, Spotify input parsing and match scoring.
  *
  *   bun test server/test
+ *
+ * Importing library.ts opens the database, so bunfig.toml preloads setup.ts to point
+ * MOUSA_DATA_DIR / MOUSA_MUSIC_DIR at a throwaway directory first. It is imported
+ * here too (first, so it runs before config.ts) for runs that miss bunfig.toml.
  */
+import "./setup.ts";
 import { describe, expect, test } from "bun:test";
+import { homedir, tmpdir } from "node:os";
+import { join } from "node:path";
+import { DATA_DIR, MUSIC_DIR } from "../src/config.ts";
 import {
   formatDuration,
   normalize,
@@ -46,6 +54,14 @@ function candidate(over: Partial<SearchResult>): SearchResult {
     ...over,
   };
 }
+
+describe("test isolation", () => {
+  test("runs against a throwaway data dir, never the real library", () => {
+    expect(DATA_DIR).not.toBe(join(homedir(), ".local", "share", "mousa"));
+    expect(MUSIC_DIR).not.toBe(join(homedir(), "Music", "mousa"));
+    expect(DATA_DIR.startsWith(tmpdir())).toBe(true);
+  });
+});
 
 describe("text normalisation", () => {
   test("strips accents, brackets and feature credits", () => {

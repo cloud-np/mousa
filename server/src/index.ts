@@ -2,16 +2,30 @@
  * Mousa server entry point.
  *
  * Serves the API, the web client (bundled on the fly with Bun.build) and kicks off
- * the library scan + download worker.
+ * the library scan, the download worker and the playlist-import worker.
  */
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
-import { BUNDLE_DIR, HOST, MUSIC_DIR, PORT, TOKEN, VERSION, WEB_DIR } from "./config.ts";
+import {
+  AUTH_RATE_LIMIT,
+  BUNDLE_DIR,
+  HOST,
+  LIBRARY_DIRS,
+  MUSIC_DIR,
+  PORT,
+  PRODUCTION,
+  REQUIRE_LOGIN,
+  TOKEN,
+  VERSION,
+  WEB_DIR,
+} from "./config.ts";
 import { handleApi } from "./api.ts";
-import { auth, ensureAuthTables } from "./auth.ts";
+import { ALLOWED_EMAIL_LIST, applyAdminRoles, ensureAuthTables, handleAuthRequest } from "./auth.ts";
+import { seedUsersFromEnv } from "./seed.ts";
 import { scanLibrary } from "./library.ts";
 import { startDownloader } from "./downloads.ts";
+import { startImportWorker } from "./imports.ts";
 import { startTicker } from "./player.ts";
 import { ytDlpVersion } from "./ytdlp.ts";
 import { log } from "./util.ts";
@@ -85,6 +99,44 @@ async function webBundle(): Promise<string | null> {
   return bundleInFlight;
 }
 
+function isFile(path: string): boolean {
+  try {
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/** Types Bun does not infer (or infers too loosely) for the installable-app files. */
+const STATIC_TYPES: Record<string, string> = {
+  webmanifest: "application/manifest+json",
+  js: "text/javascript; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  svg: "image/svg+xml",
+  png: "image/png",
+};
+
+/**
+ * The app shell (styles, manifest, service worker) is revalidated on every load so a new
+ * version shows up at once — the service worker is network-first for the same reason.
+ * Icons change rarely and may be cached for a day.
+ */
+function staticHeaders(path: string): Record<string, string> {
+  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  const headers: Record<string, string> = {};
+  const type = STATIC_TYPES[ext];
+  if (type) headers["Content-Type"] = type;
+  if (path === "sw.js") {
+    headers["Cache-Control"] = "no-cache";
+    headers["Service-Worker-Allowed"] = "/";
+  } else if (path.startsWith("icons/")) {
+    headers["Cache-Control"] = "public, max-age=86400";
+  } else {
+    headers["Cache-Control"] = "no-cache";
+  }
+  return headers;
+}
+
 async function serveStatic(pathname: string, req: Request): Promise<Response | null> {
   if (pathname === "/" || pathname === "/index.html") {
     if (!existsSync(INDEX_HTML)) return new Response("web/index.html is missing", { status: 500 });
@@ -103,12 +155,10 @@ async function serveStatic(pathname: string, req: Request): Promise<Response | n
 
   // static assets under web/public
   const safe = pathname.replace(/^\/+/, "");
-  if (!safe.includes("..")) {
+  if (safe && !safe.includes("..")) {
     const file = join(WEB_DIR, "public", safe);
-    if (existsSync(file) && !Bun.file(file).size.toString().startsWith("-")) {
-      return new Response(Bun.file(file), {
-        headers: { "Cache-Control": "public, max-age=300" },
-      });
+    if (isFile(file)) {
+      return new Response(Bun.file(file), { headers: staticHeaders(safe) });
     }
   }
 
@@ -138,14 +188,14 @@ const server = Bun.serve({
   hostname: HOST,
   port: PORT,
   idleTimeout: 120,
-  async fetch(req) {
+  async fetch(req, srv) {
     const url = new URL(req.url);
 
-    // better-auth owns everything under /api/auth/* (sign-up, sign-in, social callbacks,
-    // anonymous sessions, sign-out). It speaks plain Request -> Response, which Bun.serve
-    // handles directly.
+    // better-auth owns everything under /api/auth/* (sign-in, social callbacks, anonymous
+    // sessions, sign-out; sign-up is closed). It speaks plain Request -> Response, which
+    // Bun.serve handles directly; the socket address feeds its rate limiter.
     if (url.pathname.startsWith("/api/auth/")) {
-      return auth.handler(req);
+      return handleAuthRequest(req, srv.requestIP(req)?.address ?? null);
     }
 
     if (url.pathname.startsWith("/api/")) {
@@ -162,7 +212,7 @@ const server = Bun.serve({
     // SPA fallback: unknown non-API paths render the app shell
     if (existsSync(INDEX_HTML)) {
       return new Response(Bun.file(INDEX_HTML), {
-        headers: { "Content-Type": "text/html; charset=utf-8" },
+        headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-cache" },
       });
     }
     return new Response("not found", { status: 404 });
@@ -180,6 +230,7 @@ async function main(): Promise<void> {
   log("mousa", `v${VERSION} listening on ${HOST}:${PORT}`);
   for (const address of localAddresses()) log("mousa", `  ${address}`);
   log("mousa", `music folder: ${MUSIC_DIR}`);
+  for (const dir of LIBRARY_DIRS) log("mousa", `library folder (read-only): ${dir}`);
   if (TOKEN) log("mousa", "token auth ENABLED (Authorization: Bearer <token> or ?token=)");
 
   const version = await ytDlpVersion();
@@ -192,12 +243,37 @@ async function main(): Promise<void> {
 
   startTicker();
   startDownloader();
+  // whole-playlist imports carry on where they stopped
+  startImportWorker();
 
   await ensureAuthTables();
-  log("mousa", "accounts ready (better-auth)");
+  log(
+    "mousa",
+    `accounts ready (@cloud-np/auth${PRODUCTION ? ", production" : ""}): sign-up closed, ` +
+      `${ALLOWED_EMAIL_LIST.length} allowlisted email(s) besides existing accounts`,
+  );
+  if (!AUTH_RATE_LIMIT) log("mousa", "WARNING: MOUSA_AUTH_RATE_LIMIT=0 — sign-in rate limiting is off (test setups only)");
+  log(
+    "mousa",
+    REQUIRE_LOGIN
+      ? "sign-in required: everything but the web shell, /api/health and /api/me needs an account"
+      : "MOUSA_REQUIRE_LOGIN=0: guests may use the app without an account",
+  );
+  // MOUSA_SEED_USERS: create the configured accounts that are missing (never resets one)
+  await seedUsersFromEnv().catch((err) => log("auth", `seeding accounts failed: ${(err as Error).message}`));
+  // MOUSA_ADMIN_EMAILS (default: the first seeded email) get the admin role; never revoked
+  try {
+    applyAdminRoles();
+  } catch (err) {
+    log("auth", `giving the admin role failed: ${(err as Error).message}`);
+  }
 
   const report = await scanLibrary();
-  log("mousa", `library: ${report.files} files on disk (${report.added} new, ${report.updated} refreshed, ${report.removed} gone)`);
+  log(
+    "mousa",
+    `library: ${report.files} files on disk (${report.added} new, ${report.updated} refreshed, ` +
+      `${report.relinked} re-linked, ${report.removed} newly missing, ${report.missing} missing in total)`,
+  );
   log("mousa", "ready");
 }
 

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- full bleed for maskable / apple-touch-icon: the OS crops to its own shape, so the
+       mark stays inside the central safe zone (radius 40% of the size) -->
+  <rect width="512" height="512" fill="#0b0b0d"/>
+  <circle cx="256" cy="256" r="176" fill="#1db954"/>
+  <path d="M195 180v152l122-76z" fill="#000"/>
+</svg>

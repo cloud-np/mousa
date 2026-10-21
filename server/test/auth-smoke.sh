@@ -26,7 +26,10 @@ cleanup() {
 trap cleanup EXIT
 
 echo "== starting a token-protected server on :$PORT =="
-MOUSA_TOKEN="$TOKEN" MOUSA_PORT="$PORT" MOUSA_DATA_DIR="$DATA_DIR" \
+# MOUSA_REQUIRE_LOGIN=0: this suite is about the token gate on its own, where the token
+# alone reaches the shared guest bucket. With sign-in required (the default) the token alone
+# is refused as well — server/test/login.test.ts covers that.
+MOUSA_REQUIRE_LOGIN=0 MOUSA_TOKEN="$TOKEN" MOUSA_PORT="$PORT" MOUSA_DATA_DIR="$DATA_DIR" \
   bun run "$REPO/server/src/index.ts" > "$LOG" 2>&1 &
 SERVER_PID=$!
 

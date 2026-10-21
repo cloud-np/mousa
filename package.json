@@ -11,6 +11,7 @@
     "dev": "bun --watch run server/src/index.ts",
     "build:web": "bun run web/build.ts",
     "seed:test": "bun run server/scripts/seed-test-user.ts",
+    "seed:user": "bun run server/scripts/seed-user.ts",
     "typecheck": "tsc --noEmit",
     "test": "bun test server/test",
     "e2e": "bun run server/test/e2e-web.ts"
@@ -23,6 +24,7 @@
     "bun": ">=1.2.0"
   },
   "dependencies": {
+    "@cloud-np/auth": "^0.1.9",
     "better-auth": "^1.7.5"
   }
 }

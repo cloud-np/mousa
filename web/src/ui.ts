@@ -1,12 +1,30 @@
 /**
  * All rendering. Views are pure functions of state that return HTML strings;
  * clicks are handled by one delegated listener in main.ts (data-action attributes).
- * Position ticks update only the seek bar, so typing/focus is never interrupted.
+ *
+ * Only what a change affects is redrawn: the main view is rebuilt when ITS data changes
+ * (never for a player heartbeat or a downloads poll), the player bar is built once and
+ * then updated in place, and position ticks touch only the seek bar and clock. Rebuilding
+ * everything on every update used to wipe a pasted CSV, close open <select>s and cut
+ * slider drags short.
  */
-import type { DownloadJob, ImportTrack, PlayerState, Playlist, RepeatMode, SearchResult } from "../../server/src/types.ts";
-import { coverUrl, api, type Track } from "./api.ts";
+import type { DownloadJob, Playlist, RepeatMode, SearchResult } from "../../server/src/types.ts";
+import { coverUrl, api, token, type PlayerState, type QueueItem, type Track } from "./api.ts";
 import { accountConfig, currentAccount, initials } from "./account.ts";
-import { getState, type AppState } from "./store.ts";
+import { playOrderIndexOf, playOrderOf } from "./audio.ts";
+import { albumKey, getState, type AppState, type StateKey, type ViewName } from "./store.ts";
+import { jobWorking } from "./imports.ts";
+import { renderImportRegions, renderImportSkeleton } from "./import-view.ts";
+
+/** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
+const lastHtml = new WeakMap<Element, string>();
+export function setHtml(el: Element | null, html: string): boolean {
+  if (!el) return false;
+  if (lastHtml.get(el) === html) return false;
+  el.innerHTML = html;
+  lastHtml.set(el, html);
+  return true;
+}
 
 export function esc(value: unknown): string {
   return String(value ?? "")
@@ -81,7 +99,7 @@ const ICON_PATHS: Record<string, string> = {
   person: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 4c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm0 14c-2.03 0-4.43-.82-6.14-2.88C7.55 15.8 9.68 15 12 15s4.45.8 6.14 2.12C16.43 19.18 14.03 20 12 20z"/>',
 };
 
-function icon(name: string): string {
+export function icon(name: string): string {
   return `<svg viewBox="0 0 24 24" aria-hidden="true">${ICON_PATHS[name] ?? ""}</svg>`;
 }
 
@@ -104,45 +122,57 @@ function renderSidebar(state: AppState): void {
       { view: "search", label: "Search" },
       { view: "library", label: "Library" },
       { view: "playlists", label: "Playlists" },
-      { view: "import", label: "Import" },
+      // imports run in the background: the badge says how many are still working
+      { view: "import", label: "Import", badge: state.importJobs.filter(jobWorking).length },
       { view: "downloads", label: "Downloads", badge: state.downloadsActive },
     ];
-    nav.innerHTML = items
-      .map(
-        (item) => `
+    setHtml(
+      nav,
+      items
+        .map(
+          (item) => `
       <button class="nav-item ${state.view === item.view ? "active" : ""}" data-action="set-view" data-view="${item.view}">
         <span>${esc(item.label)}</span>
         ${item.badge ? `<span class="badge">${item.badge}</span>` : ""}
       </button>`,
-      )
-      .join("");
+        )
+        .join(""),
+    );
   }
 
   const list = document.getElementById("playlist-list");
   if (list) {
     if (state.playlists.length === 0) {
-      list.innerHTML = `<li class="muted small">No playlists yet</li>`;
+      setHtml(list, `<li class="muted small">No playlists yet</li>`);
     } else {
-      list.innerHTML = state.playlists
-        .map(
-          (p) => `
+      setHtml(
+        list,
+        state.playlists
+          .map((p) => {
+            const tracks = `${p.trackCount} track${p.trackCount === 1 ? "" : "s"}`;
+            return `
         <li>
           <button class="playlist-link ${state.view === "playlist" && state.currentPlaylist?.playlist.id === p.id ? "active" : ""}"
-                  data-action="open-playlist" data-id="${p.id}">
+                  data-action="open-playlist" data-id="${p.id}" title="${esc(p.name)} · ${tracks}" aria-label="${esc(p.name)}, ${tracks}">
             <span class="pl-name">${esc(p.name)}</span>
-            <span class="pl-count small muted">${p.trackCount}</span>
+            <span class="pl-count" aria-hidden="true">${p.trackCount}</span>
           </button>
-        </li>`,
-        )
-        .join("");
+        </li>`;
+          })
+          .join(""),
+      );
     }
   }
 
   const stats = document.getElementById("sidebar-stats");
   if (stats && state.health) {
-    stats.innerHTML = `
-      <div class="small muted">${state.libraryTotal} tracks · ${state.playlists.length} playlists</div>
-      <div class="small muted" title="${esc(state.health.musicDir)}">${esc(truncatePath(state.health.musicDir))}</div>`;
+    // the whole library, not whatever the Library view's filter currently narrows it to
+    setHtml(
+      stats,
+      `
+      <div class="small muted">${state.home.total} tracks · ${state.playlists.length} playlists</div>
+      <div class="small muted" title="${esc(state.health.musicDir)}">${esc(truncatePath(state.health.musicDir))}</div>`,
+    );
   }
 }
 
@@ -152,14 +182,30 @@ function truncatePath(path: string): string {
 
 // ---------------------------------------------------------------- views
 
-function trackRow(track: Track, options: { index?: number; playlistId?: number } = {}): string {
-  const state = getState();
-  const isCurrent = state.player?.track?.id === track.id;
+/** "3", or "2·03" on a multi-disc album — the number a track has on its album. */
+function albumNumber(track: Track): string {
+  if (typeof track.trackNumber !== "number") return "–";
+  const disc = track.discNumber ?? 1;
+  return disc > 1 ? `${disc}·${String(track.trackNumber).padStart(2, "0")}` : String(track.trackNumber);
+}
+
+/** Classes and a tooltip for a track whose file is temporarily gone. */
+function missingAttrs(track: Track): { cls: string; title: string } {
+  return track.missing
+    ? { cls: "missing", title: ` title="The audio file is missing right now — it stays here and plays again once it is back"` }
+    : { cls: "", title: "" };
+}
+
+function trackRow(track: Track, options: { index?: number; playlistId?: number; number?: string } = {}): string {
+  // "current" is applied in place by markCurrentRows(), so this markup does not depend on
+  // the player and a track change does not rebuild the list
+  const missing = missingAttrs(track);
+  const indexLabel = options.number ?? (options.index !== undefined ? String(options.index + 1) : null);
   return `
-    <li class="track-row ${isCurrent ? "current" : ""}" data-action="play-from-row" data-id="${track.id}" ${
+    <li class="track-row ${missing.cls}" data-action="play-from-row" data-id="${track.id}"${missing.title} ${
       options.playlistId ? `data-playlist="${options.playlistId}"` : ""
     }>
-      ${options.index !== undefined ? `<span class="col-index">${options.index + 1}</span>` : ""}
+      ${indexLabel !== null ? `<span class="col-index">${esc(indexLabel)}</span>` : ""}
       <div class="col-art">${art(track, "art art-sm")}</div>
       <div class="col-main">
         <div class="t-title">${esc(track.title)}</div>
@@ -170,7 +216,12 @@ function trackRow(track: Track, options: { index?: number; playlistId?: number }
         ${button("queue-next", "Play next", { id: track.id }, "icon-btn tiny", "queue")}
         ${button("queue-add", "Add to queue", { id: track.id }, "icon-btn tiny", "queueAdd")}
         ${button("add-to-playlist", "Add to playlist", { id: track.id }, "icon-btn tiny", "plus")}
-        <button class="icon-btn tiny danger-only" data-action="delete-track" data-id="${track.id}" title="Delete from library">${icon("trash")}</button>
+        ${
+          // tracks from an external (read-only) library can be played but never deleted here
+          track.readOnly
+            ? ""
+            : `<button class="icon-btn tiny danger-only" data-action="delete-track" data-id="${track.id}" title="Delete from library">${icon("trash")}</button>`
+        }
       </div>
       <div class="col-duration small muted">${fmtDuration(track.durationMs)}</div>
     </li>`;
@@ -178,8 +229,9 @@ function trackRow(track: Track, options: { index?: number; playlistId?: number }
 
 /** A card in a grid — used by "Recently added", "Recently played" and the playlists view. */
 function trackCard(track: Track): string {
+  const missing = missingAttrs(track);
   return `
-    <button class="card" data-action="play-track" data-id="${track.id}">
+    <button class="card ${missing.cls}" data-action="play-track" data-id="${track.id}"${missing.title}>
       ${art(track, "art")}
       <div class="card-title">${esc(track.title)}</div>
       <div class="card-sub small muted">${esc(track.artist || "Unknown")}</div>
@@ -187,21 +239,16 @@ function trackCard(track: Track): string {
 }
 
 function renderHome(state: AppState): string {
-  const recent = state.library.slice(0, 24);
-  const topArtists = new Map<string, { count: number; track: Track }>();
-  for (const track of state.library) {
-    if (!track.artist) continue;
-    const entry = topArtists.get(track.artist);
-    if (entry) entry.count++;
-    else topArtists.set(track.artist, { count: 1, track });
-  }
-  const artists = [...topArtists.entries()].sort((a, b) => b[1].count - a[1].count).slice(0, 12);
+  // Home reads its own unfiltered copy: the Library view's filter and sort are not Home's
+  const library = state.home.tracks;
+  const recent = library.slice(0, 24);
+  const artists = state.home.artists.slice(0, 12);
 
   return `
     <header class="view-head">
       <div>
         <h1>Home</h1>
-        <p class="muted">${state.health?.version ? `mousa v${esc(state.health.version)} · ` : ""}${state.libraryTotal} tracks in your library</p>
+        <p class="muted">${state.health?.version ? `mousa v${esc(state.health.version)} · ` : ""}${state.home.total} tracks in your library</p>
       </div>
       <div class="head-actions">
         <button class="btn" data-action="scan">${icon("refresh")}<span>Rescan folder</span></button>
@@ -210,7 +257,7 @@ function renderHome(state: AppState): string {
     </header>
 
     ${
-      state.library.length === 0
+      library.length === 0
         ? `<div class="empty">
              <h2>Your library is empty</h2>
              <p class="muted">Search YouTube Music and download something, or import a Spotify playlist.</p>
@@ -245,8 +292,8 @@ function renderHome(state: AppState): string {
               <div class="chip-row">
                 ${artists
                   .map(
-                    ([name, info]) =>
-                      `<button class="chip" data-action="play-artist" data-artist="${esc(name)}">${esc(name)} <span class="muted small">${info.count}</span></button>`,
+                    (artist) =>
+                      `<button class="chip" data-action="play-artist" data-artist="${esc(artist.name)}">${esc(artist.name)} <span class="muted small">${artist.trackCount}</span></button>`,
                   )
                   .join("")}
               </div>
@@ -257,14 +304,14 @@ function renderHome(state: AppState): string {
       <section>
         <h2>All songs</h2>
         <ul class="track-list">
-          ${state.library
+          ${library
             .slice(0, 40)
             .map((track, index) => trackRow(track, { index }))
             .join("")}
         </ul>
         ${
-          state.library.length > 40
-            ? `<button class="btn ghost" data-action="set-view" data-view="library">Show all ${state.libraryTotal} tracks</button>`
+          library.length > 40
+            ? `<button class="btn ghost" data-action="set-view" data-view="library">Show all ${state.home.total} tracks</button>`
             : ""
         }
       </section>`
@@ -292,10 +339,19 @@ function searchResultRow(result: SearchResult, index: number): string {
         ${
           result.downloaded && result.trackId
             ? button("play-track", "Play", { id: result.trackId }, "btn small primary", "play")
-            : button("download-video", "Download", { video: result.videoId }, "btn small primary", "download")
+            : downloadBlocked()
+              ? `<button class="btn small primary" disabled title="${esc(downloadBlocked())}" aria-label="Download (unavailable)">${icon("download")}</button>`
+              : button("download-video", "Download", { video: result.videoId }, "btn small primary", "download")
         }
       </div>
     </li>`;
+}
+
+/** Why downloading cannot work right now (yt-dlp missing on the server), or "" when it can. */
+function downloadBlocked(): string {
+  const health = getState().health;
+  if (!health || health.ytdlpAvailable) return "";
+  return `Downloading is unavailable: ${health.ytdlpError || "yt-dlp is not installed on the server"}`;
 }
 
 function renderSearch(state: AppState): string {
@@ -369,8 +425,8 @@ function renderLibrary(state: AppState): string {
         <p class="muted">${state.libraryTotal} tracks · ${fmtBytes(state.library.reduce((s, t) => s + t.fileSize, 0))} on disk · ${fmtDuration(totalDuration(state.library))} of music</p>
       </div>
       <div class="head-actions">
-        <select id="library-sort" class="select">
-          ${(["added", "title", "artist", "plays"] as const)
+        <select id="library-sort" class="select" aria-label="Sort">
+          ${(["added", "title", "artist", "album", "plays"] as const)
             .map((s) => `<option value="${s}" ${state.librarySort === s ? "selected" : ""}>${s === "added" ? "Recently added" : s[0]!.toUpperCase() + s.slice(1)}</option>`)
             .join("")}
         </select>
@@ -384,7 +440,23 @@ function renderLibrary(state: AppState): string {
     </div>
 
     <ul class="track-list">
-      ${state.library.map((track, index) => trackRow(track, { index })).join("")}
+      ${
+        state.librarySort === "album"
+          ? // grouped under an album heading, numbered the way the album numbers them
+            state.library
+              .map((track, index) => {
+                const previous = state.library[index - 1];
+                const album = track.album?.trim() || "No album";
+                const by = track.albumArtist?.trim();
+                const heading =
+                  !previous || albumKey(previous) !== albumKey(track)
+                    ? `<li class="album-head small upper muted">${esc(album)}${by ? ` · ${esc(by)}` : ""}</li>`
+                    : "";
+                return heading + trackRow(track, { index, number: albumNumber(track) });
+              })
+              .join("")
+          : state.library.map((track, index) => trackRow(track, { index })).join("")
+      }
     </ul>
     ${state.library.length === 0 ? `<div class="empty"><h2>Nothing here</h2><p class="muted">Download something from Search, or rescan the folder.</p></div>` : ""}`;
 }
@@ -457,9 +529,10 @@ function renderPlaylist(state: AppState): string {
 
     <ul class="track-list" data-playlist-id="${playlist.id}">
       ${tracks
-        .map(
-          (track, index) => `
-        <li class="track-row draggable ${state.player?.track?.id === track.id ? "current" : ""}"
+        .map((track, index) => {
+          const missing = missingAttrs(track);
+          return `
+        <li class="track-row draggable ${missing.cls}"${missing.title}
             draggable="true" data-track-id="${track.id}" data-action="play-from-row" data-id="${track.id}">
           <span class="col-index drag-handle">${index + 1}</span>
           <div class="col-art">${art(track, "art art-sm")}</div>
@@ -475,121 +548,11 @@ function renderPlaylist(state: AppState): string {
                     data-id="${track.id}" data-playlist="${playlist.id}" title="Remove from playlist">${icon("close")}</button>
           </div>
           <div class="col-duration small muted">${fmtDuration(track.durationMs)}</div>
-        </li>`,
-        )
+        </li>`;
+        })
         .join("")}
     </ul>
     ${tracks.length === 0 ? `<div class="empty"><h2>Nothing in this playlist yet</h2><p class="muted">Downloads still in progress will appear here as they finish.</p></div>` : ""}`;
-}
-
-function importStatusPill(track: ImportTrack): string {
-  switch (track.status) {
-    case "matched":
-      return `<span class="pill ok">${icon("check")} ${Math.round(track.confidence * 100)}%</span>`;
-    case "already-in-library":
-      return `<span class="pill ok">In library</span>`;
-    case "ambiguous":
-      return `<span class="pill warn">Needs review</span>`;
-    default:
-      return `<span class="pill danger">No match</span>`;
-  }
-}
-
-function renderImport(state: AppState): string {
-  const preview = state.importPreview;
-  return `
-    <header class="view-head">
-      <div>
-        <h1>Copy a Spotify playlist</h1>
-        <p class="muted">
-          Paste a playlist link and mousa finds the same music on YouTube and downloads it.
-          ${state.health?.spotifyApi ? "Spotify API credentials detected — full playlists." : "Public playlists only (first ~100 tracks) unless you set SPOTIFY_CLIENT_ID/SECRET."}
-        </p>
-      </div>
-    </header>
-
-    <div class="search-bar">
-      ${icon("search")}
-      <input id="import-url" type="url" placeholder="https://open.spotify.com/playlist/…"
-             value="${esc(state.importUrl)}" spellcheck="false" />
-      <button class="btn primary" data-action="import-preview" ${state.importing ? "disabled" : ""}>
-        ${state.importing ? "Matching…" : "Find matches"}
-      </button>
-    </div>
-    ${state.importing ? `<p class="muted small">Matching each track against YouTube — this takes a few seconds per song.</p>` : ""}
-
-    ${
-      preview
-        ? `
-      <section class="import-summary">
-        <h2>${esc(preview.name)}</h2>
-        <p class="muted">${preview.total} tracks · ${preview.matched} matched ·
-          ${preview.tracks.filter((t) => t.status === "ambiguous").length} need review ·
-          ${preview.tracks.filter((t) => t.status === "unmatched").length} unmatched</p>
-        ${
-          preview.truncated
-            ? `<p class="muted small">Spotify only publishes the first ${preview.total} tracks of a playlist to anything
-                 without credentials — anything beyond that is invisible to us here. Set SPOTIFY_CLIENT_ID/SECRET for your
-                 own playlists, or paste an Exportify CSV for the whole list.</p>`
-            : ""
-        }
-        <div class="row gap">
-          <button class="btn primary" data-action="import-run" ${preview.matched === 0 ? "disabled" : ""}>${icon("download")}<span>Import ${preview.matched} matched tracks</span></button>
-          <button class="btn" data-action="import-clear">Cancel</button>
-        </div>
-        ${
-          preview.matched === 0
-            ? `<p class="muted small">Nothing matched yet, so there is nothing to download. Pick a match for the rows
-                 that offer one below, then import.</p>`
-            : ""
-        }
-      </section>
-
-      <ul class="track-list import-list">
-        ${preview.tracks
-          .map(
-            (track) => `
-          <li class="import-row">
-            <div class="col-main">
-              <div class="t-title">${esc(track.title)}</div>
-              <div class="t-artist small muted">${esc(track.artist)}${track.durationMs ? ` · ${fmtDuration(track.durationMs)}` : ""}</div>
-            </div>
-            <div class="col-match">
-              ${
-                track.match
-                  ? `<div class="small">${esc(track.match.title)}<div class="muted">${esc(track.match.artist || track.match.channel || "")}</div></div>`
-                  : track.alternatives.length > 0
-                    ? `<select class="select small" data-action="pick-alt" data-position="${track.position}">
-                         <option value="">— pick a match —</option>
-                         ${track.alternatives
-                           .map(
-                             (alt) =>
-                               `<option value="${esc(alt.videoId)}" data-title="${esc(alt.title)}" data-artist="${esc(alt.artist)}">
-                                  ${esc(alt.title)} — ${esc(alt.artist || alt.channel || "")}
-                                </option>`,
-                           )
-                           .join("")}
-                       </select>`
-                    : `<span class="muted small">nothing found</span>`
-              }
-            </div>
-            <div class="col-badge">${importStatusPill(track)}</div>
-          </li>`,
-          )
-          .join("")}
-      </ul>`
-        : ""
-    }
-
-    <section class="paste-section">
-      <h2>Or paste an Exportify CSV</h2>
-      <p class="muted small">
-        Private playlists can't be scraped. Export them at
-        <a href="https://exportify.net" target="_blank" rel="noreferrer">exportify.net</a> and paste the CSV here.
-      </p>
-      <textarea id="import-text" rows="4" placeholder="Track Name,Artist Name(s),Album Name,Duration (ms)…"></textarea>
-      <button class="btn" data-action="import-text">Import pasted list</button>
-    </section>`;
 }
 
 function renderDownloads(state: AppState): string {
@@ -658,95 +621,248 @@ function renderDownloads(state: AppState): string {
  */
 let lastViewKey: string | null = null;
 
-function renderView(state: AppState): void {
+/**
+ * What each view is drawn from. A change to anything else — the player's heartbeat, the
+ * downloads poll, a toast — leaves the view's DOM untouched, so a half-typed CSV, an open
+ * <select> or a text selection survives it.
+ */
+const VIEW_DEPS: Record<ViewName, StateKey[]> = {
+  home: ["home", "recent", "health"],
+  search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "health"],
+  library: ["library", "libraryTotal", "librarySort"],
+  playlists: ["playlists"],
+  playlist: ["currentPlaylist"],
+  // a fixed frame: its regions are redrawn on their own (import-view.ts), never by the jobs poll
+  import: [],
+  downloads: ["downloads"],
+};
+
+/** Returns whether the DOM was actually rewritten. */
+function renderView(state: AppState): boolean {
   const container = document.getElementById("view");
-  if (!container) return;
+  if (!container) return false;
+  let html = "";
   switch (state.view) {
     case "home":
-      container.innerHTML = renderHome(state);
+      html = renderHome(state);
       break;
     case "search":
-      container.innerHTML = renderSearch(state);
+      html = renderSearch(state);
       break;
     case "library":
-      container.innerHTML = renderLibrary(state);
+      html = renderLibrary(state);
       break;
     case "playlist":
-      container.innerHTML = renderPlaylist(state);
+      html = renderPlaylist(state);
       break;
     case "playlists":
-      container.innerHTML = renderPlaylists(state);
+      html = renderPlaylists(state);
       break;
     case "import":
-      container.innerHTML = renderImport(state);
+      html = renderImportSkeleton();
       break;
     case "downloads":
-      container.innerHTML = renderDownloads(state);
+      html = renderDownloads(state);
       break;
   }
+  const changed = setHtml(container, html);
   // Opening a different playlist counts as a view change even though the view name is the same.
   const key = state.view === "playlist" ? `playlist:${state.currentPlaylist?.playlist.id ?? "none"}` : state.view;
   if (key !== lastViewKey) {
     container.scrollTop = 0;
     lastViewKey = key;
   }
+  return changed;
+}
+
+/** Highlight the playing track's rows in place instead of rebuilding the list. */
+function markCurrentRows(trackId: number | null): void {
+  document.querySelectorAll<HTMLElement>("#view .track-row").forEach((row) => {
+    row.classList.toggle("current", trackId !== null && Number(row.dataset.id) === trackId);
+  });
 }
 
 // ---------------------------------------------------------------- player bar
 
-function renderPlayerBar(state: AppState): void {
-  const bar = document.getElementById("playerbar");
-  if (!bar) return;
-  const player = state.player;
-  const track = player?.track ?? null;
+/**
+ * Slider interaction. While a finger or the mouse holds the seek thumb, the progress loop
+ * must not move it; the same goes for the volume thumb and incoming volume updates. This
+ * used to be "is the slider focused", which froze the seek bar for good after one click
+ * (a clicked range input keeps focus) and made the arrow keys seek from 0.
+ */
+const sliders = {
+  seek: { held: false, touchedAt: -Infinity },
+  volume: { held: false, touchedAt: -Infinity },
+};
 
-  const repeatIcon: Record<RepeatMode, string> = { off: "repeat", all: "repeat", one: "repeatOne" };
-  const volumeValue = player?.muted ? 0 : (player?.volume ?? 0.8);
+export function setSliderHeld(id: "seek" | "volume", held: boolean): void {
+  sliders[id].held = held;
+  sliders[id].touchedAt = performance.now();
+}
 
+export function noteSliderInput(id: "seek" | "volume"): void {
+  sliders[id].touchedAt = performance.now();
+}
+
+/** Held, or moved within the last moment (touch browsers do not always report the hold). */
+function sliderBusy(id: "seek" | "volume"): boolean {
+  const slider = sliders[id];
+  return slider.held || performance.now() - slider.touchedAt < 700;
+}
+
+/** The fixed skeleton. Built once; everything inside is then updated in place. */
+function buildPlayerBar(bar: HTMLElement): void {
   bar.innerHTML = `
-    <div class="pb-left">
-      ${
-        track
-          ? `${art(track, "art art-md")}
-             <div class="pb-meta">
-               <div class="pb-title" title="${esc(track.title)}">${esc(track.title)}</div>
-               <div class="pb-artist small muted">${esc(track.artist || "Unknown")}</div>
-             </div>
-             <button class="icon-btn tiny" data-action="add-to-playlist" data-id="${track.id}" title="Add to playlist">${icon("plus")}</button>`
-          : `<div class="art art-md art-fallback">♪</div><div class="pb-meta"><div class="pb-title muted">Nothing playing</div><div class="small muted">Pick something to start</div></div>`
-      }
-    </div>
+    <button class="listen-here hidden" data-action="listen-here" title="This browser needs a tap before it may play audio">
+      ${icon("play")}<span>Tap to listen here</span>
+    </button>
+    <div class="pb-left"></div>
 
     <div class="pb-center">
       <div class="pb-controls">
-        <button class="icon-btn ${player?.shuffle ? "on" : ""}" data-action="toggle-shuffle" title="Shuffle (s)">${icon("shuffle")}</button>
-        <button class="icon-btn" data-action="previous" title="Previous (←)">${icon("prev")}</button>
-        <button class="icon-btn play" data-action="toggle" title="Play/Pause (space)">${icon(player?.isPlaying ? "pause" : "play")}</button>
-        <button class="icon-btn" data-action="next" title="Next (→)">${icon("next")}</button>
-        <button class="icon-btn ${player && player.repeat !== "off" ? "on" : ""}" data-action="cycle-repeat" title="Repeat (r)">${icon(repeatIcon[player?.repeat ?? "off"])}</button>
+        <button class="icon-btn" data-action="toggle-shuffle" title="Shuffle (s)" aria-label="Shuffle">${icon("shuffle")}</button>
+        <button class="icon-btn" data-action="previous" title="Previous (←)" aria-label="Previous">${icon("prev")}</button>
+        <button class="icon-btn play" data-action="toggle" title="Play/Pause (space)" aria-label="Play">${icon("play")}</button>
+        <button class="icon-btn" data-action="next" title="Next (→)" aria-label="Next">${icon("next")}</button>
+        <button class="icon-btn" data-action="cycle-repeat" title="Repeat (r)" aria-label="Repeat">${icon("repeat")}</button>
       </div>
       <div class="pb-seek">
         <span class="time small muted" id="time-current">0:00</span>
         <input id="seek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Seek" />
-        <span class="time small muted" id="time-total">${fmtDuration(player?.durationMs ?? 0)}</span>
+        <span class="time small muted" id="time-total">0:00</span>
       </div>
     </div>
 
     <div class="pb-right">
-      <button class="icon-btn ${state.queueOpen ? "on" : ""}" data-action="toggle-queue" title="Queue (q)">${icon("queue")}</button>
-      <button class="icon-btn" data-action="toggle-mute" title="${volumeValue === 0 ? "Unmute" : "Mute"} (m)">${icon(volumeValue === 0 ? "muted" : "volume")}</button>
-      <input id="volume" class="volume" type="range" min="0" max="100" value="${Math.round(volumeValue * 100)}" aria-label="Volume" />
+      <button class="icon-btn" data-action="toggle-queue" title="Queue (q)" aria-label="Queue">${icon("queue")}</button>
+      <button class="icon-btn" data-action="toggle-mute" title="Mute (m)" aria-label="Mute">${icon("volume")}</button>
+      <input id="volume" class="volume" type="range" min="0" max="100" value="80" aria-label="Volume" />
     </div>`;
+}
+
+function playerLeft(track: Track | null, queued: number): string {
+  if (track) {
+    return `${art(track, "art art-md")}
+       <div class="pb-meta">
+         <div class="pb-title" title="${esc(track.title)}">${esc(track.title)}</div>
+         <div class="pb-artist small muted">${esc(track.artist || "Unknown")}</div>
+       </div>
+       <button class="icon-btn tiny pb-add" data-action="add-to-playlist" data-id="${track.id}" title="Add to playlist" aria-label="Add to playlist">${icon("plus")}</button>`;
+  }
+  // the queue ran out (repeat off) but is still there: play starts it over
+  const sub = queued > 0 ? `${queued} track${queued === 1 ? "" : "s"} queued — press play to start again` : "Pick something to start";
+  return `<div class="art art-md art-fallback">♪</div><div class="pb-meta"><div class="pb-title muted">${queued > 0 ? "Stopped" : "Nothing playing"}</div><div class="small muted">${sub}</div></div>`;
+}
+
+function renderPlayerBar(state: AppState): void {
+  const bar = document.getElementById("playerbar");
+  if (!bar) return;
+  if (!bar.querySelector("#seek")) buildPlayerBar(bar);
+  const player = state.player;
+  const track = player?.track ?? null;
+  const find = <T extends Element = HTMLElement>(selector: string) => bar.querySelector(selector) as T | null;
+
+  setHtml(find(".pb-left"), playerLeft(track, player?.queue.length ?? 0));
+
+  const toggle = find('[data-action="toggle"]');
+  if (toggle) {
+    setHtml(toggle, icon(player?.isPlaying ? "pause" : "play"));
+    toggle.setAttribute("aria-label", player?.isPlaying ? "Pause" : "Play");
+  }
+  find('[data-action="toggle-shuffle"]')?.classList.toggle("on", !!player?.shuffle);
+  const repeat: RepeatMode = player?.repeat ?? "off";
+  const repeatButton = find('[data-action="cycle-repeat"]');
+  if (repeatButton) {
+    const repeatIcon: Record<RepeatMode, string> = { off: "repeat", all: "repeat", one: "repeatOne" };
+    repeatButton.classList.toggle("on", repeat !== "off");
+    setHtml(repeatButton, icon(repeatIcon[repeat]));
+    repeatButton.title = `Repeat: ${repeat} (r)`;
+  }
+  const total = find("#time-total");
+  if (total) total.textContent = fmtDuration(player?.durationMs ?? 0);
+
+  find('[data-action="toggle-queue"]')?.classList.toggle("on", state.queueOpen);
+
+  const volumeValue = player?.muted ? 0 : (player?.volume ?? 0.8);
+  const mute = find('[data-action="toggle-mute"]');
+  if (mute) {
+    setHtml(mute, icon(volumeValue === 0 ? "muted" : "volume"));
+    mute.title = `${volumeValue === 0 ? "Unmute" : "Mute"} (m)`;
+  }
+  const volume = find<HTMLInputElement>("#volume");
+  if (volume && !sliderBusy("volume")) {
+    volume.value = String(Math.round(volumeValue * 100));
+    volume.style.setProperty("--fill", `${Math.round(volumeValue * 100)}%`);
+  }
+
+  find(".listen-here")?.classList.toggle("hidden", !(state.autoplayBlocked && player?.isPlaying));
+  bar.classList.toggle("blocked", state.autoplayBlocked && !!player?.isPlaying);
+}
+
+/** Paint the volume thumb's fill while it is being dragged (the state lags behind). */
+export function paintVolume(percent: number): void {
+  const volume = document.getElementById("volume") as HTMLInputElement | null;
+  volume?.style.setProperty("--fill", `${Math.max(0, Math.min(100, percent))}%`);
+}
+
+function queueRow(item: QueueItem, cls: string, removable: boolean): string {
+  const missing = missingAttrs(item.track);
+  return `
+          <li class="queue-row ${cls} ${missing.cls}" data-action="jump-queue" data-index="${item.index}"${missing.title}>
+            <div class="col-art">${art(item.track, "art art-sm")}</div>
+            <div class="col-main">
+              <div class="t-title">${esc(item.track.title)}</div>
+              <div class="small muted">${esc(item.track.artist)}</div>
+            </div>
+            ${removable ? `<button class="icon-btn tiny" data-action="remove-queue" data-index="${item.index}" title="Remove">${icon("close")}</button>` : ""}
+          </li>`;
+}
+
+/**
+ * The queue in the order it will actually PLAY. With shuffle on that is the server's
+ * permutation (`playOrder`), not the list order — showing the list order meant "Up next"
+ * named songs that were not going to play next. A server too old to send the order gets
+ * the list order with a note that says so.
+ */
+export function queueInPlayOrder(player: PlayerState | null): {
+  current: QueueItem | null;
+  upcoming: QueueItem[];
+  played: QueueItem[];
+  exact: boolean;
+} {
+  if (!player || player.queue.length === 0) return { current: null, upcoming: [], played: [], exact: true };
+  // always by QueueItem.index: after a library delete the array position no longer matches
+  const byIndex = new Map(player.queue.map((item) => [item.index, item]));
+  const known = playOrderOf(player);
+  const order = known ?? player.queue.map((item) => item.index);
+  const pick = (indices: number[]) => indices.map((i) => byIndex.get(i)).filter((item): item is QueueItem => !!item);
+  if (!player.track) {
+    // stopped at the end with the queue kept: play starts again from queueIndex
+    let from = order.indexOf(player.queueIndex);
+    if (from < 0) from = 0;
+    return { current: null, upcoming: pick(order.slice(from)), played: pick(order.slice(0, from)), exact: known !== null };
+  }
+  const at = playOrderIndexOf(player, order);
+  if (at < 0) return { current: byIndex.get(player.queueIndex) ?? null, upcoming: pick(order), played: [], exact: known !== null };
+  return {
+    current: byIndex.get(order[at] as number) ?? null,
+    upcoming: pick(order.slice(at + 1)),
+    played: pick(order.slice(0, at)),
+    exact: known !== null,
+  };
 }
 
 function renderQueue(state: AppState): void {
   const drawer = document.getElementById("queue");
   if (!drawer) return;
   const player = state.player;
-  const upcoming = player?.queue.slice(player.queueIndex) ?? [];
-  const history = player?.queue.slice(0, player.queueIndex) ?? [];
+  const { current, upcoming: next, played, exact } = queueInPlayOrder(player);
+  const upcoming = current ? [current, ...next] : next;
+  const stopped = !!player && !player.track && upcoming.length > 0;
   drawer.classList.toggle("open", state.queueOpen);
-  drawer.innerHTML = `
+  setHtml(
+    drawer,
+    `
     <header class="drawer-head">
       <h2>Queue</h2>
       <div class="row gap">
@@ -755,75 +871,72 @@ function renderQueue(state: AppState): void {
       </div>
     </header>
     <div class="drawer-body">
-      <h3 class="small upper muted">Now playing</h3>
+      <h3 class="small upper muted">${stopped ? "Stopped — play starts here" : "Now playing"}</h3>
       <ul class="queue-list">
         ${
           upcoming.length === 0
             ? `<li class="muted small pad">Queue is empty</li>`
-            : upcoming
-                .map(
-                  (item, index) => `
-          <li class="queue-row ${index === 0 ? "current" : ""}" data-action="jump-queue" data-index="${item.index}">
-            <div class="col-art">${art(item.track, "art art-sm")}</div>
-            <div class="col-main">
-              <div class="t-title">${esc(item.track.title)}</div>
-              <div class="small muted">${esc(item.track.artist)}</div>
-            </div>
-            <button class="icon-btn tiny" data-action="remove-queue" data-index="${item.index}" title="Remove">${icon("close")}</button>
-          </li>`,
-                )
-                .join("")
+            : upcoming.map((item, i) => queueRow(item, i === 0 && current ? "current" : "", true)).join("")
         }
       </ul>
       ${
-        history.length > 0
-          ? `<h3 class="small upper muted">Played</h3>
-             <ul class="queue-list dim">${history
-               .map(
-                 (item) => `
-               <li class="queue-row" data-action="jump-queue" data-index="${item.index}">
-                 <div class="col-art">${art(item.track, "art art-sm")}</div>
-                 <div class="col-main"><div class="t-title">${esc(item.track.title)}</div><div class="small muted">${esc(item.track.artist)}</div></div>
-               </li>`,
-               )
-               .join("")}</ul>`
+        !exact
+          ? `<p class="small muted pad">Shuffle is on: this is the list order — this server does not say which song it will pick next.</p>`
           : ""
       }
-    </div>`;
+      ${
+        played.length > 0
+          ? `<h3 class="small upper muted">Played</h3>
+             <ul class="queue-list dim">${played.map((item) => queueRow(item, "", false)).join("")}</ul>`
+          : ""
+      }
+    </div>`,
+  );
 }
 
 function renderToast(state: AppState): void {
   const host = document.getElementById("toasts");
   if (!host) return;
-  if (!state.toast) {
-    host.innerHTML = "";
-    return;
-  }
-  host.innerHTML = `<div class="toast ${state.toast.kind}">${esc(state.toast.text)}</div>`;
+  setHtml(host, state.toast ? `<div class="toast ${state.toast.kind}">${esc(state.toast.text)}</div>` : "");
 }
 
+let lastTrackId: number | null | undefined;
+
 /**
- * Render everything, then restore focus and caret position.
+ * Render what changed, then restore focus and caret position.
  *
- * The views replace their DOM wholesale (`innerHTML`), which destroys whatever input the
- * user is typing into. Every keystroke updates state and re-renders, so without this the
- * search box lost focus after a single character.
+ * A rebuilt view replaces its DOM wholesale (`innerHTML`), which destroys whatever input
+ * the user is typing into, so focus and the selection are put back afterwards. `changed`
+ * lists the state keys that changed since the last render; without it everything is
+ * drawn (boot, account changes).
  */
-export function render(state: AppState): void {
+export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
+  const all = !changed;
+  const has = (...keys: StateKey[]) => all || keys.some((key) => changed.has(key));
+
   const active = document.activeElement;
-  const isText = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement;
+  const isText =
+    (active instanceof HTMLInputElement && active.type !== "range") || active instanceof HTMLTextAreaElement;
   const focusId = isText && active.id ? active.id : null;
   const selectionStart = isText ? active.selectionStart : null;
   const selectionEnd = isText ? active.selectionEnd : null;
 
-  renderSidebar(state);
-  renderAccount();
-  renderView(state);
-  renderPlayerBar(state);
-  renderQueue(state);
-  renderToast(state);
+  if (has("view", "playlists", "currentPlaylist", "downloadsActive", "home", "health", "importJobs")) renderSidebar(state);
+  if (all) renderAccount();
+  const drawn = has("view", ...VIEW_DEPS[state.view]) ? renderView(state) : false;
+  // the Import view's regions follow their own state; a freshly drawn frame gets all of them
+  const regions = state.view === "import" ? renderImportRegions(state, drawn || all ? undefined : changed) : false;
+  const viewChanged = drawn || regions;
+  const trackId = state.player?.track?.id ?? null;
+  if (viewChanged || trackId !== lastTrackId) {
+    markCurrentRows(trackId);
+    lastTrackId = trackId;
+  }
+  if (has("player", "queueOpen", "autoplayBlocked")) renderPlayerBar(state);
+  if (has("player", "queueOpen")) renderQueue(state);
+  if (has("toast")) renderToast(state);
 
-  if (!focusId) return;
+  if (!focusId || !viewChanged) return;
   const restored = document.getElementById(focusId);
   if (!(restored instanceof HTMLInputElement) && !(restored instanceof HTMLTextAreaElement)) return;
   if (restored === active) return; // same node survived, nothing to restore
@@ -837,16 +950,27 @@ export function render(state: AppState): void {
   }
 }
 
-/** Update only the seek bar + clock (called ~4x/second while playing). */
-export function updateProgress(positionMs: number, durationMs: number): void {
+function paintProgress(positionMs: number, durationMs: number): void {
   const seek = document.getElementById("seek") as HTMLInputElement | null;
   const current = document.getElementById("time-current");
   if (current) current.textContent = fmtDuration(positionMs);
-  if (seek && document.activeElement !== seek) {
-    const ratio = durationMs > 0 ? positionMs / durationMs : 0;
-    seek.value = String(Math.round(Math.max(0, Math.min(1, ratio)) * 1000));
-    seek.style.setProperty("--fill", `${(Math.max(0, Math.min(1, ratio)) * 100).toFixed(2)}%`);
+  if (seek) {
+    const ratio = durationMs > 0 ? Math.max(0, Math.min(1, positionMs / durationMs)) : 0;
+    seek.value = String(Math.round(ratio * 1000));
+    seek.style.setProperty("--fill", `${(ratio * 100).toFixed(2)}%`);
   }
+}
+
+/** Update only the seek bar + clock (called every frame while playing). */
+export function updateProgress(positionMs: number, durationMs: number): void {
+  // while the thumb is held it shows where the user is dragging, not where playback is
+  if (sliderBusy("seek")) return;
+  paintProgress(positionMs, durationMs);
+}
+
+/** Show a dragged-to position before it is committed. */
+export function previewSeek(positionMs: number, durationMs: number): void {
+  paintProgress(positionMs, durationMs);
 }
 
 // ---------------------------------------------------------------- playlist picker
@@ -915,12 +1039,13 @@ export function renderAccount(): void {
 
   if (!account) {
     host.innerHTML = `
-      <div class="account-chip">
+      <button class="account-chip" data-action="sign-in-prompt" aria-label="Sign in">
         <div class="avatar">?</div>
         <div class="account-text">
           <div class="account-name small">Not signed in</div>
         </div>
-      </div>`;
+        <span class="account-cta">Sign in</span>
+      </button>`;
     return;
   }
 
@@ -933,25 +1058,24 @@ export function renderAccount(): void {
     : (account.name?.trim() || account.email || "Account");
   const sub = account.isAnonymous ? "Data stays on this device" : (account.email ?? "");
 
+  // The chip itself opens the account dialog: on a phone the sidebar shrinks to a top bar
+  // and the chip (just the avatar there) is the way in to sign-in, car access and sign-out.
   host.innerHTML = `
-    <div class="account-chip" title="${esc(sub)}">
+    <button class="account-chip" data-action="sign-in-prompt" title="${esc(sub)}" aria-label="Account: ${esc(label)}">
       ${avatar}
       <div class="account-text">
         <div class="account-name">${esc(label)}</div>
         <div class="account-sub small muted">${esc(sub)}</div>
       </div>
-    </div>
+      ${account.isAnonymous ? `<span class="account-cta">Sign in</span>` : ""}
+    </button>
     ${
       account.isAnonymous
-        ? // The Google button is shown even before it is configured: hiding it made the
-          // feature invisible, and clicking it explains exactly what still needs setting up.
-          `<button class="btn primary small block" data-action="sign-in-google">Continue with Google</button>
-           ${
-             config.googleEnabled
-               ? `<button class="btn ghost small block" data-action="sign-in-prompt">Sign in another way</button>`
-               : `<button class="btn ghost small block" data-action="sign-in-prompt">Sign in with email</button>
-                  <div class="account-hint small muted" title="Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable it">Google not set up on this server yet</div>`
-           }`
+        ? // Google only exists here once the server has its credentials
+          config.googleEnabled
+          ? `<button class="btn primary small block" data-action="sign-in-google">Continue with Google</button>
+             <button class="btn ghost small block" data-action="sign-in-prompt">Sign in another way</button>`
+          : `<button class="btn primary small block" data-action="sign-in-prompt">Sign in with email</button>`
         : `<div class="account-actions">
              <button class="btn ghost small" data-action="sign-in-prompt" title="Device token for the car">Car access</button>
              <button class="btn ghost small" data-action="sign-out">Sign out</button>
@@ -960,41 +1084,97 @@ export function renderAccount(): void {
 }
 
 /**
- * Shown when someone clicks "Continue with Google" before the server has credentials.
- * It states exactly what is missing and which redirect URI to register, using this page's
- * own origin so there is nothing to guess.
+ * The sign-in page. With sign-in required (the default) it is all there is until an account
+ * is signed in: the app shell stays hidden (`body[data-auth="gate"]`) and nothing is loaded.
+ * Email + password; "Continue with Google" only when the server has Google credentials.
+ * "Create one" only when the server takes sign-ups (`signUpEnabled`) — mousa's sign-up is
+ * closed, so the page says to ask the owner instead. The fields and actions are the sign-in
+ * modal's, so main.ts handles both the same way.
+ *
+ * A real <form>: Enter submits it (the browser clicks the submit button, which carries the
+ * data-action), and password managers recognise it as a login form.
  */
-export function renderGoogleSetupModal(): void {
+export function renderSignInPage(mode: "signin" | "signup" = "signin", needsToken = false): void {
+  const host = document.getElementById("gate");
+  if (!host) return;
+  const config = accountConfig();
+  const signingUp = mode === "signup" && config.signUpEnabled;
+  host.innerHTML = `
+    <div class="gate-card">
+      <div class="gate-brand">
+        <img class="gate-logo" src="/icons/icon.svg" alt="" width="40" height="40" />
+        <span class="brand-mark">mousa</span>
+      </div>
+      <h1 class="gate-title">${signingUp ? "Create an account" : "Sign in"}</h1>
+      <p class="small muted">
+        ${
+          signingUp
+            ? "One account per person: your playlists, queue and history live with it, on every device."
+            : "Sign in to listen. Your playlists, queue and history live with your account."
+        }
+      </p>
+      ${
+        config.googleEnabled
+          ? `<button class="btn primary block" data-action="sign-in-google">Continue with Google</button>
+             <div class="divider"><span>or</span></div>`
+          : ""
+      }
+      <form class="form-col" id="gate-form" onsubmit="return false" novalidate>
+        ${signingUp ? `<input id="account-name" type="text" placeholder="Your name" autocomplete="name" />` : ""}
+        <input id="account-email" type="email" placeholder="you@example.com" autocomplete="${signingUp ? "email" : "username"}" autocapitalize="off" spellcheck="false" />
+        <input id="account-password" type="password" placeholder="${signingUp ? "Password (at least 8 characters)" : "Password"}" autocomplete="${signingUp ? "new-password" : "current-password"}" />
+        <button class="btn ${config.googleEnabled ? "" : "primary "}block" data-action="${signingUp ? "sign-up-email" : "sign-in-email"}">${signingUp ? "Create account" : "Sign in"}</button>
+      </form>
+      <div class="modal-switch small muted">
+        ${
+          signingUp
+            ? `Already have an account? <button class="linklike" data-action="sign-in-prompt">Sign in</button>`
+            : config.signUpEnabled
+              ? `No account yet? <button class="linklike" data-action="sign-up-prompt">Create one</button>`
+              : `No account yet? Ask the owner for an account.`
+        }
+      </div>
+      ${needsToken || token() ? `<button class="btn ghost block small" data-action="token-prompt">Server token…</button>` : ""}
+    </div>`;
+  const firstField = signingUp ? "account-name" : "account-email";
+  setTimeout(() => (document.getElementById(firstField) as HTMLInputElement | null)?.focus(), 0);
+}
+
+/**
+ * The server-wide access token (MOUSA_TOKEN). An app installed to the iOS home screen keeps
+ * its own storage, apart from Safari's, and always starts at "/" — so a ?token= once opened
+ * in Safari never reaches it. When the server refuses us for want of the token, or from the
+ * account dialog, it can be pasted, changed or cleared here.
+ */
+export function renderTokenModal(reason: "rejected" | "settings"): void {
   const host = document.getElementById("modal");
   if (!host) return;
-  const redirectUri = `${window.location.origin}/api/auth/callback/google`;
+  // already asking: do not wipe what is being typed when the next request fails too
+  if (host.classList.contains("open") && document.getElementById("token-input")) return;
+  const stored = token();
   host.classList.add("open");
   host.innerHTML = `
     <div class="modal-card">
-      <h2>Continue with Google</h2>
+      <h2>Server token</h2>
       <p class="small muted">
-        Google sign-in is not set up on this server yet, so there is nothing to redirect to.
-        Email and password sign-in works right now.
+        ${
+          reason === "rejected"
+            ? stored
+              ? "The server refused the token this app has stored. Paste the current one."
+              : "This server is protected by an access token. Paste it once — this app keeps it."
+            : stored
+              ? "This app has a server token stored. Replace it, or clear it if the server no longer uses one."
+              : "Only needed when the server was started with MOUSA_TOKEN."
+        }
       </p>
-      <ol class="setup-steps small">
-        <li>
-          In the Google Cloud Console open <em>APIs &amp; Services → Credentials</em>, then
-          <em>Create credentials → OAuth client ID → Web application</em>.
-        </li>
-        <li>
-          Add this exact redirect URI:
-          <code class="token-value">${esc(redirectUri)}</code>
-        </li>
-        <li>
-          Start the server with the pair set — or put them in <code>.env</code>
-          (there is a commented <code>.env.example</code> to copy):
-          <code class="token-value">GOOGLE_CLIENT_ID=…<br />GOOGLE_CLIENT_SECRET=…</code>
-        </li>
-        <li>Reload this page. This button then goes straight to Google, one click.</li>
-      </ol>
-      <button class="btn primary block" data-action="sign-in-prompt">Sign in with email instead</button>
+      <form class="form-col" onsubmit="return false">
+        <input id="token-input" type="password" placeholder="Server token" autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <button class="btn primary block" data-action="save-token">Save and reload</button>
+      </form>
+      ${stored ? `<button class="btn block" data-action="clear-token">Clear the stored token</button>` : ""}
       <button class="btn ghost block" data-action="close-modal">Close</button>
     </div>`;
+  setTimeout(() => (document.getElementById("token-input") as HTMLInputElement | null)?.focus(), 0);
 }
 
 /** Sign-in modal: Google when configured, email + password always, plus car access. */
@@ -1004,7 +1184,8 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
   const account = currentAccount();
   const config = accountConfig();
   const signedIn = !!account && !account.isAnonymous;
-  const signingUp = !signedIn && mode === "signup";
+  // "Create account" exists only on a server that takes sign-ups (mousa's are closed)
+  const signingUp = !signedIn && mode === "signup" && config.signUpEnabled;
 
   host.classList.add("open");
   host.innerHTML = `
@@ -1028,13 +1209,9 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
       }
 
       ${
-        !signedIn
+        // Google appears only once the server has its credentials (GOOGLE_CLIENT_ID/SECRET)
+        !signedIn && config.googleEnabled
           ? `<button class="btn primary block" data-action="sign-in-google">Continue with Google</button>
-             ${
-               config.googleEnabled
-                 ? ""
-                 : `<div class="small muted">Not configured on this server yet — the button shows the setup steps.</div>`
-             }
              <div class="divider"><span>or</span></div>`
           : ""
       }
@@ -1059,7 +1236,11 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
                </div>
                <div class="modal-switch small muted">
                  No account yet?
-                 <button class="linklike" data-action="sign-up-prompt">Create one</button>
+                 ${
+                   config.signUpEnabled
+                     ? `<button class="linklike" data-action="sign-up-prompt">Create one</button>`
+                     : "Ask the owner for an account."
+                 }
                </div>`
           : ""
       }
@@ -1076,7 +1257,13 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
                  <button class="btn primary" data-action="create-device-token">Create token</button>
                </div>
                <div id="device-token-list" class="small">Loading…</div>
-             </div>`
+             </div>
+             <button class="btn block" data-action="sign-out">Sign out</button>`
+          : ""
+      }
+      ${
+        getState().health?.authRequired || token()
+          ? `<button class="btn ghost block" data-action="token-prompt">Server token…</button>`
           : ""
       }
 

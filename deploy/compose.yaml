@@ -1,0 +1,67 @@
+# mousa on cloudserver. From the repository root:
+#
+#   mkdir -p deploy/data /mnt/storage/non-critical/media/mousa   # as cloud-np, first run only
+#   docker compose -f deploy/compose.yaml up -d --build
+#   sudo tailscale serve --bg --https=8443 http://127.0.0.1:8787
+#                                        # -> https://cloudserver.amberjack-teeth.ts.net:8443
+#
+# 8443, not 443: on cloudserver nginx-proxy-manager already publishes 0.0.0.0:443, and a
+# tailscale serve on 443 would conflict with or shadow it. Check with `tailscale serve status`.
+#
+# The build installs @cloud-np/auth from GitHub Packages, so it needs a read token: a GitHub
+# classic personal access token with only `read:packages`, in deploy/secrets/node_auth_token
+# (mode 600, gitignored). It reaches the install step as a BuildKit secret and never lands in
+# an image layer:
+#
+#   mkdir -p deploy/secrets && install -m 600 /dev/stdin deploy/secrets/node_auth_token <<< "ghp_…"
+#
+# Optional settings (MOUSA_TOKEN, Spotify / Google credentials, the path overrides below)
+# go in deploy/.env next to this file: `cp .env.example deploy/.env`. Compose reads it for
+# the ${...} values here and passes it to the container. Accounts: sign-up is closed, so set
+# MOUSA_SEED_USERS (and MOUSA_ALLOWED_EMAILS for Google) there. See README.md, "Deploying on
+# the homeserver".
+name: mousa
+
+services:
+  mousa:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      # the GitHub Packages read token for @cloud-np/auth (see the top of this file)
+      secrets:
+        - node_auth_token
+    container_name: mousa
+    # Host networking: the server sees the host's real interfaces (LAN + tailscale0),
+    # `tailscale serve` can proxy to 127.0.0.1:8787, and Lidarr's container reaches it on
+    # the host's LAN IP.
+    network_mode: host
+    user: "1000:1000"
+    init: true
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # a deployment: one-time codes are never logged, the dev test accounts cannot exist,
+      # and sign-in rate limiting cannot be switched off
+      MOUSA_PRODUCTION: "1"
+      # extra read-only library roots, scanned alongside /music
+      MOUSA_LIBRARY_DIRS: ${MOUSA_LIBRARY_DIRS:-/library/lidarr}
+      # pinned because `tailscale serve` hands the server plain http; OAuth redirects must
+      # use the https address (443 is nginx-proxy-manager's on this host, hence :8443)
+      MOUSA_PUBLIC_URL: ${MOUSA_PUBLIC_URL:-https://cloudserver.amberjack-teeth.ts.net:8443}
+      # Behind a proxy that is not on 127.0.0.1 (nginx-proxy-manager in Docker), put its
+      # address or network in MOUSA_TRUSTED_PROXIES in deploy/.env (e.g. 172.16.0.0/12), so
+      # sign-in rate limiting tells browsers apart instead of seeing only the proxy.
+    volumes:
+      # Lidarr's root folder, read-only: mousa never writes or deletes anything in it
+      - ${LIDARR_MUSIC:-/mnt/storage/non-critical/media/music}:/library/lidarr:ro
+      # mousa's own YouTube downloads; deliberately outside Lidarr's root folder so Lidarr
+      # does not report them as unmapped files
+      - ${MOUSA_DOWNLOADS_DIR:-/mnt/storage/non-critical/media/mousa}:/music
+      # database (accounts, playlists, history), cover cache, generated auth secret
+      - ./data:/data
+
+secrets:
+  node_auth_token:
+    file: ./secrets/node_auth_token

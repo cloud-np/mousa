@@ -1,17 +1,29 @@
 /** Shared helpers: text normalisation, duration parsing, filenames, HTTP plumbing. */
 
-const COMBINING = /[\u0300-\u036f]/g;
+/** Non-spacing marks: Latin/Greek/Cyrillic accents, Greek tonos, kana voicing marks. */
+const COMBINING = /\p{Mn}+/gu;
 
-/** lowercase, strip accents/punctuation/brackets noise — used for fuzzy matching. */
+/** Lowercase and drop accents, keeping every script's letters ("Μίκης" -> "μικης"). */
+export function plain(input: string): string {
+  return input.normalize("NFKD").replace(COMBINING, "").normalize("NFC").toLowerCase();
+}
+
+/** Packaging words that say nothing about *which* recording a bracket holds. */
+const BRACKET_NOISE = /(?<![\p{L}\p{N}])(?:official|music|video|audio|lyrics?|visuali[sz]er|hd|hq|4k|mv|m\/v)(?![\p{L}\p{N}])/gu;
+
+/**
+ * lowercase, strip accents/punctuation/feature credits — used for fuzzy matching.
+ *
+ * Bracket groups lose only their packaging words, never the whole group, so
+ * "(HD Karaoke)" and "[Official Live Performance]" still say karaoke / live.
+ * Letters of every script survive: Greek and Cyrillic titles are words too.
+ */
 export function normalize(input: string): string {
-  return input
-    .normalize("NFKD")
-    .replace(COMBINING, "")
-    .toLowerCase()
-    .replace(/\((?:official|lyrics?|audio|video|hd|hq|4k|mv|m\/v)[^)]*\)/g, " ")
-    .replace(/\[(?:official|lyrics?|audio|video|hd|hq|4k|mv)[^\]]*\]/g, " ")
-    .replace(/\b(feat|ft|featuring|with)\.?\s+[^,)\]]+/g, " ")
-    .replace(/[^a-z0-9]+/g, " ")
+  return plain(input)
+    .replace(/(?<![\p{L}\p{N}])(?:feat|ft|featuring)\.?\s+[^,()[\]]+/gu, " ")
+    .replace(/[([]\s*with\s+[^)\]]+/gu, " ")
+    .replace(/[([]([^)\]]*)[)\]]/g, (_m, inner: string) => ` ${inner.replace(BRACKET_NOISE, " ")} `)
+    .replace(/[^\p{L}\p{N}\p{M}]+/gu, " ")
     .trim()
     .replace(/\s+/g, " ");
 }
@@ -22,12 +34,89 @@ const STOP = new Set(["the", "a", "an", "and", "of", "to", "in", "on", "my", "me
 export function tokens(input: string): string[] {
   return normalize(input)
     .split(" ")
-    .filter((t) => t.length > 1 && !STOP.has(t));
+    // the folded check keeps both sides symmetric: Greek "με" is the Greeklish "me"
+    .filter((t) => t.length > 1 && !STOP.has(t) && !STOP.has(foldToken(t)));
+}
+
+// Greek and Cyrillic are folded onto Latin so "Θεοδωράκης", "Theodorakis" and the
+// Greeklish "Theodwrakhs" all land on one key. Digraphs go first.
+const GREEK_DIGRAPHS: [RegExp, string][] = [
+  [/ου/g, "u"],
+  [/αυ/g, "av"],
+  [/ευ/g, "ev"],
+  [/μπ/g, "b"],
+  [/ντ/g, "d"],
+  [/γκ/g, "g"],
+  [/γγ/g, "g"],
+];
+const TO_LATIN: Record<string, string> = {
+  // Greek (accents are already gone)
+  α: "a", β: "v", γ: "g", δ: "d", ε: "e", ζ: "z", η: "i", θ: "th", ι: "i", κ: "k", λ: "l", μ: "m",
+  ν: "n", ξ: "x", ο: "o", π: "p", ρ: "r", σ: "s", ς: "s", τ: "t", υ: "i", φ: "f", χ: "h", ψ: "ps", ω: "o",
+  // Cyrillic (й/ё have already lost their marks)
+  а: "a", б: "b", в: "v", г: "g", д: "d", е: "e", ж: "zh", з: "z", и: "i", к: "k", л: "l", м: "m",
+  н: "n", о: "o", п: "p", р: "r", с: "s", т: "t", у: "u", ф: "f", х: "h", ц: "ts", ч: "ch", ш: "sh",
+  щ: "sch", ъ: "", ы: "y", ь: "", э: "e", ю: "yu", я: "ya", і: "i", є: "e", ґ: "g", ў: "u", ј: "j",
+};
+const LATIN_FOLDS: [RegExp, string][] = [
+  [/ph/g, "f"],
+  [/[ck]h/g, "h"],
+  [/ou/g, "u"],
+  [/ai/g, "e"],
+  [/y/g, "i"],
+  [/[eo]i/g, "i"],
+  [/eu/g, "ev"],
+  [/au/g, "av"],
+  [/m[pb]/g, "b"],
+  [/n[td]/g, "d"],
+  [/(?:gk|ng)/g, "g"],
+  [/ks/g, "x"],
+  [/(.)\1+/g, "$1"],
+];
+
+/**
+ * Comparison key for one token: transliterated to Latin, then folded so the usual
+ * Greeklish/romanisation spellings collide ("Sinnefiasmeni" = "Συννεφιασμένη").
+ * Applied to both sides of a comparison, never shown to anyone.
+ */
+export function foldToken(token: string): string {
+  let out = token;
+  if (/[Ͱ-ϿЀ-ӿ]/.test(out)) {
+    for (const [pattern, replacement] of GREEK_DIGRAPHS) out = out.replace(pattern, replacement);
+    out = Array.from(out, (ch) => TO_LATIN[ch] ?? ch).join("");
+  }
+  for (const [pattern, replacement] of LATIN_FOLDS) out = out.replace(pattern, replacement);
+  return out;
+}
+
+/** normalize() + foldToken() on every word: script-independent equality checks. */
+export function foldText(input: string): string {
+  return normalize(input).split(" ").filter(Boolean).map(foldToken).join(" ");
+}
+
+/**
+ * True when `phrase` appears in `text` as whole words, case/accent-insensitively.
+ * "live" matches "(Live at Wembley)" but not "Alive"; "sped up" also matches "sped-up".
+ */
+export function hasPhrase(text: string, phrase: string): boolean {
+  const parts = plain(phrase)
+    .split(/[^\p{L}\p{N}#]+/u)
+    .filter(Boolean)
+    .map((p) => p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  if (parts.length === 0) return false;
+  const pattern = new RegExp(`(?<![\\p{L}\\p{N}])${parts.join("[^\\p{L}\\p{N}]*")}(?![\\p{L}\\p{N}])`, "u");
+  return pattern.test(plain(text));
+}
+
+/** JUNK_WORDS found in `title` that the reference text does not itself contain. */
+export function junkIn(title: string, reference: string): string[] {
+  return JUNK_WORDS.filter((junk) => hasPhrase(title, junk) && !hasPhrase(reference, junk));
 }
 
 /**
  * Title words that almost always mean "not the track you asked for".
- * Shared by the Spotify matcher and the YouTube Music search ranking.
+ * Shared by the Spotify matcher and the YouTube Music search ranking; matched as
+ * whole words (see hasPhrase), so "lofi" also covers "lo-fi" and "live" not "Alive".
  */
 export const JUNK_WORDS = [
   "cover",
@@ -39,9 +128,8 @@ export const JUNK_WORDS = [
   "sped up",
   "slowed",
   "nightcore",
-  "8d audio",
+  "8d",
   "lofi",
-  "lo-fi",
   "reverb",
   "full album",
   "live",
@@ -49,15 +137,43 @@ export const JUNK_WORDS = [
   "interview",
   "behind the scenes",
   "tutorial",
+  "lesson",
   "playback",
+  "reacts",
+  "choreography",
+  // a different recording or edit of the same song
+  "performance",
+  "performs",
+  "performed",
+  "session",
+  "sessions",
+  "tiny desk",
+  "edition",
+  "drumless",
+  "acoustic",
+  "unplugged",
+  "demo",
+  "acapella",
+  "a cappella",
+  "bass boosted",
+  "1 hour",
+  "10 hours",
+  // fan re-uploads and clips
+  "color coded",
+  "colour coded",
+  "fan made",
+  "shorts",
+  // Greek: cover, live
+  "διασκευη",
+  "ζωντανα",
 ] as const;
 
-/** Fraction of `want` tokens present in `have` (0..1). */
+/** Fraction of `want` tokens present in `have` (0..1), compared on foldToken() keys. */
 export function tokenOverlap(want: string[], have: string[]): number {
   if (want.length === 0) return 0;
-  const set = new Set(have);
+  const set = new Set(have.map(foldToken));
   let hit = 0;
-  for (const t of want) if (set.has(t)) hit++;
+  for (const t of want) if (set.has(foldToken(t))) hit++;
   return hit / want.length;
 }
 
@@ -83,8 +199,13 @@ export function formatDuration(ms: number | null | undefined): string {
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${m}:${pad(s)}`;
 }
 
-/** Remove characters that are illegal on FAT/exFAT/Android SD cards. */
-export function sanitizeFilename(name: string, maxLength = 120): string {
+/**
+ * Remove characters that are illegal on FAT/exFAT/Android SD cards.
+ *
+ * Cut by code point (never half a surrogate pair) and by UTF-8 bytes too: 120 Greek
+ * letters are 240 bytes and 120 CJK ones 360, past the 255-byte name limit.
+ */
+export function sanitizeFilename(name: string, maxLength = 120, maxBytes = 200): string {
   const cleaned = name
     .replace(/[\\/:*?"<>|]/g, "_")
     .replace(/[\u0000-\u001f\u007f]/g, "")
@@ -92,7 +213,9 @@ export function sanitizeFilename(name: string, maxLength = 120): string {
     .trim()
     .replace(/^\.+/, "")
     .replace(/[. ]+$/, "");
-  return (cleaned || "untitled").slice(0, maxLength).trim() || "untitled";
+  const chars = Array.from(cleaned || "untitled").slice(0, maxLength);
+  while (chars.length > 1 && Buffer.byteLength(chars.join("")) > maxBytes) chars.pop();
+  return chars.join("").trim() || "untitled";
 }
 
 export function formatBytes(bytes: number): string {
@@ -110,7 +233,8 @@ export function thumbFor(videoId: string): string {
 /** Clean a YouTube title into "artist-ish" display parts. */
 export function splitTitle(rawTitle: string, channel?: string | null): { title: string; artist: string } {
   let title = rawTitle
-    .replace(/\s*[\(\[]\s*(official\s*(music\s*)?(video|audio|lyric[s]?|visuali[sz]er)|lyric[s]?\s*video|audio|video|hd|hq|4k|mv)\s*[\)\]]/gi, " ")
+    // a bracket holding nothing but packaging words: "(Official Lyric Video)", "[HD]", "(Lyrics)"
+    .replace(/\s*[\(\[]\s*(?:(?:official|music|lyrics?|video|audio|visuali[sz]er|hd|hq|4k|mv|m\/v)\s*)+[\)\]]/gi, " ")
     .replace(/\s*[\(\[]\s*(remaster(ed)?|radio\s*edit|album\s*version|explicit)\s*[\)\]]/gi, " ")
     .replace(/\s{2,}/g, " ")
     .replace(/\s*[-–—]\s*$/, "")
@@ -120,12 +244,17 @@ export function splitTitle(rawTitle: string, channel?: string | null): { title: 
   // it is an "Artist - Topic" channel (that is the official YT Music upload).
   const topic = channel?.match(/^(.*?)\s*-\s*Topic$/);
   if (topic) {
-    return { title: title.replace(/^.*?\s[-–—]\s/, "").trim() || title, artist: topic[1].trim() };
+    // Topic uploads are titled by song; only peel a prefix that really is the artist,
+    // so "Draw You Out - From The Hunger Games" keeps its own dash.
+    const artist = (topic[1] as string).trim();
+    const prefixed = title.match(/^(.+?)\s[-–—]\s(.+)$/);
+    const peeled = prefixed && foldText(prefixed[1] as string) === foldText(artist) ? (prefixed[2] as string).trim() : title;
+    return { title: peeled || title, artist };
   }
   const dash = title.match(/^(.+?)\s[-–—]\s(.+)$/);
   if (dash && dash[2].trim().length > 1) {
     const left = dash[1].trim();
-    const channelMatch = channel && normalize(channel) === normalize(left);
+    const channelMatch = channel && foldText(channel) === foldText(left);
     if (channelMatch || left.length < 45) {
       return { title: dash[2].trim(), artist: left };
     }

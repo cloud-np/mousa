@@ -1,0 +1,19 @@
+# The Dockerfile COPYs only what the image needs; this keeps the build context small and
+# keeps local state and secrets out of it.
+.git
+.claude
+**/node_modules
+android
+data
+deploy/data
+deploy/secrets
+**/.env
+**/.env.*
+!.env.example
+**/*.db
+**/*.db-wal
+**/*.db-shm
+web/public/app.js
+dist
+coverage
+**/*.log

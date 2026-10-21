@@ -60,7 +60,7 @@ export function getPlaylistTracks(id: number): ExportTrack[] {
   const rows = db
     .query(
       `SELECT t.* FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
-        WHERE pt.playlist_id = ? ORDER BY pt.position ASC`,
+        WHERE pt.playlist_id = ? ORDER BY pt.position ASC, pt.rowid ASC`,
     )
     .all(id) as import("./db.ts").TrackRow[];
   return rows.map((r) => {
@@ -125,7 +125,14 @@ export function deletePlaylist(userId: string, id: number): boolean {
   return true;
 }
 
-/** Append tracks. Duplicates are skipped (the join table is keyed by both ids). */
+/**
+ * Add tracks, appending by default. Duplicates (already in the playlist, or repeated in
+ * `trackIds`) and unknown ids are skipped.
+ *
+ * `position` is an index into the playlist as it is ordered right now: 0 inserts before
+ * the first track, anything past the end appends. Only the tracks actually added shift
+ * the rest along, so skipping a duplicate never leaves a hole.
+ */
 export function addTracksToPlaylist(
   userId: string,
   playlistId: number,
@@ -139,45 +146,49 @@ export function addTracksToPlaylist(
   let skipped = 0;
 
   tx(() => {
-    let next =
-      position === undefined || position === null
-        ? ((db.query("SELECT COALESCE(MAX(position), -1) AS m FROM playlist_tracks WHERE playlist_id = ?").get(playlistId) as { m: number }).m + 1)
-        : Math.max(0, position);
-
-    if (position !== undefined && position !== null) {
-      // make room
-      db.query("UPDATE playlist_tracks SET position = position + ? WHERE playlist_id = ? AND position >= ?").run(
-        trackIds.length,
-        playlistId,
-        next,
-      );
-    }
-
+    const fresh: number[] = [];
+    const seen = new Set<number>();
     for (const trackId of trackIds) {
-      if (!Number.isFinite(trackId)) {
+      if (!Number.isFinite(trackId) || seen.has(trackId)) {
         skipped++;
         continue;
       }
+      seen.add(trackId);
       const dup = db
         .query("SELECT 1 AS x FROM playlist_tracks WHERE playlist_id = ? AND track_id = ?")
         .get(playlistId, trackId);
-      if (dup) {
-        skipped++;
-        continue;
-      }
-      const track = db.query("SELECT id FROM tracks WHERE id = ?").get(trackId);
+      const track = dup ? null : db.query("SELECT id FROM tracks WHERE id = ?").get(trackId);
       if (!track) {
         skipped++;
         continue;
       }
-      db.query("INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at) VALUES (?, ?, ?, ?)").run(
-        playlistId,
-        trackId,
-        next++,
-        now,
-      );
-      added++;
+      fresh.push(trackId);
     }
+    if (fresh.length === 0) return;
+
+    const insert = db.query(
+      "INSERT INTO playlist_tracks (playlist_id, track_id, position, added_at) VALUES (?, ?, ?, ?)",
+    );
+    if (position === undefined || position === null) {
+      const max = db
+        .query("SELECT COALESCE(MAX(position), -1) AS m FROM playlist_tracks WHERE playlist_id = ?")
+        .get(playlistId) as { m: number };
+      fresh.forEach((trackId, i) => insert.run(playlistId, trackId, max.m + 1 + i, now));
+    } else {
+      // Rewrite the order densely: the stored values may have gaps from older versions,
+      // so they cannot double as indexes.
+      const current = db
+        .query("SELECT track_id, position FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC, rowid ASC")
+        .all(playlistId) as { track_id: number; position: number }[];
+      const at = Math.min(Math.max(0, Math.trunc(position)), current.length);
+      const update = db.query("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?");
+      current.forEach((row, index) => {
+        const wanted = index < at ? index : index + fresh.length;
+        if (row.position !== wanted) update.run(wanted, playlistId, row.track_id);
+      });
+      fresh.forEach((trackId, i) => insert.run(playlistId, trackId, at + i, now));
+    }
+    added = fresh.length;
     db.query("UPDATE playlists SET updated_at = ? WHERE id = ?").run(now, playlistId);
   });
 
@@ -230,7 +241,7 @@ export function reorderPlaylist(userId: string, playlistId: number, trackIds: nu
 
 function normalizePositions(playlistId: number): void {
   const rows = db
-    .query("SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC")
+    .query("SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY position ASC, rowid ASC")
     .all(playlistId) as { track_id: number }[];
   rows.forEach((row, index) => {
     db.query("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?").run(

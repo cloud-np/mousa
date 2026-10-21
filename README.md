@@ -1,55 +1,74 @@
 # mousa
 
-A Spotify-style music player for your own machine. It searches **YouTube Music**,
-downloads the audio with **yt-dlp** into `~/Music/mousa/`, and plays it in a web UI
-or in an **Android Automotive OS** app. Playlists can be copied straight from
-Spotify links — mousa finds the same music on YouTube and downloads it.
+A self-hosted, Spotify-style music player for a small group. It searches **YouTube Music**,
+downloads the audio with **yt-dlp**, plays your existing **Lidarr** library next to it, and
+serves everything to a web app that installs on a phone like a native one. Playlists can be
+copied straight from Spotify links — mousa finds the same music on YouTube and downloads it.
 
 ```
-┌──────────────┐   SSE /api/player/events    ┌──────────────────┐
-│  Web client  │ ◀──────────────────────────▶ │                  │
-│  (browser)   │   PUT /api/player/*          │   mousa server   │──▶ yt-dlp ──▶ ~/Music/mousa
-└──────────────┘                              │  (Bun + sqlite)  │──▶ YouTube Music search API
-┌──────────────┐                              │                  │
-│  Car app     │ ◀──────────────────────────▶ │  owns the queue  │
-│  (AAOS)      │   Media3 MediaSession        └──────────────────┘
-└──────────────┘
+┌─────────────────────────┐  SSE /api/player/events  ┌──────────────────┐
+│  Web app                │ ◀──────────────────────▶ │                  │──▶ yt-dlp ──▶ downloads folder
+│  (browser or installed  │  PUT /api/player/*       │   mousa server   │──▶ YouTube Music search API
+│   PWA)                  │                          │  (Bun + sqlite)  │
+└─────────────────────────┘                          │  owns the queue  │◀── Lidarr library (read-only)
+  └─ CarPlay / lock screen / Bluetooth               └──────────────────┘
+     through the Media Session ("Now Playing")
 ```
 
-The server owns playback state, so pausing in the car pauses the browser tab and
-vice versa — a poor man's Spotify Connect. Neither client keeps its own queue.
+The server owns playback state, so pausing on your phone pauses the laptop tab signed in to
+the same account — a poor man's Spotify Connect. No client keeps its own queue.
+
+The web app is the only client. The Android Automotive OS app in `android/` is
+[not maintained](#android-automotive-os-client-not-maintained); in the car, mousa is
+controlled through CarPlay's *Now Playing* screen on the iPhone.
 
 ## Features
 
 | Requested | How it works |
 | --- | --- |
 | Music controls | Play/pause, next/previous, seek. Every transport action is a server call, so all clients agree. |
-| Volume adjustment | App-level volume lives in the shared player state; both clients apply it and changing it on one moves the other. |
+| Volume adjustment | App-level volume lives in the shared player state; every client applies it and changing it on one moves the others. |
 | Playlist creation | Create, rename, delete, add/remove tracks, drag to reorder. |
 | Random play | Shuffle builds a stable permutation per session (seeded by session id), so going back doesn't re-shuffle. |
 | Queue | Server-side ordered queue with "play next" insertion, "add to queue" (append), jump-to-item, remove, clear. |
-| Copy a Spotify list | Paste a playlist/album/track link → fuzzy match each track on YouTube → download. Also accepts Exportify CSV/JSON. |
+| Copy a Spotify list | Paste a playlist/album/track link → fuzzy match each track on YouTube → download. Also accepts Exportify CSV/JSON. Whole playlists (thousands of tracks) and Liked Songs import as a background job, 100 tracks at a time — see [Whole playlists](#whole-playlists). |
 | Search (YouTube Music) | Real YouTube Music search via its InnerTube API (≈0.6 s), songs + videos, with a yt-dlp fallback. Typeahead suggestions come from YouTube Music's own suggestion endpoint. |
 | Recently played | Per-account play history, newest first, shown on Home. Replaying a track moves it to the front instead of adding a duplicate. |
-| Android Automotive OS | Native Kotlin/Compose client with a Media3 `MediaSessionService` (appears in the car media panel, works with steering-wheel keys and rotary controllers). |
+| Lidarr library | Lidarr's root folder is scanned **read-only** alongside mousa's own downloads; a Lidarr webhook triggers a rescan after every import, upgrade or rename. |
+| Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. |
+| Phone and car | Installable PWA over HTTPS. The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
 
 ## Requirements
 
-- [Bun](https://bun.sh) ≥ 1.2 (the server and web client; zero runtime npm dependencies)
-- `yt-dlp` (searching and downloading)
-- `ffmpeg` (audio conversion + metadata probing)
+Two ways to run it:
+
+- **Docker** — how it runs on the homeserver. The image brings Bun, ffmpeg/ffprobe and
+  yt-dlp, so the host needs only Docker with Compose. See
+  [Deploying on the homeserver](#deploying-on-the-homeserver).
+- **Directly with Bun** — for development:
+  - [Bun](https://bun.sh) ≥ 1.2
+  - the npm dependencies, installed with `bun install`. This is **required**, not a dev
+    convenience: the server and the web bundle import `better-auth` and `@cloud-np/auth` at
+    runtime. `@cloud-np/auth` comes from GitHub Packages (`.npmrc`), which needs a token with
+    `read:packages` in `~/.npmrc` (`//npm.pkg.github.com/:_authToken=…`). Without
+    `node_modules` the web client cannot be bundled and `/app.js` answers 500 — the server
+    itself may still boot (Bun auto-installs packages for code it runs), which hides the
+    problem until a browser loads the page.
+  - `yt-dlp` (searching and downloading). For YouTube it also wants a JavaScript runtime;
+    by default it looks for `deno` (the Docker image points it at Bun instead).
+  - `ffmpeg` (audio conversion; its `ffprobe` reads metadata)
 
 ```bash
 # Arch
-sudo pacman -S bun yt-dlp ffmpeg
+sudo pacman -S bun yt-dlp ffmpeg deno
 ```
 
-## Quick start
+## Quick start (development)
 
 ```bash
-bun install                     # dev-only deps (typescript types)
+bun install                     # required: installs better-auth + @cloud-np/auth (see Requirements)
 bun run start                   # seeds a demo account, then serves on 0.0.0.0:8787
-bun run start:car               # the same, plus the Android Automotive emulator and car app
+bun run start:car               # the same, plus the (unmaintained) Android Automotive emulator and car app
 
 # then open http://localhost:8787
 # from another device on your LAN: http://<your-ip>:8787
@@ -57,21 +76,23 @@ bun run start:car               # the same, plus the Android Automotive emulator
 
 `bun run start` is the one to use for testing: it seeds **test@mouza.local / 1234** (with a
 playlist of real tracks) before booting, prints the credentials, and then runs the server in
-the foreground. The seed is idempotent, so re-running it never duplicates anything.
+the foreground. The seed is idempotent, so re-running it never duplicates anything. The app
+opens on a sign-in page (sign-in is required by default — see [Small auth](#small-auth));
+sign in with those credentials, or run with `MOUSA_REQUIRE_LOGIN=0` for the old guest mode.
+Accounts listed in `MOUSA_SEED_USERS` in your `.env` are created at boot as well
+([Seeding accounts](#seeding-accounts)).
 
-For local development, `bun run start` also **deletes and recreates the database on every
-run**, so schema changes apply without migrations. That means local data is throwaway; real
-migrations will land before this is used in production. Use `bun run start:server` if you
-want to keep an existing database. Use
-`bun run start:server` if you want the server alone with no seeding, or `bun run dev` to
-watch for changes.
+`bun run start` also **deletes and recreates the database on every run**, so schema changes
+apply without migrations. That means local data is throwaway — never use it for a real
+instance (the Docker image runs the server directly and keeps its database). Use
+`bun run start:server` for the server alone with no seeding and no reset, or `bun run dev`
+to watch for changes.
 
 If a server is already listening on the port, `start` says so and exits rather than failing
 to bind with an opaque error.
 
-The server prints its LAN addresses on startup — that is the URL to type into the
-car app. Downloads land in `~/Music/mousa/`; the SQLite database and cached cover
-art live in `~/.local/share/mousa/`.
+The server prints the addresses it is reachable on at startup. Downloads land in
+`~/Music/mousa/`; the SQLite database and cached cover art live in `~/.local/share/mousa/`.
 
 ### Try it
 
@@ -82,7 +103,692 @@ art live in `~/.local/share/mousa/`.
    skip, <kbd>↑</kbd>/<kbd>↓</kbd> change volume, <kbd>s</kbd> shuffle, <kbd>r</kbd> repeat,
    <kbd>q</kbd> queue.
 
-## Android Automotive OS client
+## Deploying on the homeserver
+
+mousa runs on `cloudserver` as one container next to the media stack, and the group reaches
+it over Tailscale. Everything below runs on cloudserver as `cloud-np` (uid/gid 1000, the user
+the container runs as).
+
+### 1. Clone and prepare
+
+```bash
+git clone <repo-url> ~/mousa && cd ~/mousa
+mkdir -p deploy/data /mnt/storage/non-critical/media/mousa
+cp .env.example deploy/.env     # optional: MOUSA_TOKEN, Spotify/Google credentials, path overrides
+```
+
+Create the two directories yourself before the first start: Docker creates a missing bind
+mount source as root, and the container (running as 1000:1000) could then not write to it.
+
+**Accounts:** sign-up is closed, so put the group's accounts in `deploy/.env` before the first
+start — `MOUSA_SEED_USERS=you@example.com:a-long-password,...` (the first one becomes the
+admin) and, for people who will use Google, `MOUSA_ALLOWED_EMAILS`. See [Small auth](#small-auth).
+
+#### Building on cloudserver: the package token
+
+The image installs the fleet's shared auth package, `@cloud-np/auth`, from GitHub Packages
+(`.npmrc` maps the `@cloud-np` scope there), and GitHub Packages needs a token even to read.
+Create a GitHub **classic** personal access token with only the `read:packages` scope and
+store it next to the compose file, readable by you alone:
+
+```bash
+mkdir -p deploy/secrets
+install -m 600 /dev/stdin deploy/secrets/node_auth_token <<< "ghp_your_token_here"
+```
+
+`deploy/secrets/` is gitignored and kept out of the build context. Compose hands the file to
+the build as the BuildKit secret `node_auth_token`; the Dockerfile appends it to `.npmrc` for
+the `bun install` step only and strips it in the same step, so the token never lands in an
+image layer. Running mousa itself needs no token — only building does. (For a local
+`bun install` outside Docker, put `//npm.pkg.github.com/:_authToken=<token>` in `~/.npmrc`.)
+
+### 2. Build and start
+
+```bash
+docker compose -f deploy/compose.yaml up -d --build
+docker compose -f deploy/compose.yaml logs -f       # wait for "ready", then Ctrl-C
+curl -s http://localhost:8787/api/health            # {"ok":true,...,"ytdlpAvailable":true,...}
+```
+
+[`deploy/compose.yaml`](deploy/compose.yaml) builds the [`Dockerfile`](Dockerfile) (Bun 1.4.3
+on Alpine, ffmpeg, the latest yt-dlp, production `node_modules`), runs it as `1000:1000` with
+`restart: unless-stopped` and a health check on `/api/health`, and mounts:
+
+| Host | Container | What |
+| --- | --- | --- |
+| `/mnt/storage/non-critical/media/music` | `/library/lidarr` (read-only) | Lidarr's root folder, scanned via `MOUSA_LIBRARY_DIRS` |
+| `/mnt/storage/non-critical/media/mousa` | `/music` | mousa's own YouTube downloads — deliberately **outside** Lidarr's root folder, so Lidarr doesn't report them as unmapped files |
+| `deploy/data` | `/data` | SQLite database (accounts, playlists, history), cover cache, generated session secret — **back this up** |
+
+The host paths can be changed with `LIDARR_MUSIC` and `MOUSA_DOWNLOADS_DIR` in `deploy/.env`.
+Compose reads that file for its `${...}` values and also passes it into the container, so
+`MOUSA_TOKEN`, `SPOTIFY_CLIENT_ID`, `GOOGLE_CLIENT_ID` and the rest go there too.
+
+The container uses **host networking** (`network_mode: host`): the server sees the host's
+real interfaces (LAN and `tailscale0`), `tailscale serve` can proxy to `127.0.0.1:8787`, and
+Lidarr's container can reach it on the host's LAN IP. It also means port 8787 is open on the
+home LAN — set `MOUSA_TOKEN` if you don't trust every device there.
+
+### 3. HTTPS with `tailscale serve`
+
+```bash
+sudo tailscale serve --bg --https=8443 http://127.0.0.1:8787
+tailscale serve status          # https://cloudserver.amberjack-teeth.ts.net:8443 -> http://127.0.0.1:8787
+```
+
+That publishes **https://cloudserver.amberjack-teeth.ts.net:8443** to the tailnet only (this is
+`serve`, not Funnel — nothing is exposed to the internet). It is on 8443 rather than 443
+because on cloudserver port 443 belongs to nginx-proxy-manager, and a `tailscale serve` on 443
+would clash with it or shadow it on the Tailscale IP, breaking the other services reached
+through NPM. `tailscale serve status` shows what is served on which port. It needs MagicDNS
+and HTTPS certificates enabled for the tailnet (admin console → DNS; `tailscale serve`
+prints a link if they are off), and the very first request waits a few seconds while the
+certificate is issued. `--bg` keeps the setting across reboots;
+`sudo tailscale serve --https=8443 off` removes it.
+
+HTTPS is not optional here: the PWA's service worker only runs on a secure origin, and Google
+sign-in only accepts an https redirect URI.
+
+`tailscale serve` hands the server plain http on localhost, so the server cannot know the
+public https address on its own. That is why compose sets
+`MOUSA_PUBLIC_URL=https://cloudserver.amberjack-teeth.ts.net:8443` — OAuth redirects are built
+from it. Override it in `deploy/.env` if the tailnet name changes. (Session cookies are marked
+`Secure` per request, only when the request arrived over https — `tailscale serve` says so
+in `X-Forwarded-Proto` — so they work on plain http too.)
+
+### 4. Which address to use
+
+- **https://cloudserver.amberjack-teeth.ts.net:8443** — for everyone, on every device (Tailscale
+  connected). Use this one: installing the app (service worker) and Google sign-in need it.
+- **http://100.81.215.90:8787** (the Tailscale IP) — a fallback when a device's MagicDNS isn't
+  working. Everything else works there, email sign-in included, but it is plain http: the
+  app can't be installed from it and Google sign-in isn't available.
+- **Not** the bare name `cloudserver`: on the home LAN the Pi-hole may resolve it to a LAN
+  IPv6 address instead of the Tailscale one, and the HTTPS certificate is only valid for the
+  full `*.ts.net` name.
+
+No `MOUSA_EXTRA_ORIGINS` is needed for any of these: same-origin requests from local names
+(IP literals, single-label hostnames, `*.ts.net`, `*.local`, `*.lan`, `*.home.arpa`) are
+trusted automatically.
+
+### 5. Updating
+
+```bash
+cd ~/mousa && git pull
+docker compose -f deploy/compose.yaml up -d --build
+```
+
+The database in `deploy/data` and both music folders are untouched by a rebuild.
+
+**yt-dlp** is baked in from its latest release when the image is built, and YouTube changes
+break it every so often (searches or downloads start failing while everything else works).
+Refresh it by rebuilding without the layer cache:
+
+```bash
+docker compose -f deploy/compose.yaml build --pull --no-cache
+docker compose -f deploy/compose.yaml up -d
+docker exec mousa yt-dlp --version
+```
+
+Alternatively set `MOUSA_YTDLP_AUTOUPDATE=1` in `deploy/.env`: the container then runs
+`yt-dlp -U` every time it starts (a failed update is logged and the old version is used), so
+`docker compose -f deploy/compose.yaml restart` is enough to pick up a fix. To pin a release
+instead, build with `--build-arg YTDLP_VERSION=2026.08.19`. The image enables Bun as yt-dlp's
+JavaScript runtime, which YouTube needs; `/api/health` reports the yt-dlp version in use.
+
+If yt-dlp can't run at all, `POST /api/downloads` answers `503 ytdlp_unavailable`,
+`/api/health` shows `"ytdlpAvailable": false` with the reason in `ytdlpError`, and jobs that
+were already queued wait (rather than fail) and resume once yt-dlp is back.
+
+## Lidarr
+
+mousa plays Lidarr's library without touching it:
+
+- **`MOUSA_LIBRARY_DIRS`** — comma-separated absolute paths of extra library roots, scanned
+  alongside `MOUSA_MUSIC_DIR` (which stays the yt-dlp download target). Compose sets it to
+  `/library/lidarr`, Lidarr's root folder mounted `:ro`.
+- **Read-only.** mousa never writes, renames or deletes anything under those roots.
+- **Missing, not gone.** A file that disappears is kept as *missing* rather than removed, so
+  playlists survive a mount hiccup; when Lidarr upgrades or renames the file, the next scan
+  re-links it to the same track.
+- **Background scans.** `POST /api/library/scan?async=1` starts a scan in the background and
+  answers `202`; a trigger that arrives while a scan is running is queued.
+
+### Webhook: rescan after every import
+
+mousa scans at startup and when asked; it doesn't watch the folder (and file-change
+notifications on a mergerfs FUSE pool are unreliable anyway), so let Lidarr tell it. In
+Lidarr: **Settings → Connect → + → Webhook**:
+
+| Field | Value |
+| --- | --- |
+| Name | `mousa` |
+| Triggers | On Release Import, On Upgrade, On Rename, On Track Retag, On Album Delete, On Artist Delete |
+| URL | `http://<cloudserver LAN IP>:8787/api/library/scan?async=1` (find it with `hostname -I` / `ip -4 addr`) |
+| Method | `POST` |
+| Headers | `Authorization` = `Bearer <device token>` — required, since sign-in is required by default (create the token while signed in: account panel → *Car access*). `MOUSA_TOKEN` alone is refused; it works only with `MOUSA_REQUIRE_LOGIN=0`, and then only if `MOUSA_TOKEN` is set at all |
+
+Press **Test** (mousa logs a library scan), then **Save**.
+
+Why the LAN IP and not `localhost`: Lidarr runs in a container on a Docker bridge network, so
+inside it `localhost` is Lidarr's own container, where nothing listens on 8787. mousa uses the
+host's network stack and listens on all of the host's addresses, and Docker routes traffic
+from bridge containers to the host's own IPs — so the LAN IP lands on mousa. (The bridge's
+gateway IP, or `host.docker.internal` after adding
+`extra_hosts: ["host.docker.internal:host-gateway"]` to Lidarr's service, work the same way.)
+If **Test** times out, a host firewall is dropping traffic from the Docker subnet to port 8787.
+
+### Recommended Lidarr settings and notes
+
+- **Turn on Rename Tracks** (Settings → Media Management). With it off, every album of an
+  artist lands in the one artist folder under the release's own file names; with it on,
+  Lidarr's default track format gives each album its own `Album (Year)/` folder. mousa reads
+  artist/album from the tags either way, and the renames reach it through the *On Rename*
+  webhook and get re-linked, so playlists keep working.
+- **Bitrate.** Lidarr's FLAC files (≈1 Mbps) are streamed as they are — mousa does not
+  transcode. That's fine on a direct Tailscale connection, but a phone on mobile data that
+  falls back to a DERP relay may stutter. `tailscale status` shows whether a peer is
+  `direct` or going through a `relay`.
+- **mergerfs remounts.** A bind mount does not follow a remounted FUSE filesystem; if the pool
+  is remounted, restart the container (`docker compose -f deploy/compose.yaml restart`), as for
+  the other containers that mount it.
+
+## Small auth
+
+The group is small and trusted, and the tailnet is already the outer wall. Inside it,
+**everything is behind an account** by default: the web app opens on a sign-in page and
+shows nothing else — no library, no player — until someone signs in, and the API refuses
+every request that does not come from a real account (`401 sign_in_required`). Only the web
+shell and its static files, `/api/health`, `/api/me`, better-auth's own `/api/auth/*`
+(sign-in, sign-out, session) and the Spotify OAuth callback are open. No guest accounts are
+created. The layers:
+
+1. **Accounts** (required) — one email + password account per person, so playlists, queue,
+   volume and play history are per person while the music library is shared. Accounts use
+   the fleet's shared Better Auth setup, [`@cloud-np/auth`](#accounts-shared-auth-closed-sign-up),
+   with **sign-up closed** and an **email allowlist**: there is no *Create account*, and
+   the owner creates each account with [`MOUSA_SEED_USERS` or `bun run seed:user`](#seeding-accounts).
+   Sign in on the https address. See [Accounts](#accounts) for the details. To see who has an account:
+   `docker exec mousa bun server/scripts/seed-test-user.ts --list`
+   (`--remove <email>` deletes one and everything it owns; never run the script *without*
+   flags on the real instance — that creates the demo account with password `1234`).
+2. **Device tokens** — long-lived tokens for things that can't do a browser sign-in
+   (scripts, the Lidarr webhook, the car). Sign in, open the account panel's device-token
+   screen (*Car access*), create one and copy it — it is shown once. A device token acts as
+   the account that created it, and it also passes the `MOUSA_TOKEN` gate (header or
+   `?token=`), so a script needs only that one token. Tokens are stored hashed, listed with a
+   last-used date and revocable at any time. A revoked or mistyped token is refused with
+   `401 invalid_token` rather than silently serving someone else's data.
+3. **Server token** (optional) — `MOUSA_TOKEN` in `deploy/.env` adds a gate in front of every
+   `/api/*` request (`Authorization: Bearer <token>`, or `?token=` for audio and event
+   streams). `/api/health` and `/api/me` stay open. Generate one with `openssl rand -hex 24`;
+   the web app asks for it before the sign-in page (or open the app once as
+   `https://cloudserver.amberjack-teeth.ts.net:8443/?token=<token>` — it stores it and strips
+   it from the address bar). That has to happen in every browser, and iOS gives Home Screen
+   apps their own storage, separate from Safari. The token is a gate, **not an account**: on
+   its own it is refused with `401 sign_in_required` — people still sign in behind it. Over
+   Tailscale alone it is reasonable to leave `MOUSA_TOKEN` unset and rely on the tailnet plus
+   accounts; set it when the home LAN (where port 8787 is also reachable) isn't trusted.
+
+**Guest mode (opt-out).** `MOUSA_REQUIRE_LOGIN=0` brings back the old behaviour: no sign-in
+page, every browser gets an anonymous guest account on first load, and the server token on
+its own reaches the shared anonymous `local` bucket. **An existing deployment that relied on
+guests must set it** to keep working that way; development and the unit tests use it too.
+
+### Accounts: shared auth, closed sign-up
+
+mousa's accounts come from [`@cloud-np/auth`](https://github.com/cloud-np/core/tree/main/packages/auth),
+the Better Auth configuration the owner's sites share (installed from GitHub Packages, see
+[Building on cloudserver](#building-on-cloudserver-the-package-token)). What that means here:
+
+* **Sign-up is closed.** `/api/me` reports `signUpEnabled: false`, the app shows no *Create
+  account* ("No account yet? Ask the owner for an account."), and `POST /api/auth/sign-up/email`
+  answers `400 EMAIL_PASSWORD_SIGN_UP_DISABLED`.
+* **Only allowlisted emails can ever have an account:** `MOUSA_ALLOWED_EMAILS` (comma-separated,
+  any case) plus every `MOUSA_SEED_USERS` email. An email that already has an account counts as
+  allowed too, so a member added with `seed:user` needs no list entry. Creating an account for
+  any other email is refused — including a first "Continue with Google", which sends the person
+  back to the sign-in page with "That Google account has no access to this server".
+* **Admins:** `MOUSA_ADMIN_EMAILS` (default: the first `MOUSA_SEED_USERS` email) get Better
+  Auth's `admin` role at boot. It is never taken away, and there is no admin UI in mousa.
+* **No email is sent.** No email sender is configured, so there is **no password reset** and
+  no code by email. For a forgotten password an admin can set a new one through Better Auth's
+  admin API (`POST /api/auth/admin/set-user-password` with `{ userId, newPassword }`, signed in
+  as the admin; `GET /api/auth/admin/list-users` gives the ids). A sender (the fleet's
+  `@cloud-np/send-emails-zoho` or `-resend`) can be wired into `server/src/auth.ts`'s
+  `sendEmail` later; until then a mail Better Auth would send is only logged as "not sent".
+* **`MOUSA_PRODUCTION=1`** (compose sets it) marks a deployment: one-time codes are never
+  written to the log (development prints them to the console), the dev test accounts cannot
+  exist, and sign-in rate limiting stays on.
+* **Rate limiting:** Better Auth allows 3 sign-in attempts per 10 seconds per client. The
+  client is the connecting address, or — from a trusted proxy — the one it names in
+  `X-Forwarded-For`: `tailscale serve` on 127.0.0.1 always counts as one; a proxy elsewhere
+  (nginx-proxy-manager in Docker) needs its address in `MOUSA_TRUSTED_PROXIES`.
+* The package also brings Better Auth's admin, bearer, two-factor and email-OTP plugins; their
+  tables and columns are added to an existing database at boot, and accounts made before the
+  switch are marked verified once (closed sign-up requires a verified email to sign in).
+
+### Seeding accounts
+
+Sign-up is closed, so this is how password accounts come to exist:
+
+```bash
+# deploy/.env (compose passes it into the container) or .env in the repo root (bun loads it)
+MOUSA_SEED_USERS=alice@example.com:a-long-password,bob@example.com:another-password
+
+# or one at a time, later — same code path
+bun run seed:user <email> <password> [name]
+docker exec mousa bun server/scripts/seed-user.ts <email> <password> [name]
+```
+
+At every boot each missing account in `MOUSA_SEED_USERS` is created — verified, a real
+account, named after the part of the email before the `@`, created on the server by Better
+Auth (its admin `createUser`, so the password is hashed by Better Auth itself). Entries are
+comma-separated and each is split on its **first** `:`, so a password may contain `:` (but not
+`,`). An account that already exists is **left alone**: its password is never reset, so
+someone who changed theirs keeps it. Passwords need 8 to 128 characters; another length is
+skipped with a log line. The log names the seeded emails, never a password. Keep the real
+values in the gitignored `.env` files only.
+
+**Adding a member later:** `bun run seed:user friend@example.com 'a-long-password' Friend`
+(in Docker: `docker exec mousa bun server/scripts/seed-user.ts …`). Running the command is the
+authorization, so the email needs no `MOUSA_ALLOWED_EMAILS` entry; it counts as allowed from
+then on. The password ends up in your shell history — clear it there, or have the person
+change it after signing in.
+
+### Google sign-in (optional)
+
+Off until configured: without `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` there is no
+"Continue with Google" button anywhere in the app — just email + password. Setting both
+brings the button back on the sign-in page and in the account dialog.
+
+Google only accepts an **https** redirect URI (plain http is allowed for `localhost` alone)
+and refuses raw IP addresses, so a LAN or `100.x` address can never be registered. Register
+the ts.net address:
+
+1. Create an OAuth client in the [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
+   → *Create credentials* → *OAuth client ID* → *Web application*.
+2. Add the authorized redirect URIs:
+
+   ```
+   https://cloudserver.amberjack-teeth.ts.net:8443/api/auth/callback/google
+   http://localhost:8787/api/auth/callback/google      # local development only
+   ```
+
+3. Put `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in `deploy/.env` and run
+   `docker compose -f deploy/compose.yaml up -d`. While the OAuth consent screen is in
+   *Testing*, add each person's Google account as a test user.
+4. Allow each person's Google email: `MOUSA_ALLOWED_EMAILS` (or `MOUSA_SEED_USERS`, or an
+   existing account with that email, which Google sign-in then links to). The allowlist
+   decides who gets in; anyone else is refused at account creation.
+
+The redirect follows `MOUSA_PUBLIC_URL` (compose sets it to the ts.net address). Without it
+the redirect follows the host each request arrived on — restricted to the server's own
+addresses, so a forged `Host` header cannot redirect the callback to another domain; in that
+case also list the ts.net origin (`https://cloudserver.amberjack-teeth.ts.net:8443`) in
+`MOUSA_EXTRA_ORIGINS` so Google redirects to it are allowed.
+
+## Install on your phone / in the car
+
+**iPhone:**
+
+1. With the Tailscale app connected, open **https://cloudserver.amberjack-teeth.ts.net:8443** in
+   Safari. It has to be the https address: the service worker that makes it an installable
+   app only runs on a secure origin.
+2. *Share → Add to Home Screen*.
+3. Open mousa from the Home Screen and sign in there. The installed app keeps its own
+   storage, so a sign-in (or token) from Safari doesn't carry over. If `MOUSA_TOKEN` is set,
+   the app asks for it with a *Server token* prompt the first time; change or clear it later
+   from the account dialog.
+
+If playback is running but this device's browser blocked autoplay (common on a freshly opened
+tab or phone), mousa shows **Tap to listen here**. Tapping it starts the audio on this device
+only. It doesn't touch the shared player, so nothing pauses anywhere else.
+
+**Android:** open the same address in Chrome → ⋮ → *Install app* (or *Add to Home screen*).
+
+**In the car (CarPlay):** start playback in mousa on the iPhone. CarPlay's *Now Playing*
+screen then shows the track and controls it — play/pause, next/previous — exactly like the
+lock screen, Control Center and Bluetooth or steering-wheel buttons, because mousa publishes
+its state through the browser's Media Session. Keep Tailscale connected on the phone, or the
+stream stops.
+
+Browsing the library or playlists **on the car screen** would need a native CarPlay app,
+which mousa does not provide: pick the music on the phone.
+
+## Configuration
+
+Environment variables (all optional). In Docker, the image sets `MOUSA_DATA_DIR=/data`,
+`MOUSA_MUSIC_DIR=/music`, `MOUSA_HOST=0.0.0.0` and `MOUSA_PORT=8787`, and compose sets
+`MOUSA_LIBRARY_DIRS`, `MOUSA_PUBLIC_URL` and `MOUSA_PRODUCTION=1`; everything else goes in `deploy/.env`.
+[`.env.example`](.env.example) lists them all.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `MOUSA_MUSIC_DIR` | `~/Music/mousa` (Docker: `/music`) | Where yt-dlp downloads go. Also scanned. |
+| `MOUSA_LIBRARY_DIRS` | *(unset)* (compose: `/library/lidarr`) | Comma-separated absolute paths of extra **read-only** library roots (e.g. Lidarr's root folder), scanned alongside `MOUSA_MUSIC_DIR`. See [Lidarr](#lidarr). |
+| `MOUSA_DATA_DIR` | `~/.local/share/mousa` (Docker: `/data`) | SQLite database, cover cache, search cache. |
+| `MOUSA_HOST` / `MOUSA_PORT` | `0.0.0.0` / `8787` | Bind address. |
+| `MOUSA_TOKEN` | *(empty)* | Require `Authorization: Bearer <token>` (or `?token=`) on `/api/*`; device tokens pass it too. A gate, not an account: the token alone is refused while sign-in is required, and maps to the shared anonymous `local` bucket with `MOUSA_REQUIRE_LOGIN=0`. See [Small auth](#small-auth). |
+| `MOUSA_YTDLP` | `yt-dlp` | yt-dlp executable. |
+| `MOUSA_FFMPEG` | `ffmpeg` | ffmpeg executable. ffprobe is found by replacing the trailing `ffmpeg` with `ffprobe`, so point it at a path ending in `ffmpeg`. |
+| `MOUSA_AUDIO_FORMAT` | `m4a` | Download format. AAC plays in every browser; `mp3`/`opus` also work. |
+| `MOUSA_AUDIO_QUALITY` | `256K` | yt-dlp audio quality. |
+| `MOUSA_DOWNLOADS` | `2` | Parallel downloads (1–6). |
+| `MOUSA_SEARCH_LIMIT` | `15` | Results per search (1–40). |
+| `MOUSA_SEARCH_TTL` | `600000` | How long search results are cached, in milliseconds (`0` disables, max 24 h). |
+| `MOUSA_MATCH_CANDIDATES` | `8` | YouTube candidates considered per Spotify track (3–20). |
+| `MOUSA_COOKIES` | *(unset)* | Path to a `cookies.txt` for yt-dlp (age-restricted or bot-checked videos). |
+| `SPOTIFY_CLIENT_ID` | *(unset)* | Enables [Connect Spotify](#connect-spotify): whole playlists you own or collaborate on, and Liked Songs, read with each person's own Spotify sign-in. Since February 2026 that is the only way past a playlist's first 100 tracks short of an Exportify CSV. |
+| `SPOTIFY_CLIENT_SECRET` | *(unset)* | Not needed for Connect Spotify (PKCE). With `SPOTIFY_CLIENT_ID`, the app's own credentials also read albums and tracks in full and search Spotify by name — but not playlists' track lists (Spotify gives an app those only for playlists *it* owns, so they fall back to the first 100). |
+| `MOUSA_IMPORT_BATCH_SIZE` | `100` | Whole-playlist imports match this many tracks per batch (5–500). |
+| `MOUSA_IMPORT_PAUSE_MS` | `15000` | Minimum pause between two batches of one import; the next batch also waits until fewer than half a batch of its downloads are pending. |
+| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | *(unset)* | Enable "Continue with Google" (the button is hidden until both are set). Needs an https redirect URI — see [Google sign-in](#google-sign-in-optional). |
+| `BETTER_AUTH_SECRET` | *(generated)* | Session signing key. Generated once and stored in the database if unset. |
+| `MOUSA_PUBLIC_URL` | *(derived)* (compose: `https://cloudserver.amberjack-teeth.ts.net:8443`) | Pin the public URL used for auth redirects and cookies. Needed behind `tailscale serve` or any TLS proxy, where the server itself only sees plain http. A public name (e.g. behind nginx-proxy-manager) is a trusted origin as it is. Unset, it follows the host each request arrived on, restricted to the server's own addresses. |
+| `MOUSA_REQUIRE_LOGIN` | `1` (on) | Everything but the web shell, `/api/health`, `/api/me`, `/api/auth/*` and the Spotify callback needs a real account (`401 sign_in_required`), the web app opens on a sign-in page, and guest (anonymous) sign-in is refused. `0` opts out: guests again, and `MOUSA_TOKEN` alone reaches the shared bucket. |
+| `MOUSA_SEED_USERS` | *(unset)* | `email:password[,email2:password2]` — accounts created at boot when missing, never reset; these emails are allowlisted. See [Seeding accounts](#seeding-accounts). Put real values only in the gitignored `.env` files. |
+| `MOUSA_ALLOWED_EMAILS` | *(unset)* | Comma-separated emails (any case) that may have an account besides the seeded ones — e.g. people whose first "Continue with Google" creates their account. Sign-up is closed; everyone else is refused. See [Accounts: shared auth, closed sign-up](#accounts-shared-auth-closed-sign-up). |
+| `MOUSA_ADMIN_EMAILS` | first `MOUSA_SEED_USERS` email | Accounts given Better Auth's `admin` role at boot (never revoked; no admin UI). Set it empty for none. |
+| `MOUSA_PRODUCTION` | *(unset)* (compose: `1`) | A deployment: one-time codes are never logged, the dev test accounts cannot exist, and sign-in rate limiting cannot be turned off. `NODE_ENV=production` counts too. |
+| `MOUSA_TRUSTED_PROXIES` | *(unset)* | IPs / IPv4 CIDRs of reverse proxies whose `X-Forwarded-For` names the client, so sign-in rate limiting (3 attempts per 10 s per client) tells browsers apart. 127.0.0.1 (`tailscale serve`) is always trusted; add nginx-proxy-manager's Docker address or network. |
+| `MOUSA_AUTH_RATE_LIMIT` | `1` (on) | `0` turns Better Auth's rate limiting off — for test suites that sign in many times in a row only. Ignored with `MOUSA_PRODUCTION`. |
+| `MOUSA_EXTRA_ORIGINS` | *(unset)* | Comma-separated extra origins allowed to call the auth endpoints. Same-origin requests from local names (IP literals, single-label hostnames, `*.ts.net`, `*.local`, `*.lan`, `*.home.arpa`) are trusted automatically, so Tailscale access needs none. Use it for public domains, and for Google redirects on a ts.net name when `MOUSA_PUBLIC_URL` doesn't already name it. |
+| `MOUSA_YTDLP_AUTOUPDATE` | `0` | Docker image only: `1` runs `yt-dlp -U` when the container starts. |
+| `LIDARR_MUSIC` / `MOUSA_DOWNLOADS_DIR` | see [compose](deploy/compose.yaml) | Compose only: host paths mounted at `/library/lidarr` and `/music`. |
+
+Example, running directly:
+
+```bash
+MOUSA_TOKEN=$(openssl rand -hex 16) MOUSA_DOWNLOADS=3 bun run start:server
+```
+
+## Accounts
+
+**Sign-in is required** (the default). The web app — the installed one too — opens on a
+full-screen sign-in page: email + password, and the line "No account yet? Ask the owner for an
+account." — sign-up is closed, so accounts come from the owner ([seeding](#seeding-accounts)).
+Nothing else is drawn, requested or played until an account signs in; then the app boots as
+usual (library, player, live sync). If the server has a `MOUSA_TOKEN`, the app asks for that
+first, then shows the sign-in page.
+
+* **Sign out** goes back to the sign-in page and stops the music. A session that ends
+  elsewhere (signed out in another tab, expired) does the same on the next request.
+* Signing in asks only for an email and password. "Continue with Google" appears only when
+  [Google is configured](#google-sign-in-optional), and lets in allowlisted emails only. (A
+  *Create account* form exists in the client for a server that reports `signUpEnabled: true`;
+  mousa never does.)
+* The **music library itself is shared** — the audio files belong to the machine, not to an
+  account. Only playlists, queue, player state, history and play counts are per-account.
+
+**With `MOUSA_REQUIRE_LOGIN=0` (guest mode)** accounts get out of the way instead: the
+browser takes an **anonymous account on first load**, so playlists, queue, volume and play
+history are already per-account before anyone signs in, and nothing is stored in a shared
+global bucket. **Signing in links that anonymous account** — its playlists, queue, play
+counts and history are transferred to the real account ("sync on connecting"), and signing
+out returns the browser to a fresh guest with its own empty data. Guests are the one kind of
+account the allowlist lets anyone create, and only in this mode.
+
+If a sign-in fails (wrong credentials, an unregistered redirect URI, you press Cancel) you
+are returned to the app with a message saying what went wrong — not to a raw JSON error
+page. A mismatch like *"check GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET and that this exact
+address is a registered redirect URI"* means the two values or the registered URI are wrong;
+the OAuth callback also refuses a state it did not issue, so a forged callback cannot sign
+anyone in.
+
+> **First run only:** on a brand-new database better-auth logs `Database schema mismatch …
+> Missing tables user, session, account, verification, twoFactor` and suggests `npx auth
+> migrate` before the tables exist (on a database from before `@cloud-np/auth`: missing
+> `twoFactor` and a few `user`/`session` columns). The server creates them itself immediately
+> afterwards — the next line is `accounts ready (@cloud-np/auth) …` — so **no manual migration
+> step is needed**. The message appears once and never again.
+
+### A test account, for exercising flows (development)
+
+```bash
+bun run seed:test                  # create/repair it
+bun run seed:test --list           # list every account and what it owns
+bun run seed:test --remove <email> # delete an account and all of its data
+bun run seed:test --purge-guests   # delete anonymous guests that own nothing
+```
+
+`bun run seed:test` creates the test accounts with the password **1234**, verified (created on
+the server — sign-up is closed; the allowlist lets these two exist only outside production, and
+the script refuses with `MOUSA_PRODUCTION=1`), and gives
+each a "Seeded test playlist" holding the first few library tracks, so playlist, queue,
+shuffle and repeat flows have something to act on immediately. Re-running it resets the
+password and repairs the accounts without duplicating the playlist.
+
+**Two spellings are seeded, because the app's name and this address differ:**
+
+| account | note |
+| --- | --- |
+| `test@mouza.local` | the spelling originally requested — **note the Z** |
+| `test@mousa.local` | the app's own spelling (mousa), same password |
+
+Typing the app's spelling by reflex otherwise fails with a bare `Invalid email or password`,
+which looks like a broken login rather than a typo.
+
+**Sign in with email** — use the *Sign in* form (email + password only).
+
+Their password is shorter than Better Auth's 8-character minimum on purpose. That rule only
+applies when a password is *set* through its endpoints, so the script writes the hash with
+Better Auth's own hasher — sign-in verifies happily. Real accounts still need 8+ characters.
+
+> This is a development convenience: the credentials are in this file, so anyone who can
+> reach the server can sign in as it. The Docker image never seeds it; if it exists on a
+> shared instance, remove it with `bun run seed:test --remove test@mouza.local`.
+
+## Spotify import, in detail
+
+Sources, best available first:
+
+1. **Your own Spotify account** ([Connect Spotify](#connect-spotify), `SPOTIFY_CLIENT_ID`)
+   — the whole track list of playlists you **own or collaborate on**, page by page (up to
+   10 000 tracks), and your Liked Songs. Since Spotify's February 2026 Web API changes,
+   this is the only way an app like mousa gets more than the first 100 tracks of a
+   playlist: for any other playlist Spotify returns the name and cover but no tracks.
+2. **App credentials** (`SPOTIFY_CLIENT_ID` + `SPOTIFY_CLIENT_SECRET`) — albums and single
+   tracks in full, and searching Spotify by name. Playlists fall through to the embed.
+3. **Public embed page** — no credentials needed. Works out of the box for shared
+   links, but the embed widget only exposes the first ~100 tracks.
+4. **Pasted text** — Exportify CSV or a JSON export, for private playlists and for the rest
+   of a long playlist you don't own.
+
+A list that stops short is never cut silently: the import says it is `truncated` and why
+(the embed's 100-track limit, a playlist you don't own, a page Spotify failed to serve).
+
+### Whole playlists
+
+Paste a link to a playlist of any length — or pick one of yours, or Liked Songs, after
+connecting Spotify — and mousa imports it as a **background job** instead of inside one
+request. Matching costs about two YouTube searches per track and YouTube rate-limits per
+IP, so a 1,000-track playlist has to be paced:
+
+- The whole track list is read and stored up front, and the playlist is created (or the
+  one you imported from the same link before is reused).
+- The job matches **100 tracks at a time** (`MOUSA_IMPORT_BATCH_SIZE`). The next batch
+  starts once at least 15 s have passed (`MOUSA_IMPORT_PAUSE_MS`) **and** fewer than 50 of
+  this job's downloads are still pending — so it matches the next 100 while the last 100
+  download.
+- Only one batch runs at a time on the server; several imports take turns.
+- If YouTube starts refusing searches (HTTP 429, its "confirm you're not a bot" check),
+  the job does not mark those tracks unmatched: it waits — 1, 2, 4 … up to 30 minutes —
+  and tries them again. The bot check usually means yt-dlp needs your YouTube cookies:
+  export them to a `cookies.txt` and set `MOUSA_COOKIES`.
+- The playlist always ends up in **Spotify's order**, even though downloads finish in any
+  order: each track goes in once its audio has arrived, right after the tracks that come
+  before it. Songs already in your library go in at once.
+- Everything is stored in the database, so a restart picks the job up where it stopped.
+  Pause, resume and cancel are per job (a canceled job's queued downloads still land).
+- Tracks that need a decision (no confident match) wait in a review list, also after the
+  job is done: pick one of the candidates or skip the track.
+- **Add the rest**: when a job could only read the first 100 tracks (a playlist you don't
+  own), export the full playlist with [Exportify](https://exportify.net) and paste the CSV
+  into the job — the tracks past the first 100 are appended and matched.
+- **Read in full after connecting**: a link imported before you connected Spotify only got the
+  public page's first 100 tracks. Import the same link again once Spotify is connected (and the
+  playlist is yours or collaborative) and the rest is appended to that same job and playlist —
+  `POST /api/import/jobs` answers `200` with `upgraded: true` — instead of starting over.
+
+**The Import view** (*Import* in the sidebar, with a badge while jobs work) is where all of
+this happens. Start an import from a **Spotify link** (playlist, album or track), from an
+**Exportify CSV** pasted in or uploaded with *Choose file…*, or — with Spotify connected —
+from **Liked Songs** or the **Your Spotify** list of your playlists, which says which ones
+import in full. Below it, the **jobs panel** shows each import's progress (matched, in the
+playlist, counts per outcome, a countdown while it waits between batches) with **Pause**,
+**Resume** and **Cancel**, and opens the job's playlist. *Review* opens two tabs: **Needs a
+decision** (no confident match, or none at all — pick a candidate or skip) and **Failed
+downloads** (pick again to retry). A truncated job explains why and offers **Add the rest**.
+
+### Connect Spotify
+
+Connect Spotify lets each person sign in to **their own** Spotify account from mousa
+(Authorization Code with PKCE; the tokens stay on the server). One Spotify app serves the
+whole group. Its owner needs **Spotify Premium** — Spotify only lets Premium accounts run a
+development-mode app — and a development-mode app allows **at most 5 users**.
+
+1. At [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) →
+   *Create app*. Tick *Web API*. Add both redirect URIs (exactly; Spotify accepts plain
+   http only for loopback IPs and refuses `localhost`):
+
+   ```
+   https://cloudserver.amberjack-teeth.ts.net:8443/api/spotify/callback
+   http://127.0.0.1:8787/api/spotify/callback      # local development only
+   ```
+
+   `GET /api/spotify/status` reports, as `redirectUri`, the exact URI mousa will use for
+   the address you are on (it follows `MOUSA_PUBLIC_URL` when that is set).
+2. App settings → **User Management**: add each person's name and the **email address of
+   their Spotify account** (up to 5). Anyone not listed can complete Spotify's consent page
+   but is then refused — mousa says so (`spotify_error=not_allowlisted`).
+3. Put the app's *Client ID* in `deploy/.env` as `SPOTIFY_CLIENT_ID` and run
+   `docker compose -f deploy/compose.yaml up -d`. `SPOTIFY_CLIENT_SECRET` is not needed for
+   this.
+4. Each person signs in to mousa with a real account and presses *Connect Spotify*.
+
+What it can read, since Spotify's February 2026 changes: the **whole** track list of
+playlists you **own or collaborate on**, and your Liked Songs. For a playlist someone else
+owns (a friend's, or one of Spotify's own), only its first 100 tracks come through. Two ways
+to get all of it:
+
+- **Copy it into a playlist of your own** in Spotify (open it, select all tracks with
+  Ctrl/Cmd+A → *Add to playlist* → *New playlist*), then import your copy; or
+- import it as it is and use **Add the rest** with an [Exportify](https://exportify.net)
+  CSV of that playlist.
+
+Each track is matched against YouTube. Candidates come from the **YouTube Music catalogue
+first** (the official song uploads), then a plain YouTube search as a supplement, and each
+one is scored:
+
+- title/artist token overlap. It is accent- and punctuation-insensitive and works in any
+  script: Greek and Cyrillic are folded onto Latin, including Greeklish spellings, so
+  `Συννεφιασμένη` and `Sinnefiasmeni` match
+- duration agreement with the Spotify track (±4 s strongly preferred; > 25 s rejected)
+- a bonus for catalogue songs and the artist's own `<Artist> - Topic` channel
+- `cover`, `karaoke`, `live`, `remix`, `sped up`, `performance`, `session`, `drumless`,
+  `acoustic`, `color coded`, … in the upload's title, unless the Spotify title or album
+  contains that word: the candidate can still be offered, but it is never auto-matched
+- a bracketed qualifier the Spotify title doesn't have (`(Drumless Edition)`,
+  `[Live at …]`) costs points; packaging words like `(Official Video)` or `[Remastered]`
+  don't
+
+Candidates are ranked on their uncapped score, so two "perfect" uploads are told apart by
+how official and how close in length they are, not by YouTube's own order.
+`confidence ≥ 0.6` counts as matched. Anything else stays in the review list with up
+to five alternatives, so a karaoke or live version is never silently downloaded. Tested
+live on a 50-track chart playlist: 50/50 matched to the official catalogue song.
+
+## API
+
+The full contract is in [`docs/API.md`](docs/API.md). Highlights:
+
+```
+GET  /api/health                     status, yt-dlp version, scan progress (always open)
+GET  /api/search?q=…                 YouTube Music search
+POST /api/downloads                  queue downloads
+GET  /api/downloads                  progress + speed + ETA
+GET  /api/tracks/:id/stream          audio, HTTP Range (seeking)
+POST /api/library/scan?async=1       background rescan, 202 (the Lidarr webhook)
+GET  /api/player                     shared player state
+GET  /api/player/events              SSE stream of state changes
+PUT  /api/player/{play,pause,next,previous,seek,volume,shuffle,repeat}
+GET  /api/import/spotify/preview?url= proposed matches, downloads nothing
+POST /api/import/spotify             {url} | {text} | {query}
+POST /api/import/jobs                whole playlist as a background job: {url} | {text} | {likedSongs:true}
+GET  /api/import/jobs/:id            progress + the tracks that need review
+GET  /api/spotify/connect            Connect Spotify (redirects to Spotify's sign-in)
+```
+
+## Tests
+
+```bash
+bun run typecheck                 # tsc --noEmit, server + web
+bun test server/test              # unit tests: matching, parsing, filenames, downloads, import jobs + Connect Spotify (fake Spotify)
+bun run e2e                       # browser end-to-end test of the web client (see below)
+./server/test/smoke.sh            # live API test against a running server
+./server/test/auth-smoke.sh       # MOUSA_TOKEN access control (spawns its own server)
+./server/test/playlist-smoke.sh   # playlist rename / reorder / remove / positional insert
+./server/test/import-smoke.sh     # Spotify CSV import -> match -> download -> playlist
+./server/test/accounts-smoke.sh   # per-account isolation, anonymous linking, device tokens
+./server/test/google-smoke.sh     # Google sign-in wiring + password login (dummy credentials)
+```
+
+`bun run e2e` is the odd one out: it drives a real Chromium over the Chrome DevTools
+Protocol (raw CDP on Bun's built-in WebSocket, so no extra npm dependencies) against a
+running server, and asserts on the app itself — real clicks, real key events, real SSE
+frames, real `window.confirm` dialogs. It starts on the sign-in page — nothing of the app
+on screen, no requests beyond `/api/me` and `/api/health`, no Google button, no *Create
+account* (sign-up closed), a phone-width check, a wrong-password message — then signs in as `E2E_EMAIL` /
+`E2E_PASSWORD` (default `test@mousa.local` / `1234`, from `bun run seed:test`) and covers
+boot, every view, live YouTube Music search and its typeahead, the player bar (transport,
+seek, volume, mute, shuffle, repeat), the queue drawer, keyboard shortcuts, playlist
+create/rename/drag-reorder/delete, the Spotify import screen, device tokens, signing out
+back to the sign-in page, and two tabs staying in sync. Against a server run with
+`MOUSA_REQUIRE_LOGIN=0` it checks the guest flow instead. Chromium (or Chrome/Brave) must be
+on `PATH` — override with `CHROME=…`, watch it with `HEADED=1`, or point it elsewhere with
+`BASE=http://host:8787`. It cleans up the playlists it creates and never downloads
+anything, so it is safe to run against your own instance. A scratch server for it wants
+`MOUSA_AUTH_RATE_LIMIT=0`: the suite signs in more often than Better Auth's 3 attempts per 10 s.
+
+`bun test` runs in guest mode (`server/test/setup.ts` sets `MOUSA_REQUIRE_LOGIN=0` unless you
+set it), except `login.test.ts`, which re-runs itself in child processes with sign-in required:
+every route family refused without an account, the public routes open, guest sign-in refused,
+the server token alone refused while device tokens pass, `MOUSA_SEED_USERS` / `seed:user`
+(idempotent, never resetting a password, `:` inside passwords), sign-up refused, and what
+`/api/me` tells the UI (`googleEnabled`, `signUpEnabled`, `tokenAccepted`). `cloudauth.test.ts`
+does the same for `@cloud-np/auth`: the allowlist (and its rules for existing accounts, guests
+and the test accounts), accounts created without sign-up, admin roles, production (no codes in
+the log, rate limiting per client behind a proxy, `MOUSA_PUBLIC_URL` on a public name), mousa's
+tokens next to the bearer plugin, and a database from before the switch keeping its users,
+sessions and data. The preload turns the auth rate limiter off (`MOUSA_AUTH_RATE_LIMIT=0`) for
+everything else.
+
+`smoke.sh`, `playlist-smoke.sh` and `import-smoke.sh` run against a server at `BASE` and sign
+in first (`SMOKE_EMAIL` / `SMOKE_PASSWORD`, default `test@mousa.local` / `1234`), or use a
+`DEVICE_TOKEN=…` instead — see `server/test/smoke-auth.sh`.
+
+`smoke.sh` exercises health, search, transport, range streaming, SSE delivery, playlist
+and download endpoints, and library-scan reporting. `auth-smoke.sh` starts a
+token-protected instance (in guest mode) on its own port and data dir, then asserts that the
+library, transport, downloads, audio and SSE are all rejected without the token while `/`,
+the client bundle and `/api/health` stay reachable. `playlist-smoke.sh` covers the
+endpoints behind the UI's rename, remove and drag-to-reorder actions.
+`accounts-smoke.sh` (guest mode) proves two accounts cannot see or delete each other's data, that a
+guest's playlist follows it into a real account, and that a device token works in both the
+header and `?token=` forms (the form audio streams and EventSource need) and stops working
+once revoked. `google-smoke.sh` runs with dummy credentials and needs no real OAuth client:
+it checks the authorize URL's scope/state/redirect_uri, that the redirect follows the host
+the user actually reached, that a forged `Host` header cannot redirect the callback to
+another domain, and that email + password still works with Google enabled alongside it
+(sign-up closed, the account seeded with `seed:user`).
+
+## Android Automotive OS client (not maintained)
+
+> **Not maintained, optional.** The web app is the only supported client, and the car path
+> is CarPlay's *Now Playing* on the iPhone (see
+> [Install on your phone / in the car](#install-on-your-phone--in-the-car)). This app is kept
+> for reference and may not keep up with server changes. Nothing in the deployment needs it.
 
 ```bash
 ./android/scripts/build.sh            # debug APK (~66MB)
@@ -123,6 +829,9 @@ What makes it an automotive app rather than a phone app:
   timeline would desync every other client
 - `usesCleartextTraffic` is enabled because your server is plain HTTP on the LAN
 
+The car cannot run a browser sign-in, so it authenticates with a [device token](#small-auth),
+pasted into its Settings screen.
+
 ### Verifying it on a real automotive image
 
 Compiling an APK does not prove it runs. `android/scripts/emulator.sh` boots a headless
@@ -154,219 +863,9 @@ An emulator is not a head unit, so treat it as the floor rather than the ceiling
 proves the app launches, renders real library data, streams audio and publishes a media
 session.
 
-## Configuration
-
-Environment variables (all optional):
-
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `MOUSA_MUSIC_DIR` | `~/Music/mousa` | Where audio is stored. |
-| `MOUSA_HOST` / `MOUSA_PORT` | `0.0.0.0` / `8787` | Bind address. |
-| `MOUSA_TOKEN` | *(empty)* | Require `Authorization: Bearer <token>` (or `?token=`) on `/api/*`. |
-| `MOUSA_AUDIO_FORMAT` | `m4a` | AAC — plays on both browsers and Android. `mp3`/`opus` also work. |
-| `MOUSA_AUDIO_QUALITY` | `256K` | yt-dlp audio quality. |
-| `MOUSA_DOWNLOADS` | `2` | Parallel downloads. |
-| `MOUSA_SEARCH_LIMIT` | `15` | Results per search. |
-| `MOUSA_MATCH_CANDIDATES` | `8` | YouTube candidates considered per Spotify track. |
-| `MOUSA_COOKIES` | *(unset)* | Path to a `cookies.txt` for yt-dlp (age-restricted or bot-checked videos). |
-| `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET` | *(unset)* | Enable the official Spotify Web API: full playlists (100+) and name search. |
-| `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | *(unset)* | Enable "Continue with Google". Without them the Google button is hidden and email + password is used. |
-| `BETTER_AUTH_SECRET` | *(generated)* | Session signing key. Generated once and stored in the database if unset. |
-| `MOUSA_PUBLIC_URL` | *(derived)* | Pin the public URL used for auth redirects, e.g. `http://192.168.1.10:8787`. Usually unnecessary: by default it follows the host each request arrived on, so sign-in works on localhost *and* the LAN IP without configuration. Set it behind a proxy or to force one canonical origin. |
-| `MOUSA_REQUIRE_LOGIN` | `0` | `1` refuses library and playback endpoints to anonymous guests. |
-| `MOUSA_EXTRA_ORIGINS` | *(unset)* | Comma-separated extra origins allowed to call the auth endpoints. |
-
-Example:
-
-```bash
-MOUSA_TOKEN=$(openssl rand -hex 16) MOUSA_DOWNLOADS=3 bun run start
-```
-
-With a token set, open the web UI once as `http://host:8787/?token=…`; it is stored
-and stripped from the URL. The car app takes the token on its Settings screen.
-
-## Accounts
-
-Accounts are optional and get out of the way: the browser takes an **anonymous account on
-first load**, so playlists, queue, volume and play history are already per-account before
-anyone signs in. Nothing is stored in a shared global bucket.
-
-### A test account, for exercising flows
-
-```bash
-bun run seed:test                  # create/repair it
-bun run seed:test --list           # list every account and what it owns
-bun run seed:test --remove <email> # delete an account and all of its data
-bun run seed:test --purge-guests   # delete anonymous guests that own nothing
-```
-
-`bun run seed:test` creates the test accounts with the password **1234**, verified, and gives
-each a "Seeded test playlist" holding the first few library tracks, so playlist, queue,
-shuffle and repeat flows have something to act on immediately. Re-running it resets the
-password and repairs the accounts without duplicating the playlist.
-
-**Two spellings are seeded, because the app's name and this address differ:**
-
-| account | note |
-| --- | --- |
-| `test@mouza.local` | the spelling originally requested — **note the Z** |
-| `test@mousa.local` | the app's own spelling (mousa), same password |
-
-Typing the app's spelling by reflex otherwise fails with a bare `Invalid email or password`,
-which looks like a broken login rather than a typo.
-
-**Sign in with email** — the accounts already exist, so use the *Sign in* form (email +
-password only). Do **not** use *Create account* for them: that path enforces the 8-character
-minimum and will refuse a 4-character password.
-
-Their password is shorter than the sign-up minimum on purpose. That rule only applies when a
-password is *set*, so the script writes the hash with better-auth's own hasher — sign-in
-verifies happily. Real accounts still need 8+ characters.
-
-> This is a development convenience: the credentials are in this file, so anyone who can
-> reach the server can sign in as it. Don't expose the server to the internet with it
-> present — remove it with `bun run seed:test --remove test@mouza.local`.
-
-> **First run only:** on a brand-new database better-auth logs `Database schema mismatch …
-> Missing tables user, session, account, verification` and suggests `npx auth migrate`
-> before the tables exist. The server creates them itself immediately afterwards — the next
-> line is `accounts ready (better-auth)` — so **no manual migration step is needed**. The
-> message appears once, on an empty database, and never again.
-
-* **Sign in** (email + password, or Google) **links that anonymous account** — its
-  playlists, queue, play counts and history are transferred to the real account. That is
-  the "sync on connecting" behaviour: you sign in and your existing data comes with you.
-  Signing in asks only for an email and password; the name field belongs to *Create
-  account*, which is a separate form you reach from "Create one".
-* **Sign out** returns the browser to a fresh guest with its own empty data.
-* The **music library itself is shared** — the audio files belong to the machine, not to an
-  account. Only playlists, queue, player state, history and play counts are per-account.
-
-### Enabling Google sign-in
-
-Google is off until you provide credentials, because they cannot be generated for you. The
-*Continue with Google* button is always visible; until the two variables below are set,
-clicking it opens the setup steps (including the exact redirect URI for the address you are
-browsing on, which you can copy straight into the Google console).
-
-1. Create an OAuth client in the [Google Cloud Console](https://console.cloud.google.com/apis/credentials)
-   → *Create credentials* → *OAuth client ID* → *Web application*.
-2. Add a redirect URI for **every host you will browse the app on** — the redirect follows
-   the host you actually used, so a `localhost` URI alone will not work from your phone:
-
-   ```
-   http://localhost:8787/api/auth/callback/google
-   http://192.168.1.10:8787/api/auth/callback/google
-   ```
-
-   (Add the same path on `MOUSA_PUBLIC_URL` too if you set one. A host that is not
-   configured here — or not one of the server's own addresses — is refused, so a forged
-   `Host` header cannot redirect the callback to another domain.)
-3. Start the server with the pair set — or copy `.env.example` to `.env`, fill it in, and
-   just run `bun run start` (Bun loads `.env` automatically; it is gitignored):
-
-```bash
-GOOGLE_CLIENT_ID=… GOOGLE_CLIENT_SECRET=… bun run start
-```
-
-The *Continue with Google* button appears on the sign-in screen once both are present, and
-the sidebar then offers it directly — one click takes you to Google's consent screen and
-back. The Google avatar is shown in the sidebar. Email + password works with no setup and
-needs no external service.
-
-If a sign-in fails (wrong credentials, an unregistered redirect URI, you press Cancel) you
-are returned to the app with a message saying what went wrong — not to a raw JSON error
-page. A mismatch like *"check GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET and that this exact
-address is a registered redirect URI"* means the two values or the registered URI are wrong;
-the OAuth callback also refuses a state it did not issue, so a forged callback cannot sign
-anyone in.
-
-### Car access (Android Automotive)
-
-The car cannot run a browser sign-in, so it uses a long-lived **device token** instead.
-Sign in, open *Sign in to sync → Car access*, create a token, and paste it into the car
-app's Settings screen. Tokens are stored hashed, shown once, listed with a last-used date
-and revocable at any time. A revoked or mistyped token is refused with `401 invalid_token`
-rather than silently serving someone else's data.
-
-## Spotify import, in detail
-
-Three sources, best available first:
-
-1. **Official Web API** (`SPOTIFY_CLIENT_ID`/`SECRET`) — full playlists, pagination
-   past 100 tracks, ISRC codes for near-exact matching.
-2. **Public embed page** — no credentials needed. Works out of the box for shared
-   links, but the embed widget only exposes the first ~100 tracks.
-3. **Pasted text** — Exportify CSV or a JSON export, for private playlists.
-
-Each track is matched against YouTube and scored:
-
-- duration agreement with the Spotify track (±4 s strongly preferred; > 25 s rejected)
-- an official `<Artist> - Topic` channel (that *is* the YouTube Music upload) is the
-  single strongest signal
-- title/artist token overlap, accent- and punctuation-insensitive
-- penalties for `cover`, `karaoke`, `live`, `remix`, `slowed`, `8d audio`, `lofi`,
-  `instrumental`, `reaction`, … unless the original title contains that word
-
-`confidence ≥ 0.6` counts as matched. Anything else stays in the review list with up
-to five alternatives, so a karaoke version is never silently downloaded. Verified
-end-to-end against a real 50-track chart playlist: 50/50 matched.
-
-## API
-
-The full contract is in [`docs/API.md`](docs/API.md). Highlights:
-
-```
-GET  /api/search?q=…                 YouTube Music search
-POST /api/downloads                  queue downloads
-GET  /api/downloads                  progress + speed + ETA
-GET  /api/tracks/:id/stream          audio, HTTP Range (seeking)
-GET  /api/player                     shared player state
-GET  /api/player/events              SSE stream of state changes
-PUT  /api/player/{play,pause,next,previous,seek,volume,shuffle,repeat}
-GET  /api/import/spotify/preview?url= proposed matches, downloads nothing
-POST /api/import/spotify             {url} | {text} | {query}
-```
-
-## Tests
-
-```bash
-bun run typecheck                 # tsc --noEmit, server + web
-bun test server/test              # unit tests: matching, parsing, normalisation, filenames (20)
-bun run e2e                       # browser end-to-end test of the web client (see below, ~110 assertions)
-./server/test/smoke.sh            # live API test against a running server (30 assertions)
-./server/test/auth-smoke.sh       # MOUSA_TOKEN access control (19 assertions; spawns its own server)
-./server/test/playlist-smoke.sh   # playlist rename / reorder / remove / positional insert (15 assertions)
-./server/test/import-smoke.sh     # Spotify CSV import -> match -> download -> playlist (8 assertions)
-./server/test/accounts-smoke.sh   # per-account isolation, anonymous linking, device tokens (23 assertions)
-./server/test/google-smoke.sh     # Google sign-in wiring + password login (19 assertions; dummy credentials)
-```
-
-`bun run e2e` is the odd one out: it drives a real Chromium over the Chrome DevTools
-Protocol (raw CDP on Bun's built-in WebSocket, so still no npm dependencies) against a
-running server, and asserts on the app itself — real clicks, real key events, real SSE
-frames, real `window.confirm` dialogs. It covers boot and the guest account, every view,
-live YouTube Music search and its typeahead, the player bar (transport, seek, volume,
-mute, shuffle, repeat), the queue drawer, keyboard shortcuts, playlist create/rename/
-drag-reorder/delete, the Spotify import screen, sign-in and device tokens, and two tabs
-staying in sync. Chromium (or Chrome/Brave) must be on `PATH` — override with `CHROME=…`,
-watch it with `HEADED=1`, or point it elsewhere with `BASE=http://host:8787`. It cleans up
-the playlists it creates and never downloads anything, so it is safe to run against your
-own instance.
-
-`smoke.sh` exercises health, search, transport, range streaming, SSE delivery, playlist
-and download endpoints, and library-scan reporting. `auth-smoke.sh` starts a
-token-protected instance on its own port and data dir, then asserts that the library,
-transport, downloads, audio and SSE are all rejected without the token while `/`,
-the client bundle and `/api/health` stay reachable. `playlist-smoke.sh` covers the
-endpoints behind the UI's rename, remove and drag-to-reorder actions.
-`accounts-smoke.sh` proves two accounts cannot see or delete each other's data, that a
-guest's playlist follows it into a real account, and that a device token works in both the
-header and `?token=` forms (the form audio streams and EventSource need) and stops working
-once revoked. `google-smoke.sh` runs with dummy credentials and needs no real OAuth client:
-it checks the authorize URL's scope/state/redirect_uri, that the redirect follows the host
-the user actually reached, that a forged `Host` header cannot redirect the callback to
-another domain, and that email + password still works with Google enabled alongside it.
+A debug APK is ~66 MB because it ships unminified Compose/Media3/Coil. `build.sh release`
+runs R8 (minify + resource shrinking) and yields **~4 MB** — verified running on an
+automotive emulator, not just built.
 
 ## Project layout
 
@@ -377,27 +876,32 @@ server/src/
   ytmusic.ts      YouTube Music search (InnerTube) + yt-dlp fallback
   ytdlp.ts        metadata probe, flat search, download pipeline
   matcher.ts      Spotify track → YouTube match scoring
-  spotify.ts      link/CSV/JSON resolution
+  spotify.ts      link/CSV/JSON resolution, Web API paging, embed reader
+  spotify-connect.ts  Connect Spotify: PKCE sign-in, token refresh, reading as the user
+  imports.ts      whole-playlist import jobs: batches, backoff, in-order placement
   library.ts      folder scan, ffprobe metadata, track CRUD
   downloads.ts    persistent download queue + worker pool
   player.ts       queue, shuffle order, repeat, position clock, SSE fan-out
   db.ts           SQLite schema (bun:sqlite)
 web/src/          vanilla-TS client: store, audio engine, views, keyboard
-android/          Kotlin + Compose + Media3 automotive app
-docs/API.md       the API contract both clients implement
+Dockerfile        the server image (Bun, ffmpeg, yt-dlp, production node_modules)
+deploy/           compose.yaml for the homeserver, container entrypoint + yt-dlp wrapper
+android/          Kotlin + Compose + Media3 automotive app (not maintained)
+docs/API.md       the HTTP API contract
 ```
 
 ## Notes and limitations
 
-- **Single user, no accounts.** It is a personal server on your LAN. Set
-  `MOUSA_TOKEN` if that network is not trusted.
-- **The car app streams; it does not download for offline use.** Your phone acts as
-  the server, or run one on a home machine that shares the network.
+- Built for a small, trusted group on a private network (here: a tailnet). Use
+  [small auth](#small-auth) to separate people and to gate the API; don't expose it to the
+  internet.
+- In the car, mousa is remote-controlled through CarPlay's *Now Playing*; there is no
+  native CarPlay app, so the library can't be browsed on the car screen.
 - Downloaded audio is AAC (`.m4a`) at 256 kbit/s by default — a good size/quality
-  trade-off and universally playable. Change it with the env vars above.
-- Playlists longer than ~100 tracks need Spotify API credentials or an Exportify CSV.
-- A debug APK is ~66 MB because it ships unminified Compose/Media3/Coil. `build.sh release`
-  runs R8 (minify + resource shrinking) and yields **~4 MB** — verified running on an
-  automotive emulator, not just built.
+  trade-off and universally playable. Change it with the env vars above. Library files
+  (Lidarr's FLAC) are streamed as they are, without transcoding.
+- Past the first ~100 tracks, a playlist needs [Connect Spotify](#connect-spotify) (only for
+  playlists you own or collaborate on — Spotify's rule since February 2026) or an Exportify
+  CSV. App credentials alone no longer read playlists.
 - Please respect YouTube's Terms of Service and local copyright law; this is meant
   for music you are entitled to keep a personal copy of.

@@ -8,14 +8,18 @@
  * It operates on the database the server is configured to use (MOUSA_DATA_DIR), so run it
  * with the same environment as the server.
  *
- * Why not just sign up through the UI: sign-up enforces an 8-character minimum, and this
- * account's password is deliberately short. That rule is only applied when a password is
- * *set* (sign-up, change-password) — signing in just verifies — so writing the hash directly
- * gives a working login without lowering the policy for real accounts.
+ * Sign-up is closed, so the accounts are created server-side (Better Auth's admin createUser,
+ * auth.ts createPasswordAccount). They are dev accounts: the allowlist lets them exist only
+ * outside production (MOUSA_PRODUCTION / NODE_ENV=production), where this script refuses.
+ *
+ * The password is deliberately short. Better Auth's 8-character rule applies only when a
+ * password is *set* through its endpoints (sign-up, change-password) — signing in just
+ * verifies — so writing the hash with its own hasher gives a working login without lowering
+ * the policy for real accounts. Re-running resets the test accounts' password (only theirs).
  */
-import { hashPassword } from "better-auth/crypto";
 import { db, tx } from "../src/db.ts";
-import { auth, ensureAuthTables } from "../src/auth.ts";
+import { auth, createPasswordAccount, ensureAuthTables, TEST_ACCOUNT_EMAILS } from "../src/auth.ts";
+import { PRODUCTION } from "../src/config.ts";
 import { scanLibrary } from "../src/library.ts";
 import { createPlaylist, listPlaylists } from "../src/playlists.ts";
 
@@ -26,13 +30,11 @@ import { createPlaylist, listPlaylists } from "../src/playlists.ts";
  * spelling by reflex fails with a bare "Invalid email or password" — a silent dead end that
  * reads as a broken login. Seeding both means either spelling works.
  */
-const TEST_EMAILS = ["test@mouza.local", "test@mousa.local"];
+const TEST_EMAILS = TEST_ACCOUNT_EMAILS;
 /** The primary spelling, used in the help text. */
 const TEST_EMAIL = TEST_EMAILS[0] as string;
 const TEST_PASSWORD = "1234";
 const TEST_NAME = "Test User";
-/** Only ever used to create the row; replaced immediately by the real test password. */
-const THROWAWAY = "throwaway-password-please-replace";
 
 function findUser(email: string): { id: string; email: string; name: string } | null {
   return db
@@ -54,6 +56,12 @@ function removeUser(email: string): boolean {
     db.query("DELETE FROM user_track_plays WHERE user_id = ?").run(user.id);
     db.query("DELETE FROM player_states WHERE user_id = ?").run(user.id);
     db.query("DELETE FROM device_tokens WHERE user_id = ?").run(user.id);
+    // whole-playlist imports (their tracks cascade, but say so rather than rely on it)
+    db.query("DELETE FROM import_job_tracks WHERE job_id IN (SELECT id FROM import_jobs WHERE user_id = ?)").run(user.id);
+    db.query("DELETE FROM import_jobs WHERE user_id = ?").run(user.id);
+    // Connect Spotify: the stored tokens and any sign-in still in flight
+    db.query("DELETE FROM spotify_links WHERE user_id = ?").run(user.id);
+    db.query("DELETE FROM spotify_auth_states WHERE user_id = ?").run(user.id);
     // better-auth's own rows
     db.query("DELETE FROM session WHERE userId = ?").run(user.id);
     db.query("DELETE FROM account WHERE userId = ?").run(user.id);
@@ -98,7 +106,8 @@ function listUsers(): void {
  * Delete anonymous accounts that own nothing.
  *
  * Every browser that opens the app mints one of these, so they accumulate during testing.
- * Accounts that own a playlist, play counts or a device token are kept — deleting one of
+ * Accounts that own a playlist, play counts, a device token, an import job or a Spotify link
+ * are kept — deleting one of
  * those would lose real data.
  */
 function purgeGuests(): void {
@@ -113,9 +122,11 @@ function purgeGuests(): void {
       .query(
         `SELECT (SELECT COUNT(*) FROM playlists WHERE user_id = ?) +
                 (SELECT COUNT(*) FROM user_track_plays WHERE user_id = ?) +
-                (SELECT COUNT(*) FROM device_tokens WHERE user_id = ?) AS n`,
+                (SELECT COUNT(*) FROM device_tokens WHERE user_id = ?) +
+                (SELECT COUNT(*) FROM import_jobs WHERE user_id = ?) +
+                (SELECT COUNT(*) FROM spotify_links WHERE user_id = ?) AS n`,
       )
-      .get(guest.id, guest.id, guest.id) as { n: number };
+      .get(guest.id, guest.id, guest.id, guest.id, guest.id) as { n: number };
     if (owned.n > 0) {
       kept++;
       continue;
@@ -130,20 +141,17 @@ function purgeGuests(): void {
 async function seedOne(email: string): Promise<{ playlists: number; seeded: number }> {
   let user = findUser(email);
   if (!user) {
-    // Let better-auth create user + account rows itself, rather than hand-writing its schema.
-    await auth.api
-      .signUpEmail({ body: { email, password: THROWAWAY, name: TEST_NAME } })
-      .catch((err: unknown) => {
-        // an existing row is fine: the password is replaced below either way
-        const message = err instanceof Error ? err.message : String(err);
-        if (!/exist/i.test(message)) throw err;
-      });
+    // Let Better Auth create the user + account rows itself, rather than hand-writing its
+    // schema. Not as the operator: the allowlist's own rule (dev test accounts, outside
+    // production) is what lets these exist.
+    await createPasswordAccount({ email, password: TEST_PASSWORD, name: TEST_NAME });
     user = findUser(email);
   }
   if (!user) throw new Error(`could not create ${email}`);
 
-  const hash = await hashPassword(TEST_PASSWORD);
-  const now = Date.now();
+  // reset (or repair) the password with Better Auth's own hasher
+  const hash = await (await auth.$context).password.hash(TEST_PASSWORD);
+  const now = new Date().toISOString();
   const updated = db
     .query("UPDATE account SET password = ?, updatedAt = ? WHERE userId = ? AND providerId = 'credential'")
     .run(hash, now, user.id);
@@ -180,6 +188,13 @@ async function seedOne(email: string): Promise<{ playlists: number; seeded: numb
 }
 
 async function seed(): Promise<void> {
+  if (PRODUCTION) {
+    console.error(
+      "refusing: this is a production server (MOUSA_PRODUCTION=1 or NODE_ENV=production), where the dev test " +
+        "accounts are not allowed. Add real members with: bun run seed:user <email> <password> [name]",
+    );
+    process.exit(1);
+  }
   await ensureAuthTables();
 
   // start.sh wipes the database, which also empties the (shared) tracks table. Scan the

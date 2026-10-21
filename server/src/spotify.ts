@@ -1,16 +1,20 @@
 /**
  * Spotify playlist import.
  *
- * Three sources, in order of preference:
- *   1. Official Web API (client credentials) when SPOTIFY_CLIENT_ID/SECRET are set:
- *      full playlists, pagination past 100 tracks, ISRC codes for exact matching.
- *   2. The public embed page (no credentials needed) — first ~100 tracks, which is
+ * Sources, in order of preference:
+ *   1. The importing user's own Spotify account (Connect Spotify, spotify-connect.ts):
+ *      since February 2026 the only way to read the whole track list of a playlist, and
+ *      only for playlists that user owns or collaborates on; also Liked Songs.
+ *   2. Official Web API with app credentials (client credentials) when
+ *      SPOTIFY_CLIENT_ID/SECRET are set: albums and tracks in full. Playlists come back
+ *      as metadata only now (the app owns none), so those fall through to...
+ *   3. The public embed page (no credentials needed) — first ~100 tracks, which is
  *      what almost every shared link needs. This is why the importer works out of
  *      the box.
- *   3. Pasted Exportify CSV / JSON, for playlists that are private or longer.
+ *   4. Pasted Exportify CSV / JSON, for playlists that are private or longer.
  */
 import { SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET } from "./config.ts";
-import { log } from "./util.ts";
+import { foldToken, log, plain } from "./util.ts";
 import type { SpotifyTrackRef } from "./types.ts";
 
 const UA =
@@ -26,6 +30,8 @@ export interface ResolvedSpotifyPlaylist {
   via: "api" | "embed" | "pasted";
   /** True when the reader hit its own ceiling, so the caller can say so instead of quietly cutting. */
   truncated: boolean;
+  /** When truncated: why, and how to get the rest, in words for the person importing. */
+  truncatedReason?: string | null;
   tracks: SpotifyTrackRef[];
 }
 
@@ -136,6 +142,17 @@ export function canonicalUrl(ref: SpotifyRef): string {
 
 // ---------------------------------------------------------------- Web API
 
+const API = "https://api.spotify.com/v1";
+
+/**
+ * Reading stops here. Spotify playlists hold up to 10 000 tracks, and Liked Songs can be
+ * longer; a longer list is cut and says so.
+ */
+export const API_TRACK_LIMIT = 10_000;
+
+/** A GET against the Web API with whatever credential the caller holds (app or user token). */
+export type SpotifyGet = (url: string) => Promise<Response>;
+
 let tokenCache: { token: string; expiresAt: number } | null = null;
 
 export function hasSpotifyCredentials(): boolean {
@@ -168,12 +185,30 @@ async function accessToken(): Promise<string | null> {
   }
 }
 
+/**
+ * One Web API GET with a bearer token. A rate limit (429) or a passing 5xx is retried once
+ * after Spotify's Retry-After (capped), since a whole playlist is many pages in a row.
+ */
+export async function spotifyApiFetch(url: string, token: string): Promise<Response> {
+  const once = () =>
+    fetch(url, { headers: { Authorization: `Bearer ${token}` }, signal: AbortSignal.timeout(20_000) });
+  const res = await once();
+  if (res.status !== 429 && res.status !== 502 && res.status !== 503) return res;
+  const wait = Math.min(5, Math.max(1, Number(res.headers.get("retry-after")) || 1));
+  await Bun.sleep(wait * 1000);
+  return once();
+}
+
 interface ApiTrack {
   name?: string;
   duration_ms?: number;
   external_ids?: { isrc?: string };
   artists?: { name?: string }[];
   album?: { name?: string; images?: { url?: string }[] };
+  /** "track" or "episode": playlists can hold podcast episodes, which are not music */
+  type?: string;
+  /** a file from the owner's computer, not in Spotify's catalogue */
+  is_local?: boolean;
 }
 
 /**
@@ -182,16 +217,18 @@ interface ApiTrack {
  * `/playlists/{id}/tracks` nested the track under `track`; the current
  * `/playlists/{id}/items` endpoint nests it under `item` (Spotify's February
  * 2026 dev-mode migration renamed both). Items can also be absent entirely:
- * for playlists the caller does not own, only metadata comes back.
+ * for playlists the caller does not own, only metadata comes back. Liked Songs
+ * (`/me/tracks`) uses the `track` shape. Removed tracks (null), podcast episodes
+ * and local files are skipped: none of them is a catalogue song to look up.
  */
 export function parsePlaylistItemsPage(page: unknown): SpotifyTrackRef[] {
   const items = (page as { items?: unknown } | null)?.items;
   if (!Array.isArray(items)) return [];
   const out: SpotifyTrackRef[] = [];
   for (const raw of items) {
-    const entry = raw as { item?: ApiTrack | null; track?: ApiTrack | null } | null;
+    const entry = raw as { item?: ApiTrack | null; track?: ApiTrack | null; is_local?: boolean } | null;
     const t = entry?.item ?? entry?.track;
-    if (!t?.name) continue;
+    if (!t?.name || entry?.is_local || t.is_local || t.type === "episode") continue;
     out.push({
       position: 0,
       title: t.name,
@@ -204,14 +241,129 @@ export function parsePlaylistItemsPage(page: unknown): SpotifyTrackRef[] {
   return out;
 }
 
+/** Only ever follow a `next` link back to the Web API: the token must not go anywhere else. */
+function nextPage(next: unknown): string | null {
+  return typeof next === "string" && next.startsWith(`${API}/`) ? next : null;
+}
+
+export interface PagedRead {
+  tracks: SpotifyTrackRef[];
+  /** The list stopped short: a page failed part-way, or it is longer than API_TRACK_LIMIT. */
+  truncated: boolean;
+  truncatedReason: string | null;
+}
+
+/**
+ * Walk a paging object to its end, following `next` until there is none. A page that
+ * fails part-way keeps what was read and says so, instead of handing back a shorter list
+ * that looks complete; so does a list past API_TRACK_LIMIT.
+ */
+export async function readAllPages(
+  get: SpotifyGet,
+  first: unknown,
+  parse: (page: unknown) => SpotifyTrackRef[],
+): Promise<PagedRead> {
+  const tracks: SpotifyTrackRef[] = [];
+  let page: unknown = first;
+  let total: number | null = null;
+  while (true) {
+    const paging = page as { next?: unknown; total?: unknown } | null;
+    if (typeof paging?.total === "number") total = paging.total;
+    for (const ref of parse(page)) tracks.push({ ...ref, position: tracks.length });
+    const next = nextPage(paging?.next);
+    if (!next) break;
+    if (tracks.length >= API_TRACK_LIMIT) {
+      return {
+        tracks: tracks.slice(0, API_TRACK_LIMIT),
+        truncated: true,
+        truncatedReason:
+          `only the first ${API_TRACK_LIMIT.toLocaleString("en")} tracks were read` +
+          (total ? ` (Spotify lists ${total.toLocaleString("en")})` : ""),
+      };
+    }
+    const res = await get(next);
+    if (!res.ok) {
+      log("spotify", `page failed after ${tracks.length} tracks: HTTP ${res.status}`);
+      return {
+        tracks,
+        truncated: true,
+        truncatedReason:
+          `Spotify stopped answering after ${tracks.length}${total ? ` of ${total}` : ""} tracks ` +
+          `(HTTP ${res.status}). Import it again later, or add the rest with an Exportify CSV (exportify.net).`,
+      };
+    }
+    page = await res.json();
+  }
+  return { tracks, truncated: false, truncatedReason: null };
+}
+
+/**
+ * A playlist's whole track list, page by page. `absent` means Spotify answered without
+ * any items at all — what it does since February 2026 for a playlist the caller neither
+ * owns nor collaborates on — so the caller can fall back to the embed reader.
+ */
+export async function readPlaylistItems(
+  get: SpotifyGet,
+  id: string,
+): Promise<PagedRead & { absent: boolean; status: number }> {
+  // Start with the current endpoint and fall back once to the legacy /tracks, rather than
+  // assuming either. No `fields=` filter: a wrong shape there returns nothing at all,
+  // which looks exactly like "this playlist has no items".
+  let res = await get(`${API}/playlists/${id}/items?limit=100&offset=0`);
+  if (!res.ok) {
+    log("spotify", `/items returned HTTP ${res.status}; retrying the legacy /tracks shape`);
+    res = await get(`${API}/playlists/${id}/tracks?limit=100&offset=0`);
+  }
+  const none = { tracks: [], truncated: false, truncatedReason: null, absent: true };
+  if (!res.ok) return { ...none, status: res.status };
+  const first = (await res.json()) as { items?: unknown };
+  if (!Array.isArray(first?.items)) return { ...none, status: res.status };
+  return { ...(await readAllPages(get, first, parsePlaylistItemsPage)), absent: false, status: res.status };
+}
+
+function apiArtists(artists: { name?: string }[] | undefined): string {
+  return (artists ?? []).map((a) => a.name ?? "").filter(Boolean).join(", ");
+}
+
+/** An album and all of its tracks: `/albums/{id}` carries the first page, `tracks.next` the rest. */
+export async function readAlbum(get: SpotifyGet, ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | null> {
+  const res = await get(`${API}/albums/${ref.id}`);
+  if (!res.ok) return null;
+  const album = (await res.json()) as ApiTrack & { tracks?: unknown; images?: { url?: string }[] };
+  const albumName = album.name ?? null;
+  const parse = (page: unknown): SpotifyTrackRef[] =>
+    ((page as { items?: (ApiTrack | null)[] } | null)?.items ?? [])
+      .filter((t): t is ApiTrack => !!t?.name)
+      .map((t) => ({
+        position: 0,
+        title: t.name as string,
+        artist: apiArtists(t.artists),
+        album: albumName,
+        durationMs: t.duration_ms ?? null,
+        isrc: t.external_ids?.isrc ?? null,
+      }));
+  const read = await readAllPages(get, album.tracks ?? { items: [] }, parse);
+  return {
+    name: albumName ?? "Imported album",
+    description: apiArtists(album.artists) || null,
+    coverUrl: album.images?.[0]?.url ?? null,
+    sourceUrl: canonicalUrl(ref),
+    source: "spotify",
+    via: "api",
+    truncated: read.truncated,
+    truncatedReason: read.truncatedReason,
+    tracks: read.tracks,
+  };
+}
+
 async function viaWebApi(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | null> {
   const token = await accessToken();
   if (!token) return null;
-  const headers = { Authorization: `Bearer ${token}` };
+  const get: SpotifyGet = (url) => spotifyApiFetch(url, token);
 
   try {
     if (ref.type === "track") {
-      const res = await fetch(`https://api.spotify.com/v1/tracks/${ref.id}`, { headers, signal: AbortSignal.timeout(15_000) });
+      const res = await get(`${API}/tracks/${ref.id}`);
       if (!res.ok) return null;
       const t = (await res.json()) as ApiTrack;
       return {
@@ -226,7 +378,7 @@ async function viaWebApi(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | nul
           {
             position: 0,
             title: t.name ?? "",
-            artist: (t.artists ?? []).map((a) => a.name ?? "").filter(Boolean).join(", "),
+            artist: apiArtists(t.artists),
             album: t.album?.name ?? null,
             durationMs: t.duration_ms ?? null,
             isrc: t.external_ids?.isrc ?? null,
@@ -235,35 +387,10 @@ async function viaWebApi(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | nul
       };
     }
 
-    if (ref.type === "album") {
-      const res = await fetch(`https://api.spotify.com/v1/albums/${ref.id}`, { headers, signal: AbortSignal.timeout(15_000) });
-      if (!res.ok) return null;
-      const album = (await res.json()) as ApiTrack & { tracks?: { items?: ApiTrack[] }; images?: { url?: string }[] };
-      const items = album.tracks?.items ?? [];
-      return {
-        name: album.name ?? "Imported album",
-        description: (album.artists ?? []).map((a) => a.name ?? "").join(", ") || null,
-        coverUrl: album.images?.[0]?.url ?? null,
-        sourceUrl: canonicalUrl(ref),
-        source: "spotify",
-        via: "api",
-        truncated: false,
-        tracks: items.map((t, i) => ({
-          position: i,
-          title: t.name ?? "",
-          artist: (t.artists ?? []).map((a) => a.name ?? "").join(", "),
-          album: album.name ?? null,
-          durationMs: t.duration_ms ?? null,
-          isrc: t.external_ids?.isrc ?? null,
-        })),
-      };
-    }
+    if (ref.type === "album") return await readAlbum(get, ref);
 
     // playlist (paginated)
-    const meta = await fetch(
-      `https://api.spotify.com/v1/playlists/${ref.id}?fields=name,description,images,external_urls,owner(display_name)`,
-      { headers, signal: AbortSignal.timeout(15_000) },
-    );
+    const meta = await get(`${API}/playlists/${ref.id}?fields=name,description,images,external_urls,owner(display_name)`);
     if (!meta.ok) return null;
     const info = (await meta.json()) as {
       name?: string;
@@ -272,41 +399,12 @@ async function viaWebApi(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | nul
       external_urls?: { spotify?: string };
     };
 
-    const tracks: SpotifyTrackRef[] = [];
-    let offset = 0;
-    // `/tracks` nested the track under `track`; current Spotify serves `/items` with `item`
-    // (February 2026 rename). Start with the current endpoint and fall back once, rather
-    // than assuming either. No `fields=` filter: a wrong shape there returns nothing at all,
-    // which looks exactly like "this playlist has no items".
-    let endpoint: "items" | "tracks" = "items";
-    while (true) {
-      const res = await fetch(
-        `https://api.spotify.com/v1/playlists/${ref.id}/${endpoint}?limit=100&offset=${offset}`,
-        { headers, signal: AbortSignal.timeout(20_000) },
-      );
-      if (!res.ok) {
-        if (endpoint === "items" && offset === 0) {
-          log("spotify", `/items returned HTTP ${res.status}; retrying the legacy /tracks shape`);
-          endpoint = "tracks";
-          continue;
-        }
-        log("spotify", `playlist ${endpoint} page failed: HTTP ${res.status}`);
-        break;
-      }
-      const parseable = parsePlaylistItemsPage(await res.json());
-      if (parseable.length === 0) {
-        if (endpoint === "items" && offset === 0) {
-          // Metadata-only response: an app without extended access gets no items for a
-          // playlist it does not own. The embed reader below is the fallback.
-          log("spotify", "playlist items were not readable with these credentials; using the embed reader");
-        }
-        break;
-      }
-      for (const entry of parseable) tracks.push({ ...entry, position: tracks.length });
-      offset += 100;
-      if (parseable.length < 100 || offset > 2000) break;
+    const items = await readPlaylistItems(get, ref.id);
+    if (items.absent || items.tracks.length === 0) {
+      // Metadata-only response: an app without extended access gets no items for a
+      // playlist it does not own. The embed reader is the fallback.
+      log("spotify", "playlist items were not readable with these credentials; using the embed reader");
     }
-
     return {
       name: info.name ?? "Spotify playlist",
       description: info.description ?? null,
@@ -314,8 +412,9 @@ async function viaWebApi(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | nul
       sourceUrl: info.external_urls?.spotify ?? canonicalUrl(ref),
       source: "spotify",
       via: "api",
-      truncated: false,
-      tracks,
+      truncated: items.truncated,
+      truncatedReason: items.truncatedReason,
+      tracks: items.tracks,
     };
   } catch (err) {
     log("spotify", "web api error:", (err as Error).message);
@@ -337,9 +436,60 @@ interface EmbedEntity {
   name?: string;
   title?: string;
   subtitle?: string;
+  /** track entities credit artists here (they have no subtitle) */
+  artists?: { name?: string }[];
+  /** ms, on track entities; 0 on albums and playlists */
+  duration?: number;
   trackList?: EmbedTrack[];
   coverArt?: { sources?: { url?: string }[] };
+  /** albums and tracks carry their art here instead of coverArt */
+  visualIdentity?: { image?: { url?: string; maxWidth?: number }[] };
   isPlayable?: boolean;
+}
+
+/** Largest cover the embed offers: playlists use coverArt, albums and tracks visualIdentity. */
+function embedCover(entity: EmbedEntity): string | null {
+  const fromCoverArt = entity.coverArt?.sources?.[0]?.url;
+  if (fromCoverArt) return fromCoverArt;
+  const images = [...(entity.visualIdentity?.image ?? [])].sort((a, b) => (b.maxWidth ?? 0) - (a.maxWidth ?? 0));
+  return images[0]?.url ?? null;
+}
+
+/**
+ * Turn an embed entity into track refs. Pure, so the shapes are unit-testable:
+ * a playlist/album lists tracks with an artist subtitle; a single track entity has
+ * no list and credits `artists[]` with its own `duration`.
+ */
+export function parseEmbedEntity(entity: EmbedEntity): SpotifyTrackRef[] {
+  const list = entity.trackList ?? [];
+  // an album's tracks all belong to it; a playlist's come from anywhere
+  const album = entity.type === "album" ? (entity.name ?? entity.title ?? null) : null;
+  const tracks: SpotifyTrackRef[] = list
+    .map((t, index) => ({
+      position: index,
+      title: (t.title ?? "").trim(),
+      artist: (t.subtitle ?? "").trim(),
+      album,
+      durationMs: typeof t.duration === "number" && t.duration > 0 ? t.duration : null,
+      isrc: null,
+    }))
+    .filter((t) => t.title.length > 0);
+
+  if (tracks.length === 0 && entity.title && (entity.type === "track" || entity.type === undefined)) {
+    tracks.push({
+      position: 0,
+      title: entity.title.trim(),
+      artist:
+        (entity.artists ?? [])
+          .map((a) => a.name?.trim() ?? "")
+          .filter(Boolean)
+          .join(", ") || (entity.subtitle ?? "").trim(),
+      album: null,
+      durationMs: typeof entity.duration === "number" && entity.duration > 0 ? entity.duration : null,
+      isrc: null,
+    });
+  }
+  return tracks;
 }
 
 /**
@@ -347,7 +497,7 @@ interface EmbedEntity {
  * "paste a Spotify link" work out of the box. Returns at most ~100 tracks, which
  * is the embed widget's own limit.
  */
-async function viaEmbed(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | null> {
+export async function viaEmbed(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | null> {
   const url = `https://open.spotify.com/embed/${ref.type}/${ref.id}`;
   try {
     const res = await fetch(url, {
@@ -374,44 +524,44 @@ async function viaEmbed(ref: SpotifyRef): Promise<ResolvedSpotifyPlaylist | null
     }
 
     const list = entity.trackList ?? [];
-    const tracks: SpotifyTrackRef[] = list
-      .map((t, index) => ({
-        position: index,
-        title: (t.title ?? "").trim(),
-        artist: (t.subtitle ?? "").trim(),
-        album: null,
-        durationMs: typeof t.duration === "number" ? t.duration : null,
-        isrc: null,
-      }))
-      .filter((t) => t.title.length > 0);
-
-    if (tracks.length === 0 && entity.title) {
-      // single track entity
-      tracks.push({
-        position: 0,
-        title: entity.title.trim(),
-        artist: (entity.subtitle ?? "").trim(),
-        album: null,
-        durationMs: null,
-        isrc: null,
-      });
-    }
+    const tracks = parseEmbedEntity(entity);
 
     return {
       name: entity.name ?? entity.title ?? "Spotify playlist",
-      description: entity.subtitle ?? null,
-      coverUrl: entity.coverArt?.sources?.[0]?.url ?? null,
+      description: entity.subtitle ?? (tracks.length === 1 && list.length === 0 ? tracks[0]?.artist || null : null),
+      coverUrl: embedCover(entity),
       sourceUrl: canonicalUrl(ref),
       source: "spotify",
       via: "embed",
       // The widget's own ceiling: more tracks exist, it just never exposes them.
       truncated: list.length >= EMBED_TRACK_LIMIT,
+      truncatedReason: list.length >= EMBED_TRACK_LIMIT ? embedTruncatedReason("public") : null,
       tracks,
     };
   } catch (err) {
     log("spotify", "embed scrape error:", (err as Error).message);
     return null;
   }
+}
+
+/**
+ * Why a list read through the public embed stops at 100, and how to get the rest.
+ *  - public: nobody is connected, so the embed was the only way in;
+ *  - not-owned: the connected account neither owns nor collaborates on it, and since
+ *    February 2026 Spotify only hands such apps the track list of those;
+ *  - unreadable: Spotify sent no track list even though it should have.
+ */
+export function embedTruncatedReason(kind: "public" | "not-owned" | "unreadable", total?: number | null): string {
+  const count = total && total > EMBED_TRACK_LIMIT ? `the first ${EMBED_TRACK_LIMIT} of its ${total} tracks` : `the first ${EMBED_TRACK_LIMIT} tracks`;
+  const rest =
+    "To get the rest, copy the playlist into one of your own in Spotify (select all its tracks → Add to playlist → " +
+    "New playlist) and import that one with Connect Spotify, or use Add the rest with an Exportify CSV " +
+    "(exportify.net) of this playlist.";
+  if (kind === "not-owned") {
+    return `Spotify only lets this app read the whole track list of playlists you own or collaborate on, so only ${count} came through. ${rest}`;
+  }
+  if (kind === "unreadable") return `Spotify did not hand over this playlist's track list, so only ${count} came through. ${rest}`;
+  return `Spotify's public page only lists ${count}. ${rest}`;
 }
 
 /** A link we cannot read is the caller's problem, not a server fault: the API maps this to a 400. */
@@ -437,26 +587,32 @@ function unrecognisedInputMessage(input: string): string {
   );
 }
 
-/** Resolve a Spotify link to a track list, preferring the official API. */
-export async function resolveSpotifyPlaylist(input: string): Promise<ResolvedSpotifyPlaylist> {
+/** A pasted link (short links expanded) as a Spotify reference; SpotifyInputError when it is none. */
+export async function readSpotifyRef(input: string): Promise<SpotifyRef> {
   const text = input.trim();
-  const expanded = await expandSpotifyLink(text);
-  const ref = parseSpotifyRef(expanded);
+  const ref = parseSpotifyRef(await expandSpotifyLink(text));
   if (!ref) {
     // Log what we were handed — a rejected link is otherwise undiagnosable.
     log("spotify", `unrecognised input: ${text.slice(0, 120)}`);
     throw new SpotifyInputError(unrecognisedInputMessage(text));
   }
+  return ref;
+}
+
+/** Resolve a Spotify link to a track list, preferring the official API. */
+export async function resolveSpotifyPlaylist(input: string): Promise<ResolvedSpotifyPlaylist> {
+  const ref = await readSpotifyRef(input);
 
   const viaApi = await viaWebApi(ref);
   if (viaApi && viaApi.tracks.length > 0) return viaApi;
 
   const embed = await viaEmbed(ref);
   if (embed && embed.tracks.length > 0) {
-    if (!hasSpotifyCredentials()) {
+    if (embed.truncated) {
       log(
         "spotify",
-        "imported via public embed page (first ~100 tracks). Set SPOTIFY_CLIENT_ID/SECRET for full playlists.",
+        "read via the public embed page (first ~100 tracks). Connect Spotify (playlists you own or collaborate on) " +
+          "or an Exportify CSV gets the rest.",
       );
     }
     return embed;
@@ -568,12 +724,10 @@ export function parseCsv(text: string): SpotifyTrackRef[] {
     const album = albumIdx >= 0 ? (row[albumIdx] ?? "").trim() || null : null;
     let durationMs: number | null = null;
     if (durationIdx >= 0) {
-      const rawValue = (row[durationIdx] ?? "").trim();
-      const num = Number(rawValue.replace(/,/g, ""));
-      if (Number.isFinite(num) && num > 0) {
-        // "Duration (ms)" is already ms; "0:03:22" style is not
-        durationMs = /^\d+$/.test(rawValue) ? num : parseClockToMs(rawValue);
-      }
+      const rawValue = (row[durationIdx] ?? "").trim().replace(/,/g, "");
+      // "Duration (ms)" is already ms; "3:20" / "0:03:22" are clock times
+      const ms = /^\d+(?:\.\d+)?$/.test(rawValue) ? Math.round(Number(rawValue)) : parseClockToMs(rawValue);
+      durationMs = ms !== null && ms > 0 ? ms : null;
     }
     tracks.push({ position: tracks.length, title, artist, album, durationMs });
   }
@@ -581,11 +735,21 @@ export function parseCsv(text: string): SpotifyTrackRef[] {
 }
 
 function parseClockToMs(text: string): number | null {
-  const parts = text.split(":").map((p) => Number(p));
+  if (!/^\d+(?::\d{1,2}){1,2}(?:\.\d+)?$/.test(text.trim())) return null;
+  const parts = text.trim().split(":").map((p) => Number(p));
   if (parts.some((p) => !Number.isFinite(p))) return null;
-  if (parts.length === 2) return ((parts[0] as number) * 60 + (parts[1] as number)) * 1000;
-  if (parts.length === 3) return ((parts[0] as number) * 3600 + (parts[1] as number) * 60 + (parts[2] as number)) * 1000;
+  if (parts.length === 2) return Math.round(((parts[0] as number) * 60 + (parts[1] as number)) * 1000);
+  if (parts.length === 3) return Math.round(((parts[0] as number) * 3600 + (parts[1] as number) * 60 + (parts[2] as number)) * 1000);
   return null;
+}
+
+/** A free-form `duration`: "3:20", 200 (seconds) or 200040 (ms). No song is under 3.6 s. */
+function looseDurationMs(value: unknown): number | null {
+  const text = typeof value === "number" ? String(value) : typeof value === "string" ? value.trim() : "";
+  if (!/^\d+(?:\.\d+)?$/.test(text)) return text ? parseClockToMs(text) : null;
+  const n = Number(text);
+  if (!(n > 0)) return null;
+  return Math.round(n < 3600 ? n * 1000 : n);
 }
 
 /** JSON list of tracks: either Spotify API shapes or simple {title, artist}. */
@@ -627,12 +791,26 @@ export function parseJsonTracks(text: string): SpotifyTrackRef[] {
         ? obj.durationMs
         : typeof obj.duration_ms === "number"
           ? obj.duration_ms
-          : typeof obj.duration === "string"
-            ? parseClockToMs(obj.duration)
-            : null;
+          : looseDurationMs(obj.duration);
     tracks.push({ position: tracks.length, title: title.trim(), artist: artist.trim(), album, durationMs });
   }
   return tracks;
+}
+
+/**
+ * The artist to file a downloaded track under. Spotify credits features as extra
+ * artists *and* in the title ("Daft Punk, Julian Casablancas" / "Instant Crush
+ * (feat. Julian Casablancas)"); filing that under the joined string would split one
+ * artist across many library entries, so the primary artist is used when everyone
+ * else is already named in the title. Real collaborations keep the full credit.
+ */
+export function libraryArtist(artist: string, title: string): string {
+  const names = artist.split(/\s*,\s*/).filter(Boolean);
+  if (names.length < 2) return artist.trim();
+  // every word kept, credits included (foldText would drop the "feat. …" being looked for)
+  const words = (text: string) => plain(text).split(/[^\p{L}\p{N}]+/u).filter(Boolean).map(foldToken).join(" ");
+  const inTitle = ` ${words(title)} `;
+  return names.slice(1).every((name) => inTitle.includes(` ${words(name)} `)) ? (names[0] as string) : artist.trim();
 }
 
 /** Best-effort parser for any pasted text. */

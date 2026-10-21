@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end API smoke test for mousa.
+#
+# Sign-in is required by default: it signs in as SMOKE_EMAIL/SMOKE_PASSWORD (default
+# test@mousa.local / 1234, from `bun run seed:test`) or uses DEVICE_TOKEN — see smoke-auth.sh.
 set -uo pipefail
 BASE="${BASE:-http://localhost:8787}"
+. "$(dirname "${BASH_SOURCE[0]}")/smoke-auth.sh"
 pass=0; fail=0
 ok()   { printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad()  { printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }
@@ -60,7 +64,7 @@ CT=$(curl -s -D - -o /dev/null -I "$BASE/api/tracks/1/stream" | grep -ci 'conten
 check "HEAD returns content-length" "$([ "$CT" -ge 1 ] && echo 1 || echo 0)"
 
 echo "== SSE player events =="
-( timeout 6 curl -sN "$BASE/api/player/events" > /tmp/mousa-sse.txt ) &
+( timeout 6 curl -sN ${SMOKE_AUTH[@]+"${SMOKE_AUTH[@]}"} "$BASE/api/player/events" > /tmp/mousa-sse.txt ) &
 SSEPID=$!
 sleep 1.5
 j -X PUT "$BASE/api/player/pause" > /dev/null

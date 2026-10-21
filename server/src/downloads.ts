@@ -3,11 +3,16 @@
  *
  * Jobs are persisted so the queue survives a restart; N workers run at a time and
  * push progress into the `downloads` table, which the UI polls while anything is
- * active. A finished job inserts the track into the library and, when the job came
- * from a playlist import, links it into that playlist.
+ * active. A finished job inserts the track into the library and links it into every
+ * playlist that asked for it (`download_targets`).
+ *
+ * Nothing in here may take the process down: a job that throws — including yt-dlp
+ * being missing, which makes the spawn itself throw — is marked `error`, and the pump
+ * loop catches everything. A job that crashed the server would otherwise be reset to
+ * 'queued' at boot and crash it again on every restart.
  */
-import { MAX_PARALLEL_DOWNLOADS } from "./config.ts";
-import { db } from "./db.ts";
+import { MAX_PARALLEL_DOWNLOADS, YTDLP } from "./config.ts";
+import { db, tx } from "./db.ts";
 import { getTrackByVideoId, upsertTrack } from "./library.ts";
 import { addTracksToPlaylist } from "./playlists.ts";
 import { downloadAudio, type DownloadHandle } from "./ytdlp.ts";
@@ -16,9 +21,11 @@ import { toDownloadJob, type DownloadJob, type DownloadJobRow, type DownloadStat
 
 const POLL_INTERVAL_MS = 700;
 
-const running = new Map<number, DownloadHandle>();
+/** Running jobs; the handle is null for the instant between claiming a job and spawning. */
+const running = new Map<number, DownloadHandle | null>();
 let started = false;
-let stopped = false;
+/** Bumped by stop/start so a sleeping pump from an earlier start knows to exit. */
+let generation = 0;
 
 export interface EnqueueInput {
   videoId: string;
@@ -34,57 +41,178 @@ export interface EnqueueInput {
   userId?: string;
 }
 
-const hints = new Map<number, { hintTitle: string | null; hintArtist: string | null; hintAlbum: string | null }>();
+// ---------------------------------------------------------------- yt-dlp availability
 
-/** Add jobs to the queue, skipping ones that are already queued or in the library. */
+export interface YtdlpStatus {
+  available: boolean;
+  version: string | null;
+  /** Why it is unavailable, in words a person can act on. */
+  error: string | null;
+  checkedAt: number;
+}
+
+/** A working yt-dlp is re-probed now and then, a missing one often (so installing it is noticed). */
+const RECHECK_AVAILABLE_MS = 5 * 60_000;
+const RECHECK_MISSING_MS = 15_000;
+const PROBE_TIMEOUT_MS = 20_000;
+
+let ytdlp: YtdlpStatus | null = null;
+let probing: Promise<YtdlpStatus> | null = null;
+
+function missingMessage(err: unknown): string {
+  const code = (err as { code?: string } | null)?.code;
+  if (code === "ENOENT") {
+    return `yt-dlp was not found (${YTDLP}) — install it (pacman -S yt-dlp, or pipx install yt-dlp) or point MOUSA_YTDLP at it`;
+  }
+  if (code === "EACCES") return `yt-dlp at ${YTDLP} is not executable`;
+  return `could not start yt-dlp (${YTDLP}): ${(err as Error)?.message ?? String(err)}`;
+}
+
+/** Bun.spawn throws synchronously (ENOENT/EACCES) when the binary cannot be started. */
+function isSpawnFailure(err: unknown): boolean {
+  const syscall = (err as { syscall?: unknown } | null)?.syscall;
+  return typeof syscall === "string" && syscall.includes("spawn");
+}
+
+async function probeYtdlp(): Promise<YtdlpStatus> {
+  const checkedAt = Date.now();
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn({ cmd: [YTDLP, "--version"], stdout: "pipe", stderr: "ignore" });
+  } catch (err) {
+    return { available: false, version: null, error: missingMessage(err), checkedAt };
+  }
+  const timer = setTimeout(() => {
+    try {
+      proc.kill("SIGKILL");
+    } catch {
+      /* already gone */
+    }
+  }, PROBE_TIMEOUT_MS);
+  try {
+    const [out, code] = await Promise.all([new Response(proc.stdout as ReadableStream).text(), proc.exited]);
+    if (code !== 0) {
+      return { available: false, version: null, error: `${YTDLP} --version failed (exit ${code})`, checkedAt };
+    }
+    return { available: true, version: out.trim() || null, error: null, checkedAt };
+  } catch (err) {
+    return { available: false, version: null, error: missingMessage(err), checkedAt };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function setYtdlpStatus(next: YtdlpStatus): void {
+  if (ytdlp && ytdlp.available !== next.available) {
+    log("downloads", next.available ? `yt-dlp is available again (${next.version ?? "?"})` : `yt-dlp unavailable: ${next.error}`);
+  }
+  ytdlp = next;
+}
+
+/** Probe yt-dlp now (one probe at a time). Never throws. */
+export function checkYtdlp(): Promise<YtdlpStatus> {
+  if (probing) return probing;
+  probing = probeYtdlp()
+    .then((status) => {
+      setYtdlpStatus(status);
+      return status;
+    })
+    .finally(() => {
+      probing = null;
+    });
+  return probing;
+}
+
+/**
+ * Cached yt-dlp status. Only the very first call waits for a probe; after that a stale
+ * answer is returned immediately and refreshed in the background.
+ */
+export async function ytdlpAvailability(): Promise<YtdlpStatus> {
+  if (!ytdlp) return checkYtdlp();
+  const maxAge = ytdlp.available ? RECHECK_AVAILABLE_MS : RECHECK_MISSING_MS;
+  if (Date.now() - ytdlp.checkedAt >= maxAge) checkYtdlp().catch(() => undefined);
+  return ytdlp;
+}
+
+// ---------------------------------------------------------------- queue
+
+interface Target {
+  userId: string;
+  playlistId: number;
+  position: number | null;
+}
+
+function targetOf(item: EnqueueInput): Target | null {
+  if (!item.playlistId || !item.userId) return null;
+  return { userId: item.userId, playlistId: item.playlistId, position: item.position ?? null };
+}
+
+/** Remember that this job's track also belongs in `target`. Owner-checked, idempotent. */
+function addTarget(jobId: number, target: Target): void {
+  const owned = db
+    .query("SELECT 1 AS x FROM playlists WHERE id = ? AND user_id = ?")
+    .get(target.playlistId, target.userId);
+  if (!owned) return;
+  db.query(
+    `INSERT INTO download_targets (job_id, user_id, playlist_id, position) VALUES (?, ?, ?, ?)
+     ON CONFLICT(job_id, playlist_id) DO NOTHING`,
+  ).run(jobId, target.userId, target.playlistId, target.position);
+}
+
+/**
+ * Add jobs to the queue, skipping ones that are already queued or in the library.
+ *
+ * A video that is already queued gets one more target instead of a second job, so two
+ * playlist imports that share a song both end up with it.
+ */
 export function enqueueDownloads(items: EnqueueInput[]): DownloadJob[] {
   const jobs: DownloadJob[] = [];
   const now = Date.now();
   for (const item of items) {
     if (!item.videoId) continue;
+    const target = targetOf(item);
 
     const existing = getTrackByVideoId(item.videoId);
     if (existing) {
       // already have the audio: just link it into the target playlist
-      if (item.playlistId && item.userId) addTracksToPlaylist(item.userId, item.playlistId, [existing.id]);
+      if (target) addTracksToPlaylist(target.userId, target.playlistId, [existing.id], target.position);
       continue;
     }
 
     const pending = db
-      .query("SELECT * FROM downloads WHERE video_id = ? AND status IN ('queued','running') LIMIT 1")
+      .query("SELECT * FROM downloads WHERE video_id = ? AND status IN ('queued','running') ORDER BY id ASC LIMIT 1")
       .get(item.videoId) as DownloadJobRow | null;
     if (pending) {
-      if (item.playlistId) {
-        db.query("UPDATE downloads SET playlist_id = ?, position = ? WHERE id = ?").run(
-          item.playlistId,
-          item.position ?? null,
-          pending.id,
-        );
-      }
+      if (target) addTarget(pending.id, target);
       jobs.push(toDownloadJob(pending));
       continue;
     }
 
-    db.query(
-      `INSERT INTO downloads (video_id, title, artist, thumbnail_url, status, progress, playlist_id, position, user_id, created_at)
-       VALUES (?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?)`,
-    ).run(
-      item.videoId,
-      item.title ?? "Unknown title",
-      item.artist ?? "",
-      item.thumbnailUrl ?? null,
-      item.playlistId ?? null,
-      item.position ?? null,
-      item.userId ?? null,
-      now,
-    );
-    const id = (db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id;
-    hints.set(id, {
-      hintTitle: item.hintTitle ?? null,
-      hintArtist: item.hintArtist ?? null,
-      hintAlbum: item.hintAlbum ?? null,
+    const row = tx(() => {
+      // playlist_id/position on the row are informational (the first target); the
+      // authoritative list is download_targets
+      // the tag hints live on the row, so a queue that outlives a restart still tags its files
+      db.query(
+        `INSERT INTO downloads (video_id, title, artist, thumbnail_url, status, progress, playlist_id, position, user_id,
+                                created_at, hint_title, hint_artist, hint_album)
+         VALUES (?, ?, ?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        item.videoId,
+        item.title ?? "Unknown title",
+        item.artist ?? "",
+        item.thumbnailUrl ?? null,
+        target?.playlistId ?? null,
+        target?.position ?? null,
+        item.userId ?? null,
+        now,
+        item.hintTitle ?? null,
+        item.hintArtist ?? null,
+        item.hintAlbum ?? null,
+      );
+      const id = (db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id;
+      if (target) addTarget(id, target);
+      return db.query("SELECT * FROM downloads WHERE id = ?").get(id) as DownloadJobRow;
     });
-    const row = db.query("SELECT * FROM downloads WHERE id = ?").get(id) as DownloadJobRow;
     jobs.push(toDownloadJob(row));
   }
   return jobs;
@@ -135,39 +263,65 @@ function nextQueued(): DownloadJobRow | null {
   return db.query("SELECT * FROM downloads WHERE status = 'queued' ORDER BY id ASC LIMIT 1").get() as DownloadJobRow | null;
 }
 
+/**
+ * Every playlist the finished track belongs in. Read after the download, so targets
+ * added while it ran (and owners changed by an account link) are included. Jobs queued
+ * before download_targets existed carry their single target on the row itself.
+ */
+function jobTargets(id: number): Target[] {
+  const rows = db
+    .query("SELECT user_id, playlist_id, position FROM download_targets WHERE job_id = ? ORDER BY rowid ASC")
+    .all(id) as { user_id: string; playlist_id: number; position: number | null }[];
+  const targets: Target[] = rows.map((r) => ({ userId: r.user_id, playlistId: r.playlist_id, position: r.position }));
+  const legacy = db.query("SELECT user_id, playlist_id, position FROM downloads WHERE id = ?").get(id) as
+    | { user_id: string | null; playlist_id: number | null; position: number | null }
+    | null;
+  if (legacy?.playlist_id && legacy.user_id && !targets.some((t) => t.playlistId === legacy.playlist_id)) {
+    targets.push({ userId: legacy.user_id, playlistId: legacy.playlist_id, position: legacy.position });
+  }
+  return targets;
+}
+
 async function runJob(row: DownloadJobRow): Promise<void> {
   const id = row.id;
-  const hint = hints.get(id);
   let lastUpdate = 0;
   let latestTitle = row.title;
   let latestArtist = row.artist;
-
-  db.query("UPDATE downloads SET status = 'running', started_at = ?, progress = 0 WHERE id = ?").run(Date.now(), id);
-
-  const handle = downloadAudio({
-    videoId: row.video_id,
-    hintTitle: hint?.hintTitle ?? null,
-    hintArtist: hint?.hintArtist ?? null,
-    hintAlbum: hint?.hintAlbum ?? null,
-    onProgress: (update) => {
-      const now = Date.now();
-      if (now - lastUpdate < 400 && update.progress < 1) return;
-      lastUpdate = now;
-      db.query("UPDATE downloads SET progress = ?, speed = ?, eta = ? WHERE id = ?").run(
-        update.progress,
-        update.speed,
-        update.eta,
-        id,
-      );
-    },
-    onTitle: (title, artist) => {
-      latestTitle = title;
-      latestArtist = artist;
-    },
-  });
-  running.set(id, handle);
+  running.set(id, null);
 
   try {
+    db.query("UPDATE downloads SET status = 'running', started_at = ?, progress = 0, error = NULL WHERE id = ?").run(
+      Date.now(),
+      id,
+    );
+
+    const handle = downloadAudio({
+      videoId: row.video_id,
+      hintTitle: row.hint_title ?? null,
+      hintArtist: row.hint_artist ?? null,
+      hintAlbum: row.hint_album ?? null,
+      onProgress: (update) => {
+        const now = Date.now();
+        if (now - lastUpdate < 400 && update.progress < 1) return;
+        lastUpdate = now;
+        try {
+          db.query("UPDATE downloads SET progress = ?, speed = ?, eta = ? WHERE id = ?").run(
+            update.progress,
+            update.speed,
+            update.eta,
+            id,
+          );
+        } catch {
+          /* progress is cosmetic; a busy database must not fail the download */
+        }
+      },
+      onTitle: (title, artist) => {
+        latestTitle = title;
+        latestArtist = artist;
+      },
+    });
+    running.set(id, handle);
+
     const result = await handle.result;
     const track = upsertTrack({
       videoId: result.meta.videoId,
@@ -185,26 +339,55 @@ async function runJob(row: DownloadJobRow): Promise<void> {
       channel: result.meta.channel,
       source: "youtube",
     });
-    if (row.playlist_id && row.user_id) {
-      addTracksToPlaylist(row.user_id, row.playlist_id, [track.id], row.position ?? null);
+    for (const target of jobTargets(id)) {
+      try {
+        addTracksToPlaylist(target.userId, target.playlistId, [track.id], target.position);
+      } catch (err) {
+        // the track is in the library either way; one bad target must not fail the job
+        log("downloads", `could not add ${row.video_id} to playlist ${target.playlistId}: ${(err as Error).message}`);
+      }
     }
     db.query(
-      "UPDATE downloads SET status = 'done', progress = 1, title = ?, artist = ?, speed = NULL, eta = NULL, track_id = ?, finished_at = ? WHERE id = ?",
+      "UPDATE downloads SET status = 'done', progress = 1, title = ?, artist = ?, speed = NULL, eta = NULL, error = NULL, track_id = ?, finished_at = ? WHERE id = ?",
     ).run(latestTitle, latestArtist, track.id, Date.now(), id);
     log("downloads", `done: ${latestArtist} - ${latestTitle}`);
   } catch (err) {
-    const message = (err as Error).message || "download failed";
+    let message: string;
+    if (isSpawnFailure(err)) {
+      message = missingMessage(err);
+      // hold the rest of the queue until yt-dlp is back instead of failing every job
+      setYtdlpStatus({ available: false, version: null, error: message, checkedAt: Date.now() });
+    } else {
+      message = (err as Error)?.message || String(err) || "download failed";
+    }
     const canceled = message === "canceled";
-    db.query("UPDATE downloads SET status = ?, error = ?, speed = NULL, eta = NULL, finished_at = ? WHERE id = ?").run(
-      canceled ? "canceled" : "error",
-      canceled ? null : message.slice(0, 500),
-      Date.now(),
-      id,
-    );
+    try {
+      db.query("UPDATE downloads SET status = ?, error = ?, speed = NULL, eta = NULL, finished_at = ? WHERE id = ?").run(
+        canceled ? "canceled" : "error",
+        canceled ? null : message.slice(0, 500),
+        Date.now(),
+        id,
+      );
+    } catch (dbErr) {
+      log("downloads", `could not record the failure of job ${id}: ${(dbErr as Error).message}`);
+    }
     if (!canceled) log("downloads", `failed ${row.video_id}: ${message}`);
   } finally {
     running.delete(id);
-    hints.delete(id);
+  }
+}
+
+/** Start as many queued jobs as there are free workers. */
+function fillWorkers(): void {
+  const tried = new Set<number>();
+  // re-checked per job: a spawn failure below flips it, and the rest should wait
+  while (running.size < MAX_PARALLEL_DOWNLOADS && ytdlp?.available !== false) {
+    const row = nextQueued();
+    // a row we already started but could not move out of 'queued' (database trouble):
+    // stop here rather than spin on it
+    if (!row || tried.has(row.id) || running.has(row.id)) break;
+    tried.add(row.id);
+    runJob(row).catch((err) => log("downloads", `job ${row.id} crashed: ${(err as Error)?.stack ?? err}`));
   }
 }
 
@@ -212,26 +395,34 @@ async function runJob(row: DownloadJobRow): Promise<void> {
 export function startDownloader(): void {
   if (started) return;
   started = true;
+  const mine = ++generation;
   // Jobs left 'running' by a crash go back to the queue.
-  db.query("UPDATE downloads SET status = 'queued', progress = 0 WHERE status = 'running'").run();
+  try {
+    db.query("UPDATE downloads SET status = 'queued', progress = 0 WHERE status = 'running'").run();
+  } catch (err) {
+    log("downloads", `could not requeue interrupted jobs: ${(err as Error).message}`);
+  }
 
   const loop = async () => {
-    while (!stopped) {
-      while (running.size < MAX_PARALLEL_DOWNLOADS) {
-        const row = nextQueued();
-        if (!row) break;
-        void runJob(row);
+    while (generation === mine) {
+      try {
+        // queued jobs wait while yt-dlp is missing, and start once it is installed
+        const status = await ytdlpAvailability();
+        if (status.available) fillWorkers();
+      } catch (err) {
+        log("downloads", `queue pump error: ${(err as Error)?.stack ?? err}`);
       }
       await Bun.sleep(POLL_INTERVAL_MS);
     }
   };
-  void loop();
+  loop().catch((err) => log("downloads", `queue pump stopped: ${(err as Error)?.stack ?? err}`));
   log("downloads", `worker started (max ${MAX_PARALLEL_DOWNLOADS} parallel)`);
 }
 
 export function stopDownloader(): void {
-  stopped = true;
-  for (const handle of running.values()) handle.cancel();
+  generation++;
+  started = false;
+  for (const handle of running.values()) handle?.cancel();
 }
 
 /** Download exactly one video and wait for it: used by the API's sync path. */

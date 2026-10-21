@@ -7,9 +7,9 @@
  * server owns the ordering, the queue and the position clock.
  */
 import { existsSync } from "node:fs";
-import { db } from "./db.ts";
+import { db, tx } from "./db.ts";
 import { getTracksByIds, recordPlay } from "./library.ts";
-import { log } from "./util.ts";
+import { fail, log } from "./util.ts";
 import type { ExportTrack } from "./db.ts";
 import type { PlayerState, QueueItem, RepeatMode } from "./types.ts";
 
@@ -31,24 +31,42 @@ interface PlayerRow {
   updated_at: number;
 }
 
+/** The columns the clock needs; the ticker reads only these for every playing account. */
+type ClockRow = Pick<PlayerRow, "user_id" | "track_id" | "is_playing" | "position_ms" | "anchor_at">;
+
 const TICK_MS = 1000;
+/** The ticker fires once a second, so a track this close to its end counts as finished. */
+const END_SLACK_MS = 250;
+/** A playing account with no other frame for this long gets a position heartbeat. */
+const HEARTBEAT_MS = 5000;
+/**
+ * Longest queue an account can hold. Every state frame carries the whole queue, so this is
+ * a sanity bound, not a feature: "play all" on a bigger list keeps the window around the
+ * chosen track, and adding to a full queue is refused.
+ */
+export const MAX_QUEUE = 10_000;
+/** Ids per library lookup, well under SQLite's bound-variable limit. */
+const LOOKUP_CHUNK = 500;
+
+function selectRow(userId: string): PlayerRow | null {
+  return db.query("SELECT * FROM player_states WHERE user_id = ?").get(userId) as PlayerRow | null;
+}
 
 function ensureRow(userId: string): PlayerRow {
-  let snapshot = db.query("SELECT * FROM player_states WHERE user_id = ?").get(userId) as PlayerRow | null;
+  let snapshot = selectRow(userId);
   if (!snapshot) {
     db.query(
       `INSERT INTO player_states (user_id, is_playing, position_ms, anchor_at, volume, muted, shuffle, repeat,
                                   queue_json, queue_index, shuffle_json, session_id, updated_at)
        VALUES (?, 0, 0, ?, 0.8, 0, 0, 'off', '[]', 0, '[]', ?, ?)`,
     ).run(userId, Date.now(), crypto.randomUUID(), Date.now());
-    snapshot = db.query("SELECT * FROM player_states WHERE user_id = ?").get(userId) as PlayerRow;
+    snapshot = selectRow(userId) as PlayerRow;
   }
   return snapshot;
 }
 
 function row(userId: string): PlayerRow {
-  const existing = db.query("SELECT * FROM player_states WHERE user_id = ?").get(userId) as PlayerRow | null;
-  return existing ?? ensureRow(userId);
+  return capStoredQueue(ensureRow(userId));
 }
 
 function parseQueue(json: string): number[] {
@@ -61,8 +79,40 @@ function parseQueue(json: string): number[] {
   }
 }
 
-function queueIds(userId: string): number[] {
-  return parseQueue(row(userId).queue_json);
+/** The `MAX_QUEUE` entries around `index`, and where `index` lands inside them. */
+function windowAround(ids: number[], index: number): { ids: number[]; index: number } {
+  if (ids.length <= MAX_QUEUE) return { ids, index };
+  const from = Math.max(0, Math.min(index, ids.length - MAX_QUEUE));
+  return { ids: ids.slice(from, from + MAX_QUEUE), index: Math.max(0, index - from) };
+}
+
+/**
+ * Older builds stored queues of any length, and a 260k-track one made every state read
+ * fail (and the ticker with it). Trim such a row once, to the window around the current item.
+ */
+function capStoredQueue(snapshot: PlayerRow): PlayerRow {
+  // a JSON array of N numbers is at least 2N+1 characters, so short ones cannot be over
+  if (snapshot.queue_json.length <= 2 * MAX_QUEUE + 2) return snapshot;
+  const ids = parseQueue(snapshot.queue_json);
+  if (ids.length <= MAX_QUEUE) return snapshot;
+  const kept = windowAround(ids, snapshot.queue_index);
+  const order = snapshot.shuffle ? buildShuffleOrder(kept.ids.length, kept.index, snapshot.session_id) : [];
+  db.query(
+    `UPDATE player_states SET queue_json = ?, queue_index = ?, shuffle_json = ?, updated_at = MAX(?, updated_at + 1)
+      WHERE user_id = ?`,
+  ).run(JSON.stringify(kept.ids), kept.index, JSON.stringify(order), Date.now(), snapshot.user_id);
+  log("player", `trimmed the queue of ${snapshot.user_id} from ${ids.length} to ${kept.ids.length} tracks`);
+  return selectRow(snapshot.user_id) as PlayerRow;
+}
+
+/** Library rows for a set of ids, chunked so a long queue never overflows one query. */
+function lookupTracks(ids: number[]): Map<number, ExportTrack> {
+  const unique = [...new Set(ids)];
+  const byId = new Map<number, ExportTrack>();
+  for (let i = 0; i < unique.length; i += LOOKUP_CHUNK) {
+    for (const track of getTracksByIds(unique.slice(i, i + LOOKUP_CHUNK))) byId.set(track.id, track);
+  }
+  return byId;
 }
 
 /** Stable per-session shuffle order: same permutation until the session changes. */
@@ -76,26 +126,41 @@ function hash(str: string): number {
 }
 
 function buildShuffleOrder(length: number, currentIndex: number, sessionId: string): number[] {
-  const rest = Array.from({ length }, (_, i) => i).filter((i) => i !== currentIndex);
-  rest.sort((a, b) => hash(`${sessionId}:${a}`) - hash(`${sessionId}:${b}`));
+  const rest = Array.from({ length }, (_, i) => i)
+    .filter((i) => i !== currentIndex)
+    .map((i) => ({ i, key: hash(`${sessionId}:${i}`) }))
+    .sort((a, b) => a.key - b.key || a.i - b.i)
+    .map(({ i }) => i);
   return currentIndex >= 0 && currentIndex < length ? [currentIndex, ...rest] : rest;
 }
 
-function playOrder(snapshot: PlayerRow): number[] {
-  const length = parseQueue(snapshot.queue_json).length;
-  if (!snapshot.shuffle || length === 0) return Array.from({ length }, (_, i) => i);
-  let perm = parseQueue(snapshot.shuffle_json);
-  if (perm.length !== length) {
-    perm = buildShuffleOrder(length, snapshot.queue_index, snapshot.session_id);
-    db.query("UPDATE player_states SET shuffle_json = ? WHERE user_id = ?").run(
-      JSON.stringify(perm),
-      snapshot.user_id,
-    );
+function isPermutation(order: number[], length: number): boolean {
+  if (order.length !== length) return false;
+  const seen = new Uint8Array(length);
+  for (const i of order) {
+    if (!Number.isInteger(i) || i < 0 || i >= length || seen[i]) return false;
+    seen[i] = 1;
   }
-  return perm;
+  return true;
 }
 
-function durationOf(snapshot: PlayerRow): number {
+/**
+ * Queue indices in the order they play: the queue itself, or the stored shuffle permutation.
+ *
+ * Every queue edit keeps the permutation in step, so it is only rebuilt here for a row an
+ * older build left inconsistent. Rebuilding on every mismatch is what used to make "play
+ * next" not play next and replay tracks that had already played.
+ */
+function playOrder(snapshot: PlayerRow, length = parseQueue(snapshot.queue_json).length): number[] {
+  if (!snapshot.shuffle || length === 0) return Array.from({ length }, (_, i) => i);
+  const perm = parseQueue(snapshot.shuffle_json);
+  if (isPermutation(perm, length)) return perm;
+  const rebuilt = buildShuffleOrder(length, snapshot.queue_index, snapshot.session_id);
+  db.query("UPDATE player_states SET shuffle_json = ? WHERE user_id = ?").run(JSON.stringify(rebuilt), snapshot.user_id);
+  return rebuilt;
+}
+
+function durationOf(snapshot: Pick<PlayerRow, "track_id">): number {
   if (!snapshot.track_id) return 0;
   const t = db.query("SELECT duration_ms FROM tracks WHERE id = ?").get(snapshot.track_id) as
     | { duration_ms: number }
@@ -103,12 +168,14 @@ function durationOf(snapshot: PlayerRow): number {
   return t?.duration_ms ?? 0;
 }
 
-function currentPosition(snapshot: PlayerRow, at = Date.now()): number {
-  const duration = durationOf(snapshot);
+function positionAt(snapshot: ClockRow, duration: number, at: number): number {
   if (!snapshot.is_playing) return Math.min(snapshot.position_ms, duration || snapshot.position_ms);
-  const elapsed = Math.max(0, at - snapshot.anchor_at);
-  const pos = snapshot.position_ms + elapsed;
+  const pos = snapshot.position_ms + Math.max(0, at - snapshot.anchor_at);
   return Math.min(duration || pos, pos);
+}
+
+function currentPosition(snapshot: PlayerRow, at = Date.now()): number {
+  return positionAt(snapshot, durationOf(snapshot), at);
 }
 
 // ---------------------------------------------------------------- listeners
@@ -116,7 +183,13 @@ function currentPosition(snapshot: PlayerRow, at = Date.now()): number {
 type Listener = (state: PlayerState) => void;
 /** One set of subscribers per account. */
 const listeners = new Map<string, Set<Listener>>();
+/** When each account last had a frame fanned out, so the heartbeat only fills silences. */
+const lastFrameAt = new Map<string, number>();
 
+/**
+ * Add a subscriber. The returned function is idempotent: an SSE stream can be torn down by
+ * both its abort signal and its cancel hook, and a reconnect may land between the two.
+ */
 export function subscribe(userId: string, listener: Listener): () => void {
   let set = listeners.get(userId);
   if (!set) {
@@ -126,13 +199,14 @@ export function subscribe(userId: string, listener: Listener): () => void {
   const bucket = set;
   bucket.add(listener);
   return () => {
-    bucket.delete(listener);
-    if (bucket.size === 0) listeners.delete(userId);
+    if (!bucket.delete(listener)) return;
+    // only drop the map entry if it is still this bucket, never a newer one
+    if (bucket.size === 0 && listeners.get(userId) === bucket) listeners.delete(userId);
   };
 }
 
-export function broadcast(userId: string): PlayerState {
-  const state = getState(userId);
+function fanOut(userId: string, state: PlayerState): void {
+  lastFrameAt.set(userId, Date.now());
   for (const listener of listeners.get(userId) ?? []) {
     try {
       listener(state);
@@ -140,6 +214,26 @@ export function broadcast(userId: string): PlayerState {
       /* a broken client must not break the others */
     }
   }
+}
+
+export function broadcast(userId: string): PlayerState {
+  const state = getState(userId);
+  fanOut(userId, state);
+  return state;
+}
+
+/**
+ * Run one mutation atomically, then fan the result out.
+ *
+ * A failure part-way rolls back instead of persisting half a transition (an error after
+ * `is_playing` was set used to leave a row every later tick crashed on). A mutation that
+ * changed nothing leaves `updated_at` alone and is answered without a broadcast.
+ */
+function commit(userId: string, mutate: () => void): PlayerState {
+  const before = selectRow(userId)?.updated_at ?? -1;
+  tx(mutate);
+  const state = getState(userId);
+  if (state.updatedAt !== before) fanOut(userId, state);
   return state;
 }
 
@@ -147,21 +241,28 @@ export function broadcast(userId: string): PlayerState {
 
 export function getState(userId: string): PlayerState {
   const snapshot = row(userId);
+  // one clock reading: while playing, positionMs is the position at this instant and
+  // positionUpdatedAt is this instant, so clients extrapolate from a consistent pair
+  const now = Date.now();
   const ids = parseQueue(snapshot.queue_json);
-  const tracks = getTracksByIds(ids);
-  const byId = new Map(tracks.map((t) => [t.id, t]));
-  const queue: QueueItem[] = ids
-    .map((id, index) => ({ index, track: byId.get(id) as ExportTrack }))
-    .filter((item) => !!item.track);
-  const current = snapshot.track_id
-    ? (byId.get(snapshot.track_id) ?? getTracksByIds([snapshot.track_id])[0] ?? null)
-    : null;
+  const byId = lookupTracks(snapshot.track_id ? [...ids, snapshot.track_id] : ids);
+  const queue: QueueItem[] = [];
+  ids.forEach((id, index) => {
+    const track = byId.get(id);
+    if (track) queue.push({ index, track });
+  });
+  const current = snapshot.track_id ? (byId.get(snapshot.track_id) ?? null) : null;
+  const isPlaying = snapshot.is_playing === 1 && !!current;
   const durationMs = current?.durationMs ?? 0;
+  // entries whose track left the library are not in `queue`, so they are not in the order either
+  const order = playOrder(snapshot, ids.length).filter((index) => byId.has(ids[index] as number));
   return {
     track: current,
-    isPlaying: snapshot.is_playing === 1 && !!current,
-    positionMs: currentPosition(snapshot),
-    positionUpdatedAt: snapshot.is_playing ? Date.now() : snapshot.anchor_at,
+    isPlaying,
+    positionMs: isPlaying
+      ? positionAt(snapshot, durationMs, now)
+      : Math.min(snapshot.position_ms, durationMs || snapshot.position_ms),
+    positionUpdatedAt: isPlaying ? now : snapshot.anchor_at,
     durationMs,
     volume: snapshot.volume,
     muted: snapshot.muted === 1,
@@ -170,99 +271,193 @@ export function getState(userId: string): PlayerState {
     context: snapshot.context,
     queue,
     queueIndex: snapshot.queue_index,
+    playOrder: order,
+    // -1 with nothing loaded, so "Up Next" (everything after it) is the whole order
+    playOrderIndex: current ? order.indexOf(snapshot.queue_index) : -1,
     updatedAt: snapshot.updated_at,
     sessionId: snapshot.session_id,
   };
 }
 
+type RowUpdate = Partial<{
+  track_id: number | null;
+  is_playing: number;
+  position_ms: number;
+  anchor_at: number;
+  volume: number;
+  muted: number;
+  shuffle: number;
+  repeat: RepeatMode;
+  context: string | null;
+  queue_json: string;
+  queue_index: number;
+  shuffle_json: string;
+  session_id: string;
+}>;
+
 /**
  * Update one account's player state.
  *
  * The row is created first if it does not exist: an UPDATE against a missing row affects
- * zero rows and the write would vanish, leaving the account on the defaults.
+ * zero rows and the write would vanish, leaving the account on the defaults. Fields that
+ * already hold the new value are skipped, so `updated_at` only moves on a real change, and
+ * it never goes backwards (a wall-clock step back must not make clients drop fresh frames).
  */
-function write(
-  userId: string,
-  update: Partial<{
-    track_id: number | null;
-    is_playing: number;
-    position_ms: number;
-    anchor_at: number;
-    volume: number;
-    muted: number;
-    shuffle: number;
-    repeat: RepeatMode;
-    context: string | null;
-    queue_json: string;
-    queue_index: number;
-    shuffle_json: string;
-    session_id: string;
-  }>,
-): PlayerRow {
-  ensureRow(userId);
-  const fields = Object.keys(update);
-  if (fields.length === 0) return row(userId);
-  const assignments = fields.map((f) => `${f} = ?`).join(", ");
-  const values = fields.map((f) => (update as Record<string, number | string | null>)[f] as number | string | null);
-  db.query(`UPDATE player_states SET ${assignments}, updated_at = ? WHERE user_id = ?`).run(
-    ...values,
+function write(userId: string, update: RowUpdate): PlayerRow {
+  const before = row(userId) as unknown as Record<string, unknown>;
+  const changed = Object.entries(update).filter(([field, value]) => value !== undefined && before[field] !== value);
+  if (changed.length === 0) return before as unknown as PlayerRow;
+  const assignments = changed.map(([field]) => `${field} = ?`).join(", ");
+  db.query(`UPDATE player_states SET ${assignments}, updated_at = MAX(?, updated_at + 1) WHERE user_id = ?`).run(
+    ...changed.map(([, value]) => value as number | string | null),
     Date.now(),
     userId,
   );
-  return row(userId);
+  return selectRow(userId) as PlayerRow;
 }
 
-/** Point the player at a queue index, load the track and start playback. */
-function activate(userId: string, index: number, keepPlaying = true): boolean {
-  const ids = queueIds(userId);
-  if (ids.length === 0) return false;
-  let target = index;
+/** The library row for a queue entry, if its audio is actually on disk. */
+function playable(trackId: number | undefined): ExportTrack | null {
+  if (trackId === undefined) return null;
+  const track = getTracksByIds([trackId])[0];
+  if (track && existsSync(track.filePath)) return track;
+  log("player", `missing file for track ${trackId}, skipping`);
+  return null;
+}
 
-  // skip entries whose audio vanished from disk
-  for (let attempts = 0; attempts < ids.length; attempts++) {
-    if (target < 0 || target >= ids.length) break;
-    const track = getTracksByIds([ids[target] as number])[0];
-    if (track && existsSync(track.filePath)) {
-      const snapshot = row(userId);
-      write(userId, {
-        track_id: track.id,
-        queue_index: target,
-        position_ms: 0,
-        anchor_at: Date.now(),
-        is_playing: keepPlaying ? 1 : 0,
-        shuffle_json: snapshot.shuffle_json,
-      });
-      recordPlay(userId, track.id);
-      return true;
+/**
+ * Walk the play order from position `start` in direction `step` and load the first entry
+ * that can play, at position 0. `wrap` lets the walk go round the end of the order (repeat
+ * all); without it the walk stops at the edge. Returns false, loading nothing, when no
+ * entry qualifies.
+ */
+function activateFrom(
+  userId: string,
+  start: number,
+  { step = 1, wrap = false, keepPlaying = true }: { step?: 1 | -1; wrap?: boolean; keepPlaying?: boolean } = {},
+): boolean {
+  const snapshot = row(userId);
+  const ids = parseQueue(snapshot.queue_json);
+  const order = playOrder(snapshot, ids.length);
+  const n = order.length;
+  for (let k = 0; k < n; k++) {
+    let pos = start + k * step;
+    if (pos < 0 || pos >= n) {
+      if (!wrap) break;
+      pos = ((pos % n) + n) % n;
     }
-    log("player", `missing file for track ${ids[target]}, skipping`);
-    target++;
+    const index = order[pos] as number;
+    const track = playable(ids[index]);
+    if (!track) continue;
+    write(userId, {
+      track_id: track.id,
+      queue_index: index,
+      position_ms: 0,
+      anchor_at: Date.now(),
+      is_playing: keepPlaying ? 1 : 0,
+    });
+    recordPlay(userId, track.id);
+    return true;
   }
   return false;
 }
 
+/**
+ * Nothing (more) can play: keep the queue but unload the track, so no client keeps showing
+ * or playing the old one. The queue points at the top of the play order, which is where
+ * pressing play starts again.
+ */
+function stop(userId: string): void {
+  const snapshot = row(userId);
+  const order = playOrder(snapshot);
+  write(userId, { track_id: null, is_playing: 0, position_ms: 0, anchor_at: Date.now(), queue_index: order[0] ?? 0 });
+}
+
+/** The queue ran out with repeat off: hold the last track at its end. */
+function holdAtEnd(userId: string): void {
+  const snapshot = row(userId);
+  write(userId, { is_playing: 0, position_ms: durationOf(snapshot), anchor_at: Date.now() });
+}
+
+function orderPosition(snapshot: PlayerRow): number {
+  return playOrder(snapshot).indexOf(snapshot.queue_index);
+}
+
+/**
+ * The current item reached its end on its own. The ticker and PUT /finished both come
+ * through here, so the server clock noticing the end and a client reporting it apply the
+ * same rules: repeat one restarts the item, repeat all advances and wraps, repeat off
+ * advances or stops at the end of the queue. `resume` is a play pressed on a finished track,
+ * which goes round to the top of the play order instead of stopping.
+ */
+function finishCurrent(userId: string, resume = false): void {
+  const snapshot = row(userId);
+  if (snapshot.repeat === "one") {
+    write(userId, { position_ms: 0, anchor_at: Date.now(), is_playing: 1 });
+    return;
+  }
+  const wrap = snapshot.repeat === "all" || resume;
+  if (activateFrom(userId, orderPosition(snapshot) + 1, { wrap })) return;
+  if (wrap) stop(userId);
+  else holdAtEnd(userId);
+}
+
 /** Replace the queue and start playing. */
 function playTracks(userId: string, trackIds: number[], context: string | null, startIndex = 0): void {
-  ensureRow(userId);
-  const ids = trackIds.filter((id) => Number.isFinite(id));
-  const sessionId = crypto.randomUUID();
-  const shuffleEnabled = row(userId).shuffle === 1;
-  const start = Math.max(0, Math.min(startIndex, Math.max(0, ids.length - 1)));
-  db.query(
-    `UPDATE player_states
-        SET queue_json = ?, queue_index = ?, context = ?, session_id = ?, shuffle_json = '[]', updated_at = ?
-      WHERE user_id = ?`,
-  ).run(JSON.stringify(ids), start, context, sessionId, Date.now(), userId);
+  const requested = trackIds.filter((id) => Number.isFinite(id));
+  const slice = windowAround(requested, Math.max(0, Math.min(startIndex, requested.length - 1)));
+  // Only ids the library knows go in: an unknown one is not in `queue` and would leave a
+  // hole in its indices. The start moves to the first kept entry at or after the chosen one.
+  const known = lookupTracks(slice.ids);
+  const ids: number[] = [];
+  let start = -1;
+  slice.ids.forEach((id, i) => {
+    if (!known.has(id)) return;
+    if (start < 0 && i >= slice.index) start = ids.length;
+    ids.push(id);
+  });
+  if (start < 0) start = Math.max(0, ids.length - 1);
 
-  if (shuffleEnabled && ids.length > 0) {
-    const order = buildShuffleOrder(ids.length, start, sessionId);
-    db.query("UPDATE player_states SET shuffle_json = ? WHERE user_id = ?").run(JSON.stringify(order), userId);
-  }
+  const snapshot = row(userId);
+  const sessionId = crypto.randomUUID();
+  const order = snapshot.shuffle && ids.length > 0 ? buildShuffleOrder(ids.length, start, sessionId) : [];
+  write(userId, {
+    queue_json: JSON.stringify(ids),
+    queue_index: ids.length > 0 ? start : 0,
+    context,
+    session_id: sessionId,
+    shuffle_json: JSON.stringify(order),
+  });
   if (ids.length === 0) {
     write(userId, { track_id: null, is_playing: 0, position_ms: 0, anchor_at: Date.now() });
     return;
   }
-  activate(userId, start, true);
+  // the chosen track heads a fresh shuffle order; unshuffled it sits at its own index
+  if (!activateFrom(userId, snapshot.shuffle ? 0 : start, { wrap: snapshot.repeat === "all" })) stop(userId);
+}
+
+/** Play with no new context: resume, or start over when there is nothing left to resume. */
+function resume(userId: string): void {
+  const snapshot = row(userId);
+  const ids = parseQueue(snapshot.queue_json);
+  if (ids.length === 0) return;
+  const current = snapshot.track_id ? getTracksByIds([snapshot.track_id])[0] : undefined;
+  if (!current) {
+    // nothing loaded (or the loaded track left the library): start where the queue points
+    if (!activateFrom(userId, Math.max(0, orderPosition(snapshot)), { wrap: true })) stop(userId);
+    return;
+  }
+  // Already playing: a second client pressing play must not re-anchor the clock, which
+  // used to throw away the elapsed time and rewind everyone to the last anchor.
+  if (snapshot.is_playing) return;
+  const duration = current.durationMs;
+  if (duration > 0 && snapshot.position_ms >= duration - END_SLACK_MS) {
+    // Paused on the very end, usually because the queue ran out with repeat off. Resuming
+    // there would play nothing and stop again on the next tick; play means "go again".
+    finishCurrent(userId, true);
+    return;
+  }
+  write(userId, { is_playing: 1, anchor_at: Date.now() });
 }
 
 export interface PlayOptions {
@@ -273,145 +468,194 @@ export interface PlayOptions {
 }
 
 export function play(userId: string, options: PlayOptions = {}): PlayerState {
-  if (options.trackIds && options.trackIds.length > 0) {
-    playTracks(userId, options.trackIds, options.context ?? null, options.startIndex ?? 0);
-    return broadcast(userId);
-  }
-  if (options.trackId !== undefined) {
-    playTracks(userId, [options.trackId], options.context ?? null, options.startIndex ?? 0);
-    return broadcast(userId);
-  }
-  // resume
+  return commit(userId, () => {
+    if (options.trackIds && options.trackIds.length > 0) {
+      playTracks(userId, options.trackIds, options.context ?? null, options.startIndex ?? 0);
+    } else if (options.trackId !== undefined) {
+      playTracks(userId, [options.trackId], options.context ?? null, 0);
+    } else {
+      resume(userId);
+    }
+  });
+}
+
+function pauseNow(userId: string): void {
   const snapshot = row(userId);
-  if (!snapshot.track_id && queueIds(userId).length > 0) {
-    activate(userId, 0, true);
-    return broadcast(userId);
-  }
-  write(userId, { is_playing: 1, anchor_at: Date.now() });
-  return broadcast(userId);
+  if (!snapshot.is_playing) return;
+  const now = Date.now();
+  write(userId, { is_playing: 0, position_ms: currentPosition(snapshot, now), anchor_at: now });
 }
 
 export function pause(userId: string): PlayerState {
-  const snapshot = row(userId);
-  write(userId, { is_playing: 0, position_ms: currentPosition(snapshot), anchor_at: Date.now() });
-  return broadcast(userId);
+  return commit(userId, () => pauseNow(userId));
 }
 
 export function toggle(userId: string): PlayerState {
   return row(userId).is_playing === 1 ? pause(userId) : play(userId);
 }
 
-export function seek(userId: string, positionMs: number): PlayerState {
+function seekTo(userId: string, positionMs: number): void {
   const snapshot = row(userId);
+  if (!snapshot.track_id) return;
   const duration = durationOf(snapshot);
   const clamped = Math.max(0, Math.min(Math.trunc(positionMs), duration || Number.MAX_SAFE_INTEGER));
   write(userId, { position_ms: clamped, anchor_at: Date.now() });
-  return broadcast(userId);
 }
 
-/** Advance through the play order. `manual` ignores repeat-one. */
+export function seek(userId: string, positionMs: number): PlayerState {
+  return commit(userId, () => seekTo(userId, positionMs));
+}
+
+/** Advance through the play order. `manual` (a skip) ignores repeat-one; false is a natural end. */
 export function next(userId: string, manual = true): PlayerState {
-  const snapshot = row(userId);
-  const ids = parseQueue(snapshot.queue_json);
-  if (ids.length === 0) return broadcast(userId);
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    if (parseQueue(snapshot.queue_json).length === 0) return;
+    if (!manual) {
+      finishCurrent(userId);
+      return;
+    }
+    const pos = orderPosition(snapshot);
+    // with nothing loaded, the queue already points at the next thing to play
+    const from = snapshot.track_id ? pos + 1 : Math.max(0, pos);
+    const wrap = snapshot.repeat === "all";
+    if (activateFrom(userId, from, { wrap })) return;
+    if (wrap || !snapshot.track_id) stop(userId);
+    else holdAtEnd(userId);
+  });
+}
 
-  if (!manual && snapshot.repeat === "one") {
-    write(userId, { position_ms: 0, anchor_at: Date.now() });
-    return broadcast(userId);
-  }
-
-  const order = playOrder(snapshot);
-  const nextPos = order.indexOf(snapshot.queue_index) + 1;
-
-  if (nextPos < order.length) {
-    activate(userId, order[nextPos] as number, true);
-    return broadcast(userId);
-  }
-  if (snapshot.repeat === "all") {
-    activate(userId, order[0] as number, true);
-    return broadcast(userId);
-  }
-  // end of queue
-  const duration = durationOf(snapshot);
-  write(userId, { is_playing: 0, position_ms: duration, anchor_at: Date.now() });
-  return broadcast(userId);
+/**
+ * A client says the current track ended naturally (PUT /api/player/finished).
+ *
+ * Idempotent: a report about an item that is no longer current — the ticker, or another
+ * client, already moved on — changes nothing. Reports while paused are ignored for the same
+ * reason (the end was already applied, or someone paused meanwhile).
+ */
+export function finished(userId: string, trackId: number, queueIndex: number): PlayerState {
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    if (snapshot.track_id !== trackId || snapshot.queue_index !== queueIndex || !snapshot.is_playing) return;
+    // Same item but its clock is in the first half: repeat one (or repeat all on a one-item
+    // queue) already restarted it, and this report is about the playthrough before. A
+    // client's audio lags the server clock, never leads it by half a track.
+    const duration = durationOf(snapshot);
+    if (duration > 0 && currentPosition(snapshot) < duration / 2) return;
+    finishCurrent(userId);
+  });
 }
 
 export function previous(userId: string): PlayerState {
-  const snapshot = row(userId);
-  // Spotify-like: restart the track unless we are near the beginning
-  if (currentPosition(snapshot) > 3000) return seek(userId, 0);
-  const order = playOrder(snapshot);
-  const prevPos = order.indexOf(snapshot.queue_index) - 1;
-  if (prevPos >= 0) {
-    activate(userId, order[prevPos] as number, true);
-    return broadcast(userId);
-  }
-  if (snapshot.repeat === "all") {
-    activate(userId, order[order.length - 1] as number, true);
-    return broadcast(userId);
-  }
-  return seek(userId, 0);
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    if (parseQueue(snapshot.queue_json).length === 0) return;
+    // Spotify-like: restart the track unless we are near the beginning
+    if (snapshot.track_id && currentPosition(snapshot) > 3000) {
+      seekTo(userId, 0);
+      return;
+    }
+    const pos = orderPosition(snapshot);
+    if (activateFrom(userId, pos - 1, { step: -1, wrap: snapshot.repeat === "all" })) return;
+    seekTo(userId, 0);
+  });
 }
 
 export function setVolume(userId: string, volume: number): PlayerState {
   const v = Math.max(0, Math.min(1, volume));
-  write(userId, { volume: v, muted: v === 0 ? 1 : 0 });
-  return broadcast(userId);
+  return commit(userId, () => {
+    write(userId, { volume: v, muted: v === 0 ? 1 : 0 });
+  });
 }
 
 export function setMuted(userId: string, muted: boolean): PlayerState {
-  write(userId, { muted: muted ? 1 : 0 });
-  return broadcast(userId);
+  return commit(userId, () => {
+    write(userId, { muted: muted ? 1 : 0 });
+  });
 }
 
 export function setShuffle(userId: string, enabled: boolean): PlayerState {
-  const snapshot = row(userId);
-  const length = parseQueue(snapshot.queue_json).length;
-  const order = enabled ? buildShuffleOrder(length, snapshot.queue_index, snapshot.session_id) : [];
-  write(userId, { shuffle: enabled ? 1 : 0, shuffle_json: JSON.stringify(order) });
-  return broadcast(userId);
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    // a second "on" (another client, a double tap) must not reshuffle what is coming up
+    if ((snapshot.shuffle === 1) === enabled) return;
+    const length = parseQueue(snapshot.queue_json).length;
+    const order = enabled ? buildShuffleOrder(length, snapshot.queue_index, snapshot.session_id) : [];
+    write(userId, { shuffle: enabled ? 1 : 0, shuffle_json: JSON.stringify(order) });
+  });
 }
 
 export function setRepeat(userId: string, mode: RepeatMode): PlayerState {
-  write(userId, { repeat: mode });
-  return broadcast(userId);
+  return commit(userId, () => {
+    write(userId, { repeat: mode });
+  });
 }
 
+/**
+ * Insert a track: right after the current item (`next_`, "play next") or at the end.
+ * Under shuffle the permutation is edited in place, so "play next" really is next in the
+ * play order and appended tracks come after everything already lined up.
+ */
 export function queueAdd(userId: string, trackId: number, next_ = false): PlayerState {
-  const snapshot = row(userId);
-  const ids = parseQueue(snapshot.queue_json);
-  const insertAt = ids.length === 0 ? 0 : next_ ? Math.min(snapshot.queue_index + 1, ids.length) : ids.length;
-  const updated = [...ids.slice(0, insertAt), trackId, ...ids.slice(insertAt)];
-  const wasEmpty = ids.length === 0;
-  // the current track keeps pointing at the same song after the insert
-  const newIndex = wasEmpty || insertAt > snapshot.queue_index ? snapshot.queue_index : snapshot.queue_index + 1;
-  write(userId, { queue_json: JSON.stringify(updated), queue_index: newIndex });
-  if (wasEmpty || snapshot.track_id === null) activate(userId, newIndex, false);
-  return broadcast(userId);
-}
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    const ids = parseQueue(snapshot.queue_json);
+    if (ids.length >= MAX_QUEUE) fail(400, "queue_full", `the queue holds at most ${MAX_QUEUE} tracks`);
+    const wasEmpty = ids.length === 0;
+    const current = wasEmpty ? 0 : snapshot.queue_index;
+    const insertAt = wasEmpty ? 0 : next_ ? Math.min(current + 1, ids.length) : ids.length;
+    const updated = [...ids.slice(0, insertAt), trackId, ...ids.slice(insertAt)];
+    // the current track keeps pointing at the same song after the insert
+    const queueIndex = wasEmpty || insertAt > current ? current : current + 1;
 
-export function queueRemove(userId: string, index: number): PlayerState {
-  const snapshot = row(userId);
-  const ids = parseQueue(snapshot.queue_json);
-  if (index < 0 || index >= ids.length) return broadcast(userId);
-  const wasCurrent = index === snapshot.queue_index;
-  const updated = [...ids.slice(0, index), ...ids.slice(index + 1)];
-  let queueIndex = snapshot.queue_index;
-  if (index < snapshot.queue_index) queueIndex--;
-  else if (wasCurrent) queueIndex = Math.min(queueIndex, updated.length - 1);
-  write(userId, { queue_json: JSON.stringify(updated), queue_index: Math.max(0, queueIndex) });
-  if (wasCurrent) {
-    if (updated.length === 0) {
-      write(userId, { track_id: null, is_playing: 0, position_ms: 0, anchor_at: Date.now() });
-    } else {
-      activate(userId, Math.max(0, queueIndex), snapshot.is_playing === 1);
+    let shuffleJson = snapshot.shuffle_json;
+    if (snapshot.shuffle) {
+      const order = playOrder(snapshot, ids.length).map((i) => (i >= insertAt ? i + 1 : i));
+      if (next_ && !wasEmpty) order.splice(order.indexOf(queueIndex) + 1, 0, insertAt);
+      else order.push(insertAt);
+      shuffleJson = JSON.stringify(order);
     }
-  }
-  return broadcast(userId);
+    write(userId, { queue_json: JSON.stringify(updated), queue_index: queueIndex, shuffle_json: shuffleJson });
+    if (wasEmpty || snapshot.track_id === null) {
+      if (!activateFrom(userId, Math.max(0, orderPosition(row(userId))), { keepPlaying: false })) stop(userId);
+    }
+  });
 }
 
-export function queueClear(userId: string): PlayerState {
+/**
+ * Remove one queue slot. Removing the current item behaves like skipping it: what follows
+ * it in the play order takes over (keeping the play/pause state), wrapping under repeat
+ * all; with nothing after it the player stops rather than falling back to the previous track.
+ */
+export function queueRemove(userId: string, index: number): PlayerState {
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    const ids = parseQueue(snapshot.queue_json);
+    if (!Number.isInteger(index) || index < 0 || index >= ids.length) return;
+    if (ids.length === 1) {
+      clearQueue(userId);
+      return;
+    }
+    const order = playOrder(snapshot, ids.length);
+    const pos = order.indexOf(index);
+    const shift = (i: number) => (i > index ? i - 1 : i);
+    const newOrder = order.filter((i) => i !== index).map(shift);
+    const updated = [...ids.slice(0, index), ...ids.slice(index + 1)];
+    const shuffleJson = snapshot.shuffle ? JSON.stringify(newOrder) : snapshot.shuffle_json;
+    const wasCurrent = index === snapshot.queue_index;
+    if (!wasCurrent) {
+      write(userId, { queue_json: JSON.stringify(updated), queue_index: shift(snapshot.queue_index), shuffle_json: shuffleJson });
+      return;
+    }
+    // the entry after the removed one now sits at the removed one's play-order position
+    const successor = newOrder[pos] ?? newOrder[0] ?? 0;
+    write(userId, { queue_json: JSON.stringify(updated), queue_index: successor, shuffle_json: shuffleJson });
+    if (snapshot.track_id === null) return;
+    const wrap = snapshot.repeat === "all";
+    if (!activateFrom(userId, pos, { wrap, keepPlaying: snapshot.is_playing === 1 })) stop(userId);
+  });
+}
+
+function clearQueue(userId: string): void {
   write(userId, {
     queue_json: "[]",
     queue_index: 0,
@@ -421,47 +665,78 @@ export function queueClear(userId: string): PlayerState {
     position_ms: 0,
     anchor_at: Date.now(),
   });
-  return broadcast(userId);
+}
+
+export function queueClear(userId: string): PlayerState {
+  return commit(userId, () => clearQueue(userId));
 }
 
 /** Jump straight to a queue slot. */
 export function playIndex(userId: string, index: number): PlayerState {
-  const ids = queueIds(userId);
-  if (ids.length === 0) return broadcast(userId);
-  activate(userId, Math.max(0, Math.min(index, ids.length - 1)), true);
-  return broadcast(userId);
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    const ids = parseQueue(snapshot.queue_json);
+    if (ids.length === 0) return;
+    const target = Math.max(0, Math.min(Math.trunc(index), ids.length - 1));
+    const pos = playOrder(snapshot, ids.length).indexOf(target);
+    if (!activateFrom(userId, pos, { wrap: snapshot.repeat === "all" })) stop(userId);
+  });
 }
 
 // ---------------------------------------------------------------- clock
 
 let timer: ReturnType<typeof setInterval> | null = null;
-/** Tracks the last whole second we broadcast, per account, to avoid spamming clients. */
-const lastBroadcastSecond = new Map<string, number>();
+/** The last error logged per account, so a persistently broken row logs once, not every second. */
+const lastTickError = new Map<string, string>();
+
+function tickAccount(snapshot: ClockRow, now: number): void {
+  const duration = durationOf(snapshot);
+  if (duration <= 0) return;
+  const position = positionAt(snapshot, duration, now);
+  if (position >= duration - END_SLACK_MS) {
+    log("player", `track ${snapshot.track_id} finished`);
+    commit(snapshot.user_id, () => finishCurrent(snapshot.user_id));
+    return;
+  }
+  // heartbeat so clients can correct drift; it carries the unchanged updatedAt
+  if (listeners.has(snapshot.user_id) && now - (lastFrameAt.get(snapshot.user_id) ?? 0) >= HEARTBEAT_MS) {
+    broadcast(snapshot.user_id);
+  }
+}
+
+/** One pass of the clock over every account that is playing. */
+export function tick(now = Date.now()): void {
+  let playing: ClockRow[];
+  try {
+    playing = db
+      .query(
+        "SELECT user_id, track_id, is_playing, position_ms, anchor_at FROM player_states WHERE is_playing = 1 AND track_id IS NOT NULL",
+      )
+      .all() as ClockRow[];
+  } catch (err) {
+    log("player", "ticker could not read player states:", (err as Error).message);
+    return;
+  }
+  for (const snapshot of playing) {
+    // One account's broken state must not take down the process, and everyone's playback
+    // with it; a throw here used to crash the server and crash-loop it on every restart.
+    try {
+      tickAccount(snapshot, now);
+      lastTickError.delete(snapshot.user_id);
+    } catch (err) {
+      const message = (err as Error)?.stack ?? String(err);
+      if (lastTickError.get(snapshot.user_id) !== message) {
+        lastTickError.set(snapshot.user_id, message);
+        log("player", `ticker failed for ${snapshot.user_id}:`, message);
+      }
+    }
+  }
+}
 
 /** One ticker drives every account that is currently playing. */
 export function startTicker(): void {
   if (timer) return;
-  timer = setInterval(() => {
-    const playing = db
-      .query("SELECT * FROM player_states WHERE is_playing = 1 AND track_id IS NOT NULL")
-      .all() as PlayerRow[];
-    for (const snapshot of playing) {
-      const duration = durationOf(snapshot);
-      if (duration <= 0) continue;
-      const position = currentPosition(snapshot);
-      if (position >= duration - 250) {
-        log("player", `track ${snapshot.track_id} finished`);
-        next(snapshot.user_id, false);
-        continue;
-      }
-      // heartbeat every 5s so clients can correct drift
-      const second = Math.floor(position / 1000);
-      if (second % 5 === 0 && lastBroadcastSecond.get(snapshot.user_id) !== second) {
-        lastBroadcastSecond.set(snapshot.user_id, second);
-        broadcast(snapshot.user_id);
-      }
-    }
-  }, TICK_MS);
+  timer = setInterval(() => tick(), TICK_MS);
 }
 
 export function stopTicker(): void {

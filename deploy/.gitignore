@@ -1,0 +1,5 @@
+# runtime state (database, cover cache) and secrets of the compose deployment
+data/
+.env
+# the GitHub Packages read token the image build uses (compose.yaml: secrets)
+secrets/

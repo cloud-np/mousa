@@ -69,6 +69,10 @@ export interface DownloadJobRow {
   created_at: number;
   started_at: number | null;
   finished_at: number | null;
+  /** Spotify-side tags for the finished file (null for a plain search download). */
+  hint_title?: string | null;
+  hint_artist?: string | null;
+  hint_album?: string | null;
 }
 
 export function toDownloadJob(row: DownloadJobRow): DownloadJob {
@@ -102,7 +106,9 @@ export interface QueueItem {
 export interface PlayerState {
   track: import("./db.ts").ExportTrack | null;
   isPlaying: boolean;
+  /** While playing: the position at the moment this state was produced. */
   positionMs: number;
+  /** While playing: the server clock at that same moment, so `positionMs` extrapolates from it. */
   positionUpdatedAt: number;
   durationMs: number;
   volume: number;
@@ -112,6 +118,11 @@ export interface PlayerState {
   context: string | null;
   queue: QueueItem[];
   queueIndex: number;
+  /** Queue indices in the order they play (identity when shuffle is off). */
+  playOrder: number[];
+  /** Where the current item sits in `playOrder`; -1 when no track is loaded. */
+  playOrderIndex: number;
+  /** Monotonic per account; bumps only on a real change, so older frames can be dropped. */
   updatedAt: number;
   sessionId: string;
 }
@@ -127,6 +138,75 @@ export interface ImportTrack {
   match: SearchResult | null;
   alternatives: SearchResult[];
   trackId: number | null;
+}
+
+export type ImportJobStatus = "running" | "waiting" | "paused" | "done" | "canceled" | "error";
+
+/** A whole-playlist import working through its list in the background (imports.ts). */
+export interface ImportJob {
+  id: number;
+  /** the mousa playlist being filled (created or reused when the job started) */
+  playlistId: number;
+  name: string;
+  /** pasted = Exportify CSV / JSON text */
+  source: "spotify" | "liked" | "pasted";
+  /** how the track list was read */
+  via: "api" | "embed" | "pasted";
+  sourceUrl: string | null;
+  status: ImportJobStatus;
+  /** tracks in the source list (known so far) */
+  total: number;
+  /** tracks matched so far — the cursor; each batch advances it by at most batchSize */
+  processed: number;
+  batchSize: number;
+  counts: {
+    /** matched to a YouTube video (download queued or done) */
+    matched: number;
+    alreadyInLibrary: number;
+    /** ambiguous: candidates exist, needs a human pick */
+    review: number;
+    /** nothing usable found */
+    unmatched: number;
+    /** the user chose to skip */
+    skipped: number;
+    /** now actually in the playlist */
+    placed: number;
+  };
+  /** this job's downloads still queued or running */
+  pendingDownloads: number;
+  /** matched tracks whose download failed or was canceled (pick them again to retry) */
+  downloadsFailed: number;
+  /** the source only gave part of the list (embed: first 100) */
+  truncated: boolean;
+  /** why, and how to get the rest */
+  truncatedReason: string | null;
+  /** when the next batch may start (pause between batches, rate-limit backoff) */
+  nextBatchAt: number | null;
+  /** why the job is "waiting" */
+  waitingReason: string | null;
+  error: string | null;
+  createdAt: number;
+  updatedAt: number;
+  finishedAt: number | null;
+}
+
+export interface ImportJobTrack {
+  /** 0-based position in the source list (= playlist order) */
+  position: number;
+  title: string;
+  artist: string;
+  album: string | null;
+  durationMs: number | null;
+  status: "pending" | "matched" | "already-in-library" | "ambiguous" | "unmatched" | "skipped";
+  confidence: number;
+  match: SearchResult | null;
+  alternatives: SearchResult[];
+  /** the library track, once it exists */
+  trackId: number | null;
+  /** in the playlist yet */
+  placed: boolean;
+  /** why a matched track never arrived (its download failed or was canceled); null otherwise */
+  downloadError: string | null;
 }
 
 export interface SpotifyTrackRef {

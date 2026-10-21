@@ -1,0 +1,11 @@
+[install]
+# Do not auto-install peer dependencies. @cloud-np/auth lists astro as an *optional* peer
+# (only its ./astro entry uses it), but GitHub Packages drops `peerDependenciesMeta` from the
+# version manifest bun resolves from, so bun would pull in all of Astro. mousa's one real peer
+# (better-auth) is a direct dependency anyway. The Dockerfile copies this file for its install.
+peer = false
+
+[test]
+# Point MOUSA_DATA_DIR / MOUSA_MUSIC_DIR at a throwaway directory before any test
+# imports a server module (they open the database at import time).
+preload = ["./server/test/setup.ts"]

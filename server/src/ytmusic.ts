@@ -9,7 +9,18 @@
  * yt-dlp stays the fallback if this breaks (key rotation, layout change, offline).
  */
 import { YTM_SEARCH, SEARCH_LIMIT } from "./config.ts";
-import { JUNK_WORDS, log, normalize, parseDurationText, splitTitle, thumbFor, tokenOverlap, tokens } from "./util.ts";
+import {
+  foldText,
+  foldToken,
+  hasPhrase,
+  junkIn,
+  log,
+  parseDurationText,
+  splitTitle,
+  thumbFor,
+  tokenOverlap,
+  tokens,
+} from "./util.ts";
 import type { SearchResult } from "./types.ts";
 import { searchYouTubeFlat } from "./ytdlp.ts";
 
@@ -28,6 +39,8 @@ interface InnertubeConfig {
 
 let config: InnertubeConfig | null = null;
 let configPromise: Promise<InnertubeConfig | null> | null = null;
+/** Why the last config fetch failed, for searches that have to say why they could not run. */
+let configError: string | null = null;
 
 const CONFIG_TTL_MS = 6 * 60 * 60 * 1000;
 
@@ -46,9 +59,11 @@ async function loadConfig(): Promise<InnertubeConfig | null> {
       const ver = html.match(/"INNERTUBE_CLIENT_VERSION":"([^"]+)"/)?.[1];
       if (!key || !ver) throw new Error("innertube config not found in page");
       config = { apiKey: key, clientVersion: ver, fetchedAt: Date.now() };
+      configError = null;
       return config;
     } catch (err) {
       log("ytmusic", "innertube config failed:", (err as Error).message);
+      configError = (err as Error).message;
       return null;
     } finally {
       configPromise = null;
@@ -58,8 +73,13 @@ async function loadConfig(): Promise<InnertubeConfig | null> {
 }
 
 async function innertubeSearch(query: string, params: string | null): Promise<unknown[] | null> {
+  return (await innertubeQuery(query, params)).items;
+}
+
+/** One InnerTube search: the raw result items, or (items null) the reason it could not run. */
+async function innertubeQuery(query: string, params: string | null): Promise<{ items: unknown[] | null; error: string | null }> {
   const cfg = await loadConfig();
-  if (!cfg) return null;
+  if (!cfg) return { items: null, error: `YouTube Music is unreachable (${configError ?? "no client config"})` };
   const body = {
     context: {
       client: {
@@ -85,13 +105,13 @@ async function innertubeSearch(query: string, params: string | null): Promise<un
     );
     if (!res.ok) {
       log("ytmusic", `search HTTP ${res.status}`);
-      return null;
+      return { items: null, error: `YouTube Music search answered HTTP ${res.status}` };
     }
     const data: unknown = await res.json();
-    return collect(data, "musicResponsiveListItemRenderer");
+    return { items: collect(data, "musicResponsiveListItemRenderer"), error: null };
   } catch (err) {
     log("ytmusic", "search failed:", (err as Error).message);
-    return null;
+    return { items: null, error: `YouTube Music search failed: ${(err as Error).message}` };
   }
 }
 
@@ -240,6 +260,88 @@ function dedupe(results: SearchResult[]): SearchResult[] {
   return out;
 }
 
+/** Parse one InnerTube result list, keeping only playable hits of the given kind. */
+function parseList(raw: unknown[] | null, kind: "song" | "video"): SearchResult[] {
+  const out: SearchResult[] = [];
+  for (const item of raw ?? []) {
+    const parsed = parseItem(item as RawItem);
+    if (!parsed) continue;
+    // a "video" with no duration is a live stream or an upcoming premiere
+    if (kind === "video" && parsed.result.durationMs <= 0) continue;
+    out.push({ ...parsed.result, kind });
+  }
+  return out;
+}
+
+/**
+ * YouTube Music's catalogue songs for a query, in YouTube's own order and unranked.
+ * These are the official "Art Track" uploads (the same videos as "<Artist> - Topic"),
+ * which is what the Spotify matcher wants first. null when InnerTube is unavailable.
+ */
+export async function searchYtMusicSongs(query: string, limit = 10): Promise<SearchResult[] | null> {
+  const { results, error } = await searchYtMusicSongsDetailed(query, limit);
+  return error ? null : results;
+}
+
+/** The same, with the reason when the search could not run (rate limit, network) instead of null. */
+export async function searchYtMusicSongsDetailed(
+  query: string,
+  limit = 10,
+): Promise<{ results: SearchResult[]; error: string | null }> {
+  const trimmed = query.trim();
+  if (!trimmed) return { results: [], error: null };
+  const { items, error } = await innertubeQuery(trimmed, FILTER_SONGS);
+  if (items === null) return { results: [], error: error ?? "YouTube Music search failed" };
+  return { results: dedupe(parseList(items, "song")).slice(0, limit), error: null };
+}
+
+/** Past this an upload is a mix, a full album or a live set, unless the query asks for one. */
+const LONG_UPLOAD_MS = 15 * 60_000;
+const LONG_OK = ["album", "mix", "live", "set", "concert", "hour", "hours", "playlist", "compilation", "medley"];
+
+/**
+ * Rank search hits by how well they answer the query. Used for InnerTube results
+ * and the yt-dlp fallback alike, so both come back in the same order of quality.
+ *
+ * Coverage is joint: a query word counts wherever it appears, so "radiohead" is
+ * covered by a catalogue song's *artist* just as by a lyric video's *title*. The
+ * catalogue bonus then decides, and an exact answer (the whole title, or the
+ * artist's own name) adds a little more. Scores are 0..1 for display; the order
+ * comes from the uncapped value.
+ */
+export function rankResults(query: string, results: SearchResult[]): SearchResult[] {
+  const qTokens = tokens(query);
+  const qKeys = new Set(qTokens.map(foldToken));
+  const qFold = foldText(query);
+  const scored = results.map((r, index) => {
+    const titleTokens = tokens(r.title);
+    const credited = r.artist.split(/\s*(?:,|&|\s+x\s+|\s+and\s+)\s*/i).filter(Boolean);
+    const channel = (r.channel ?? "").replace(/\s*-\s*Topic$/i, "");
+    const coverage = tokenOverlap(qTokens, [...titleTokens, ...tokens(r.artist), ...tokens(channel)]);
+
+    let score = coverage * 0.55;
+    // catalogue songs are the YouTube Music equivalent of "the real track"
+    if (r.kind === "song") score += 0.25;
+    if (coverage === 1 && qFold) {
+      const namesTitle = titleTokens.length > 0 && titleTokens.every((t) => qKeys.has(foldToken(t)));
+      const isArtist = [r.artist, ...credited, channel].some((name) => name && foldText(name) === qFold);
+      if (namesTitle || isArtist) score += 0.1;
+    }
+
+    const junk = junkIn(r.title, query);
+    if (junk.length > 0) score -= 0.35 + 0.1 * (junk.length - 1);
+    if (r.durationMs > LONG_UPLOAD_MS && !LONG_OK.some((word) => hasPhrase(query, word))) score -= 0.3;
+    // Shorts and clips (a real song under a minute shows up as a catalogue song instead),
+    // and hashtag-stuffed titles, which are Shorts whatever their length
+    if (r.kind === "video" && r.durationMs > 0 && r.durationMs <= 60_000) score -= 0.15;
+    else if (r.kind === "video" && (r.title.match(/#[\p{L}\p{N}_]+/gu)?.length ?? 0) >= 2) score -= 0.15;
+    return { result: r, score, index };
+  });
+  // ties keep the incoming order (YouTube Music's own relevance)
+  scored.sort((a, b) => b.score - a.score || a.index - b.index);
+  return scored.map(({ result, score }) => ({ ...result, score: Math.max(0, Math.min(1, score)) }));
+}
+
 /**
  * Search YouTube Music. Returns catalogue songs first, then matching videos.
  * Never throws: falls back to a yt-dlp search when InnerTube is unavailable.
@@ -255,55 +357,21 @@ export async function searchYtMusic(query: string, limit = SEARCH_LIMIT): Promis
 
   if (songsRaw === null && videosRaw === null) {
     log("ytmusic", "falling back to yt-dlp search");
-    return searchYouTubeFlat(trimmed, limit);
+    return rankResults(trimmed, await searchYouTubeFlat(trimmed, limit));
   }
 
-  const songs: SearchResult[] = [];
-  for (const raw of songsRaw ?? []) {
-    const parsed = parseItem(raw as RawItem);
-    if (parsed) songs.push({ ...parsed.result, kind: "song" });
-  }
-  const videos: SearchResult[] = [];
-  for (const raw of videosRaw ?? []) {
-    const parsed = parseItem(raw as RawItem);
-    if (parsed && parsed.result.durationMs > 0) videos.push({ ...parsed.result, kind: "video" });
-  }
+  const songs = parseList(songsRaw, "song");
+  const videos = parseList(videosRaw, "video");
 
   // A song already covered by a video hit would just be noise; keep songs dominant.
   const songIds = new Set(songs.map((s) => s.videoId));
   const merged = dedupe([...songs, ...videos.filter((v) => !songIds.has(v.videoId))]);
 
-  // Rank by how much of the query each hit actually covers, split by field so a
-  // lyrics re-upload whose *title* happens to contain the whole query cannot beat
-  // the official catalogue song (whose title and artist are separate fields).
-  const qTokens = tokens(trimmed);
-  const qNorm = normalize(trimmed);
-  for (const r of merged) {
-    const titleCoverage = tokenOverlap(qTokens, tokens(r.title));
-    const artistCoverage = tokenOverlap(qTokens, tokens(r.artist));
-    const channelCoverage = tokenOverlap(qTokens, tokens(r.channel ?? ""));
-
-    let score = titleCoverage * 0.5 + artistCoverage * 0.28 + channelCoverage * 0.12;
-    // catalogue songs are the YouTube Music equivalent of "the real track"
-    if (r.kind === "song") score += 0.18;
-    if (qNorm && normalize(r.title) === qNorm) score += 0.15;
-    if (qNorm && normalize(`${r.artist} ${r.title}`) === qNorm) score += 0.1;
-
-    const titleNorm = normalize(r.title);
-    for (const junk of JUNK_WORDS) {
-      if (titleNorm.includes(junk) && !qNorm.includes(junk)) score -= 0.35;
-    }
-
-    r.score = Math.max(0, Math.min(1, score));
-  }
-  // Stable sort keeps YouTube Music's own relevance for genuine ties.
-  merged.sort((a, b) => b.score - a.score);
-
   if (merged.length === 0) {
     log("ytmusic", "no innertube results, falling back to yt-dlp");
-    return searchYouTubeFlat(trimmed, limit);
+    return rankResults(trimmed, await searchYouTubeFlat(trimmed, limit));
   }
-  return merged.slice(0, limit);
+  return rankResults(trimmed, merged).slice(0, limit);
 }
 
 /** Search suggestions for the typeahead. Best-effort: [] on any failure. */

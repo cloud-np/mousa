@@ -64,9 +64,13 @@ cat <<EOF
                   (the app is "mousa" but the account was requested as
                   "mouza"; both are seeded so either spelling logs in)
 
-                  sign in with "Sign in with email". The account
-                  already exists, so do NOT use "Create account"
-                  (that path needs a password of 8+ characters)
+                  the app opens on its sign-in page (sign-in is
+                  required): sign in there. Sign-up is closed, so
+                  there is no "Create account": accounts come from
+                  the owner (the lines below)
+
+  guest mode      MOUSA_REQUIRE_LOGIN=0 bun run start
+  more accounts   MOUSA_SEED_USERS in .env, or bun run seed:user
 
   web app         $BASE
 

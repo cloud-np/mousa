@@ -12,7 +12,9 @@ import {
   AUDIO_FORMAT,
   AUDIO_QUALITY,
   COVERS_DIR,
+  FFMPEG,
   INCOMING_DIR,
+  isReadOnlyPath,
   MUSIC_DIR,
   YTDLP,
 } from "./config.ts";
@@ -112,7 +114,11 @@ interface InfoJson {
   view_count?: number;
   webpage_url?: string;
   upload_date?: string;
+  /** set on --flat-playlist entries: "Youtube" for a video, "YoutubeTab" for a channel/playlist */
+  ie_key?: string;
 }
+
+const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 
 function metaFromInfo(info: InfoJson, fallbackId: string): VideoMeta {
   const videoId = info.id ?? fallbackId;
@@ -154,31 +160,57 @@ export async function probe(videoId: string): Promise<VideoMeta> {
 /**
  * Fast flat YouTube search used for Spotify matching and as a search fallback.
  * `ytsearch` returns duration/channel/thumbnail inline, so a single call is enough.
+ * Never throws: a failed search is an empty list (see searchYouTubeFlatDetailed for why).
  */
 export async function searchYouTubeFlat(query: string, limit = 10): Promise<SearchResult[]> {
-  const proc = Bun.spawn({
-    cmd: [YTDLP, ...baseArgs(), "--flat-playlist", "-J", `ytsearch${limit}:${query}`],
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [out, errText, code] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
+  return (await searchYouTubeFlatDetailed(query, limit)).results;
+}
+
+/**
+ * The same search, telling "YouTube found nothing" apart from "the search failed" (HTTP 429,
+ * the bot check, no network, no yt-dlp): `error` is the reason, or null when it ran. A
+ * batch import must not record a rate-limited track as unmatched. Never throws.
+ */
+export async function searchYouTubeFlatDetailed(
+  query: string,
+  limit = 10,
+): Promise<{ results: SearchResult[]; error: string | null }> {
+  let out: string;
+  let errText: string;
+  let code: number;
+  try {
+    const proc = Bun.spawn({
+      cmd: [YTDLP, ...baseArgs(), "--flat-playlist", "-J", `ytsearch${limit}:${query}`],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    [out, errText, code] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+  } catch (err) {
+    // the spawn itself failed: yt-dlp is missing or not executable
+    const message = `could not run yt-dlp (${YTDLP}): ${(err as Error)?.message ?? String(err)}`;
+    log("ytdlp", `search failed: ${message}`);
+    return { results: [], error: message };
+  }
   if (code !== 0) {
-    log("ytdlp", `search failed (${code}): ${stripAnsi(errText).trim().split("\n").pop() ?? ""}`);
-    return [];
+    const reason = stripAnsi(errText).trim().split("\n").pop() ?? "";
+    log("ytdlp", `search failed (${code}): ${reason}`);
+    return { results: [], error: reason || `yt-dlp search exited with ${code}` };
   }
   let parsed: { entries?: InfoJson[] };
   try {
     parsed = JSON.parse(out) as { entries?: InfoJson[] };
   } catch {
-    return [];
+    return { results: [], error: "yt-dlp search returned unreadable output" };
   }
   const results: SearchResult[] = [];
   for (const entry of parsed.entries ?? []) {
-    if (!entry?.id) continue;
+    // ytsearch also returns channels and playlists (UC…/PL… ids, ie_key YoutubeTab):
+    // only a video can be downloaded
+    if (!entry?.id || !VIDEO_ID.test(entry.id) || (entry.ie_key && entry.ie_key !== "Youtube")) continue;
     const channel = entry.channel ?? entry.uploader ?? null;
     const rawTitle = entry.title ?? "";
     const isTopic = !!channel && /- Topic$/.test(channel);
@@ -198,7 +230,7 @@ export async function searchYouTubeFlat(query: string, limit = 10): Promise<Sear
       score: 0,
     });
   }
-  return results;
+  return { results, error: null };
 }
 
 function mimeFor(ext: string): string {
@@ -223,9 +255,72 @@ function listIncoming(videoId: string): string[] {
   }
 }
 
+/** Run ffmpeg quietly. Never throws: false (and a log line) when it fails or is missing. */
+async function runFfmpeg(args: string[]): Promise<boolean> {
+  try {
+    const proc = Bun.spawn({
+      cmd: [FFMPEG, "-hide_banner", "-loglevel", "error", "-nostdin", "-y", ...args],
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [errText, code] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+    if (code !== 0) log("ytdlp", `ffmpeg failed (${code}): ${errText.trim().split("\n").pop() ?? ""}`);
+    return code === 0;
+  } catch (err) {
+    log("ytdlp", "ffmpeg unavailable:", (err as Error).message);
+    return false;
+  }
+}
+
+/**
+ * Centre-crop a thumbnail to a square. YouTube serves 16:9 frames: for an Art Track
+ * that is the square album art pillarboxed in black, and for a video the middle of
+ * the frame is the best square there is.
+ */
+async function squareCover(src: string, dest: string): Promise<boolean> {
+  return runFfmpeg(["-i", src, "-vf", "crop='min(iw,ih)':'min(iw,ih)'", "-frames:v", "1", "-q:v", "2", dest]);
+}
+
+/**
+ * Rewrite the file's tags in place without re-encoding (-c copy): the title/artist/
+ * album we settled on replace yt-dlp's raw values, so a rescan without the database
+ * still reads "Instant Crush", not "Daft Punk - Instant Crush (Official Video) ft. …".
+ * The cover is embedded where the container takes one (m4a/mp4, mp3).
+ */
+async function writeTags(
+  audioPath: string,
+  tags: { title: string; artist: string; album: string | null },
+  coverPath: string | null,
+): Promise<boolean> {
+  const ext = (audioPath.split(".").pop() ?? "").toLowerCase();
+  const tmp = audioPath.replace(/(\.[^.]+)$/, ".tagged$1");
+  const embedArt = !!coverPath && ["m4a", "mp4", "mp3"].includes(ext);
+  const args = ["-i", audioPath];
+  if (embedArt) args.push("-i", coverPath as string);
+  args.push("-map", "0:a");
+  if (embedArt) args.push("-map", "1:v", "-disposition:v:0", "attached_pic");
+  args.push("-c", "copy", "-map_metadata", "0", "-metadata", `title=${tags.title}`, "-metadata", `artist=${tags.artist}`);
+  if (tags.album) args.push("-metadata", `album=${tags.album}`);
+  if (ext === "m4a" || ext === "mp4") args.push("-movflags", "+faststart");
+  if (ext === "mp3") args.push("-id3v2_version", "3");
+  args.push(tmp);
+
+  if (!(await runFfmpeg(args))) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      /* ignore */
+    }
+    return false;
+  }
+  renameSync(tmp, audioPath);
+  return true;
+}
+
 /** Pick a library path that does not collide with an existing file. */
 function targetPath(artist: string, title: string, videoId: string, ext: string): { path: string; fileName: string } {
-  const stem = sanitizeFilename(`${artist} - ${title} [${videoId}]`, 110);
+  // the [videoId] suffix is how a rescan re-links the file, so it is never truncated away
+  const stem = `${sanitizeFilename(`${artist} - ${title}`, 96, 180)} [${videoId}]`;
   let fileName = `${stem}.${ext}`;
   let path = join(MUSIC_DIR, fileName);
   let counter = 2;
@@ -372,29 +467,37 @@ export function downloadAudio(options: DownloadOptions): DownloadHandle {
     const album = options.hintAlbum?.trim() || info.album?.trim() || null;
     options.onTitle?.(title, artist);
 
+    // Square the cover before it is embedded and cached; the raw 16:9 frame is the fallback.
+    let incomingCover: string | null = coverName ? join(INCOMING_DIR, coverName) : null;
+    if (incomingCover) {
+      const squared = join(INCOMING_DIR, `${videoId}.square.jpg`);
+      if (await squareCover(incomingCover, squared)) incomingCover = squared;
+    }
+
+    // Tag while the file is still in .incoming, so the library never sees the raw tags.
+    // A failed rewrite keeps yt-dlp's tags rather than losing the download.
+    const incomingAudio = join(INCOMING_DIR, audioName);
+    if (!(await writeTags(incomingAudio, { title, artist, album }, incomingCover))) {
+      log("ytdlp", `could not rewrite tags for ${videoId}; keeping yt-dlp's`);
+    }
+
     const ext = audioName.split(".").pop() as string;
     const { path: finalPath, fileName } = targetPath(artist || "Unknown artist", title, videoId, ext);
-    renameSync(join(INCOMING_DIR, audioName), finalPath);
+    renameSync(incomingAudio, finalPath);
 
     let coverPath: string | null = null;
-    if (coverName) {
+    if (incomingCover) {
       const dest = join(COVERS_DIR, `${videoId}.jpg`);
       try {
         if (existsSync(dest)) unlinkSync(dest);
-        renameSync(join(INCOMING_DIR, coverName), dest);
+        renameSync(incomingCover, dest);
         coverPath = dest;
       } catch {
         coverPath = null;
       }
     }
-    // clean up the leftover info json
-    if (infoName) {
-      try {
-        unlinkSync(join(INCOMING_DIR, infoName));
-      } catch {
-        /* ignore */
-      }
-    }
+    // clean up the leftover info json and the uncropped thumbnail
+    clearIncoming(videoId);
 
     return {
       meta,
@@ -419,7 +522,9 @@ export function downloadAudio(options: DownloadOptions): DownloadHandle {
 /** Delete a downloaded file (and cover) from disk. Best effort. */
 export function removeFiles(filePath: string, coverPath: string | null): void {
   try {
-    if (filePath.startsWith(MUSIC_DIR) && existsSync(filePath)) unlinkSync(filePath);
+    // a plain prefix test would also accept a sibling like /srv/music-lidarr, and a
+    // read-only library root may sit inside MUSIC_DIR
+    if (isInsideMusicDir(filePath) && !isReadOnlyPath(filePath) && existsSync(filePath)) unlinkSync(filePath);
   } catch (err) {
     log("ytdlp", "could not delete", filePath, (err as Error).message);
   }

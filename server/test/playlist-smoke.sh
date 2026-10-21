@@ -3,8 +3,11 @@
 #
 # These three endpoints back the web UI's rename / remove / drag-and-drop actions and
 # had no coverage; a broken one is hit immediately by a user, so test them directly.
+#
+# Signs in first when the server requires it (the default) — see smoke-auth.sh.
 set -uo pipefail
 BASE="${BASE:-http://localhost:8787}"
+. "$(dirname "${BASH_SOURCE[0]}")/smoke-auth.sh"
 pass=0; fail=0
 ok(){ printf '  \033[32mPASS\033[0m %s\n' "$1"; pass=$((pass+1)); }
 bad(){ printf '  \033[31mFAIL\033[0m %s\n' "$1"; fail=$((fail+1)); }

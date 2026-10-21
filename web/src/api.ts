@@ -1,11 +1,42 @@
 /** Typed wrapper around the mousa HTTP API. */
 import type {
   DownloadJob,
-  ImportTrack,
-  PlayerState,
+  ImportJob,
+  ImportJobTrack,
+  PlayerState as WirePlayerState,
   Playlist,
   SearchResult,
 } from "../../server/src/types.ts";
+
+export type { ImportJob, ImportJobTrack };
+
+/** GET /api/spotify/status — whether Connect Spotify is set up, and whether this account is linked. */
+export interface SpotifyStatus {
+  configured: boolean;
+  connected: boolean;
+  displayName: string | null;
+  spotifyUserId: string | null;
+  /** the exact URI to register in the Spotify dashboard for the address this page is on */
+  redirectUri: string;
+  scopes: string[];
+}
+
+/** One of the connected account's Spotify playlists (GET /api/spotify/playlists). */
+export interface SpotifyPlaylistSummary {
+  id: string;
+  name: string;
+  url: string;
+  owner: string | null;
+  ownedByMe: boolean;
+  collaborative: boolean;
+  trackCount: number;
+  imageUrl: string | null;
+  /** owned or collaborative: the whole list can be read; anything else only its first 100 */
+  fullImport: boolean;
+}
+
+/** Which of a job's tracks to list: the ones needing a decision, failed downloads, or all. */
+export type ImportTrackFilter = "review" | "failed" | "all";
 
 export interface Track {
   id: number;
@@ -27,6 +58,32 @@ export interface Track {
   addedAt: number;
   playCount: number;
   lastPlayedAt: number | null;
+  /** Album tags, when the file has them (newer servers only — absent means unknown). */
+  albumArtist?: string | null;
+  trackNumber?: number | null;
+  discNumber?: number | null;
+  /** Lives in an external library (e.g. Lidarr): it can be played but not deleted here. */
+  readOnly?: boolean;
+  /** The file is temporarily gone from disk. It stays in playlists but cannot play. */
+  missing?: boolean;
+}
+
+export interface QueueItem {
+  index: number;
+  track: Track;
+}
+
+/**
+ * The player state as the client reads it. Newer servers add the real play order
+ * (`playOrder`, queue indices in the order they will play — the shuffle permutation when
+ * shuffle is on) and where in it we are; older ones leave them out, so both are optional
+ * and every reader falls back to plain queue order.
+ */
+export interface PlayerState extends Omit<WirePlayerState, "track" | "queue" | "playOrder" | "playOrderIndex"> {
+  track: Track | null;
+  queue: QueueItem[];
+  playOrder?: number[];
+  playOrderIndex?: number;
 }
 
 const TOKEN_KEY = "mousa.token";
@@ -47,20 +104,64 @@ export function token(): string {
   return localStorage.getItem(TOKEN_KEY) ?? "";
 }
 
+/**
+ * Store a server token typed into the app. An installed home-screen app always starts at
+ * "/" (the manifest's start_url carries no token), and on iOS it does not necessarily
+ * share storage with Safari, so a token once given to Safari as ?token= may not be there.
+ */
+export function setToken(value: string): void {
+  const trimmed = value.trim();
+  if (trimmed) localStorage.setItem(TOKEN_KEY, trimmed);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
 export class ApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
     super(message);
   }
 }
 
+/**
+ * Called when the server refuses a request for want of its server-wide token (401
+ * "unauthorized" — not "sign in required", which is about accounts). The UI then asks for
+ * the token, because an installed app has no ?token= in its start URL to learn it from.
+ */
+let unauthorizedHandler: (() => void) | null = null;
+export function onServerTokenRejected(handler: () => void): void {
+  unauthorizedHandler = handler;
+}
+
+/**
+ * Called when the server refuses a request because nobody is signed in (401
+ * "sign_in_required") — the session expired or was signed out in another tab. The app then
+ * goes back to the sign-in page instead of piling up error toasts.
+ */
+let signInRequiredHandler: (() => void) | null = null;
+export function onSignInRequired(handler: (() => void) | null): void {
+  signInRequiredHandler = handler;
+}
+
+/** Readable text for error codes the server may send without a message of its own. */
+const CODE_MESSAGES: Record<string, string> = {
+  queue_full: "the queue is full — remove something first",
+  read_only: "that track belongs to the external library and cannot be deleted here",
+  ytdlp_unavailable: "yt-dlp is not available on the server, so nothing can be downloaded",
+  unauthorized: "this server needs its access token",
+};
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  return (await requestFull<T>(path, init)).body;
+}
+
+/** As request(), keeping the status: some answers differ only by it (201 created / 200 existing). */
+async function requestFull<T>(path: string, init: RequestInit = {}): Promise<{ status: number; body: T }> {
   const headers = new Headers(init.headers);
   const current = token();
   if (current) headers.set("Authorization", `Bearer ${current}`);
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
 
   const res = await fetch(path, { ...init, headers });
-  if (res.status === 204) return undefined as T;
+  if (res.status === 204) return { status: 204, body: undefined as T };
   const text = await res.text();
   let payload: unknown = null;
   if (text.trim()) {
@@ -71,10 +172,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     }
   }
   if (!res.ok) {
-    const error = (payload as { error?: { code?: string; message?: string } } | null)?.error;
-    throw new ApiError(res.status, error?.code ?? "error", error?.message ?? `HTTP ${res.status}`);
+    // {"error":{"code","message"}}; a bare {"error":"code"} is tolerated too
+    const error = (payload as { error?: string | { code?: string; message?: string } } | null)?.error;
+    const code = typeof error === "string" ? error : error?.code;
+    if (res.status === 401 && code === "unauthorized") unauthorizedHandler?.();
+    if (res.status === 401 && code === "sign_in_required") signInRequiredHandler?.();
+    const fallback = (code && CODE_MESSAGES[code]) || `HTTP ${res.status}${code ? ` (${code})` : ""}`;
+    if (typeof error === "string") throw new ApiError(res.status, error, fallback);
+    throw new ApiError(res.status, code ?? "error", error?.message || fallback);
   }
-  return payload as T;
+  return { status: res.status, body: payload as T };
 }
 
 export const api = {
@@ -84,6 +191,7 @@ export const api = {
       version: string;
       musicDir: string;
       ytdlpAvailable: boolean;
+      ytdlpError?: string | null;
       spotifyApi: boolean;
       authRequired: boolean;
       dbTracks: number;
@@ -103,6 +211,7 @@ export const api = {
     if (params.limit) search.set("limit", String(params.limit));
     return request<{ tracks: Track[]; total: number }>(`/api/tracks?${search}`);
   },
+  artists: () => request<{ artists: { name: string; trackCount: number; albumCount: number }[] }>("/api/artists"),
 
   scan: () => request<{ added: number; updated: number; removed: number; files: number }>("/api/library/scan", { method: "POST" }),
   stats: () => request<{ tracks: number; playlists: number; bytes: number; downloadsActive: number }>("/api/stats"),
@@ -140,32 +249,46 @@ export const api = {
   reorderPlaylist: (id: number, trackIds: number[]) =>
     request<{ ok: boolean }>(`/api/playlists/${id}/order`, { method: "PUT", body: JSON.stringify({ trackIds }) }),
 
-  importPreview: (url: string) =>
-    request<{
-      name: string;
-      coverUrl: string | null;
-      total: number;
-      matched: number;
-      /** Which reader produced this, and whether it hit its own ceiling. */
-      via: "api" | "embed" | "pasted";
-      truncated: boolean;
-      tracks: ImportTrack[];
-    }>(`/api/import/spotify/preview?url=${encodeURIComponent(url)}`),
-  importSpotify: (payload: {
-    url?: string;
-    text?: string;
-    query?: string;
-    name?: string;
-    /** Matches the reviewer settled on: the import uses these instead of re-deciding. */
-    selections?: { position: number; match: SearchResult }[];
-  }) =>
-    request<{
-      playlist: Playlist;
-      matched: number;
-      enqueued: number;
-      alreadyInLibrary: number;
-      unmatched: ImportTrack[];
-    }>("/api/import/spotify", { method: "POST", body: JSON.stringify(payload) }),
+  // ---- whole-playlist imports (background jobs, a batch at a time)
+  importJobs: () => request<{ jobs: ImportJob[] }>("/api/import/jobs"),
+  /**
+   * Start an import. `existing` is true when the server answered 200: this account already
+   * has an active import of the same source, and that one is returned instead — or, with
+   * `upgraded`, an earlier import that had only the first 100 tracks now reads the whole list
+   * (Spotify connected), `added` more of them.
+   */
+  createImportJob: async (payload: { url?: string; text?: string; name?: string; likedSongs?: true }) => {
+    const { status, body } = await requestFull<{ job: ImportJob; upgraded?: boolean; added?: number }>("/api/import/jobs", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    return { job: body.job, existing: status === 200, upgraded: body.upgraded === true, added: body.added ?? 0 };
+  },
+  importJob: (id: number, tracks: ImportTrackFilter = "review", offset = 0, limit = 50) =>
+    request<{ job: ImportJob; tracks: ImportJobTrack[]; tracksTotal: number }>(
+      `/api/import/jobs/${id}?tracks=${tracks}&offset=${offset}&limit=${limit}`,
+    ),
+  importJobAction: (id: number, action: "pause" | "resume" | "cancel") =>
+    request<{ job: ImportJob }>(`/api/import/jobs/${id}/${action}`, { method: "POST" }),
+  pickImportTrack: (id: number, choice: { position: number; videoId: string } | { position: number; skip: true }) =>
+    request<{ job: ImportJob; track: ImportJobTrack }>(`/api/import/jobs/${id}/pick`, {
+      method: "POST",
+      body: JSON.stringify(choice),
+    }),
+  extendImportJob: (id: number, text: string) =>
+    request<{ job: ImportJob; added: number }>(`/api/import/jobs/${id}/extend`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  deleteImportJob: (id: number) => request<{ deleted: boolean }>(`/api/import/jobs/${id}`, { method: "DELETE" }),
+
+  // ---- Connect Spotify (the tokens stay on the server)
+  spotifyStatus: () => request<SpotifyStatus>("/api/spotify/status"),
+  spotifyPlaylists: (offset = 0, limit = 50) =>
+    request<{ playlists: SpotifyPlaylistSummary[]; total: number; likedSongs: { trackCount: number } | null }>(
+      `/api/spotify/playlists?offset=${offset}&limit=${limit}`,
+    ),
+  spotifyDisconnect: () => request<{ connected: boolean }>("/api/spotify/link", { method: "DELETE" }),
 
   player: () => request<PlayerState>("/api/player"),
   play: (payload: { trackId?: number; trackIds?: number[]; context?: string | null; startIndex?: number } = {}) =>
@@ -174,6 +297,14 @@ export const api = {
   toggle: () => request<PlayerState>("/api/player/toggle", { method: "PUT" }),
   seek: (positionMs: number) => request<PlayerState>("/api/player/seek", { method: "PUT", body: JSON.stringify({ positionMs }) }),
   next: () => request<PlayerState>("/api/player/next", { method: "PUT" }),
+  /**
+   * Report that a track played to its natural end. The server applies the repeat rules
+   * and ignores a report for a track it has already moved past, so every open client can
+   * send it without double-skipping. Older servers do not have it (404): their ticker
+   * advances on its own, so the caller treats that as "nothing to do".
+   */
+  finished: (trackId: number, queueIndex: number) =>
+    request<PlayerState>("/api/player/finished", { method: "PUT", body: JSON.stringify({ trackId, queueIndex }) }),
   previous: () => request<PlayerState>("/api/player/previous", { method: "PUT" }),
   volume: (volume: number) => request<PlayerState>("/api/player/volume", { method: "PUT", body: JSON.stringify({ volume }) }),
   /** Mute is its own flag, not volume = 0, so unmuting restores the previous level. */
@@ -192,6 +323,10 @@ export const api = {
       signedIn: boolean;
       googleEnabled: boolean;
       requireLogin: boolean;
+      /** the MOUSA_TOKEN gate lets this client through (true when the server has no token) */
+      tokenAccepted?: boolean;
+      /** people may create their own account (false: closed sign-up, accounts from the owner) */
+      signUpEnabled?: boolean;
     }>("/api/me"),
 
   deviceTokens: () =>
@@ -216,12 +351,33 @@ export function streamUrl(trackId: number): string {
   return `/api/tracks/${trackId}/stream${current ? `?token=${encodeURIComponent(current)}` : ""}`;
 }
 
-export function coverUrl(track: Track): string | null {
+/** Cover art for a track: our own cached cover first, then the remote thumbnail. */
+export function coverUrl(track: Pick<Track, "artUrl" | "thumbnailUrl">): string | null {
   if (track.artUrl) {
     const current = token();
-    return current ? `${track.artUrl}?token=${encodeURIComponent(current)}` : track.artUrl;
+    if (!current) return track.artUrl;
+    // image requests carry no Authorization header, so the token rides in the query
+    return `${track.artUrl}${track.artUrl.includes("?") ? "&" : "?"}token=${encodeURIComponent(current)}`;
   }
-  return track.thumbnailUrl;
+  return track.thumbnailUrl || null;
+}
+
+/** Media Session artwork is fetched by the OS (lock screen, car), so it needs absolute URLs. */
+export function absoluteUrl(path: string): string {
+  try {
+    return new URL(path, window.location.href).href;
+  } catch {
+    return path;
+  }
+}
+
+/**
+ * Where "Connect Spotify" navigates. A top-level navigation carries no Authorization
+ * header, so a stored server token rides in the query (the session cookie goes by itself).
+ */
+export function spotifyConnectUrl(): string {
+  const current = token();
+  return `/api/spotify/connect${current ? `?token=${encodeURIComponent(current)}` : ""}`;
 }
 
 export function playerEventsUrl(): string {

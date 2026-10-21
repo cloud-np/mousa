@@ -5,7 +5,7 @@
  * JS booleans and undefined throw, so everything goes through bool()/nullish().
  */
 import { Database } from "bun:sqlite";
-import { DB_PATH } from "./config.ts";
+import { DB_PATH, isReadOnlyPath } from "./config.ts";
 import { log } from "./util.ts";
 
 export const db = new Database(DB_PATH, { create: true, readwrite: true });
@@ -34,7 +34,15 @@ CREATE TABLE IF NOT EXISTS tracks (
   source         TEXT NOT NULL DEFAULT 'youtube',
   added_at       INTEGER NOT NULL,
   play_count     INTEGER NOT NULL DEFAULT 0,
-  last_played_at INTEGER
+  last_played_at INTEGER,
+  -- added later; existing databases get them from migrateTracks()
+  album_artist   TEXT,
+  track_number   INTEGER,
+  disc_number    INTEGER,
+  file_mtime     INTEGER,
+  -- 1 while the file is not on disk. The row is kept so playlists, history and queues
+  -- survive an unmounted drive or a moved folder; the next scan that finds it clears it.
+  missing        INTEGER NOT NULL DEFAULT 0
 );
 CREATE UNIQUE INDEX IF NOT EXISTS tracks_video_id_unique ON tracks(video_id) WHERE video_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist);
@@ -81,7 +89,12 @@ CREATE TABLE IF NOT EXISTS downloads (
   user_id       TEXT,
   created_at    INTEGER NOT NULL,
   started_at    INTEGER,
-  finished_at   INTEGER
+  finished_at   INTEGER,
+  -- the clean Spotify-side title/artist/album to tag the file with; kept on the row so a
+  -- queue that outlives a restart still tags it (existing databases: migrateDownloads())
+  hint_title    TEXT,
+  hint_artist   TEXT,
+  hint_album    TEXT
 );
 CREATE INDEX IF NOT EXISTS downloads_status_idx ON downloads(status, id);
 CREATE INDEX IF NOT EXISTS downloads_video_idx ON downloads(video_id);
@@ -160,6 +173,97 @@ CREATE TABLE IF NOT EXISTS player_states (
   session_id    TEXT NOT NULL,
   updated_at    INTEGER NOT NULL
 );
+
+-- Every playlist a download should land in. One job per video, but two imports that
+-- share a song both want it, so the targets live here rather than on the job row
+-- (whose playlist_id/position columns are the legacy single target, still honoured).
+-- Created with IF NOT EXISTS, so an existing database picks it up on the next boot.
+CREATE TABLE IF NOT EXISTS download_targets (
+  job_id      INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+  user_id     TEXT NOT NULL,
+  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  position    INTEGER,
+  PRIMARY KEY (job_id, playlist_id)
+);
+CREATE INDEX IF NOT EXISTS download_targets_user_idx ON download_targets(user_id);
+
+-- ---------------------------------------------------------------- whole-playlist imports
+-- A persistent background job per imported list (imports.ts). The whole source list is
+-- stored up front, one row per position, and matched a batch at a time; everything a job
+-- knows lives here, so a restart picks it up where it stopped. playlist_id is not a
+-- foreign key: a deleted playlist must not silently delete the job's history.
+CREATE TABLE IF NOT EXISTS import_jobs (
+  id               INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id          TEXT NOT NULL,
+  playlist_id      INTEGER NOT NULL,
+  name             TEXT NOT NULL,
+  source           TEXT NOT NULL,              -- spotify | liked | pasted
+  via              TEXT NOT NULL,              -- api | embed | pasted
+  source_url       TEXT,
+  -- what "the same source" means for dedupe: the canonical link, 'liked', or a hash of pasted text
+  source_key       TEXT NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'running',
+  batch_size       INTEGER NOT NULL,
+  truncated        INTEGER NOT NULL DEFAULT 0,
+  truncated_reason TEXT,
+  next_batch_at    INTEGER,
+  waiting_reason   TEXT,
+  -- current rate-limit backoff step in ms (0 = none); doubles per failed batch
+  backoff_ms       INTEGER NOT NULL DEFAULT 0,
+  error            TEXT,
+  created_at       INTEGER NOT NULL,
+  updated_at       INTEGER NOT NULL,
+  finished_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS import_jobs_user_idx ON import_jobs(user_id, id);
+CREATE INDEX IF NOT EXISTS import_jobs_status_idx ON import_jobs(status, id);
+
+CREATE TABLE IF NOT EXISTS import_job_tracks (
+  job_id            INTEGER NOT NULL REFERENCES import_jobs(id) ON DELETE CASCADE,
+  position          INTEGER NOT NULL,          -- 0-based source position = playlist order
+  title             TEXT NOT NULL,
+  artist            TEXT NOT NULL DEFAULT '',
+  album             TEXT,
+  duration_ms       INTEGER,
+  status            TEXT NOT NULL DEFAULT 'pending',
+  confidence        REAL NOT NULL DEFAULT 0,
+  match_json        TEXT,
+  alternatives_json TEXT,
+  video_id          TEXT,                      -- the chosen match, for joins with downloads/tracks
+  track_id          INTEGER,
+  placed            INTEGER NOT NULL DEFAULT 0,
+  attempts          INTEGER NOT NULL DEFAULT 0,  -- searches that errored for this track alone
+  last_error        TEXT,
+  PRIMARY KEY (job_id, position)
+);
+CREATE INDEX IF NOT EXISTS import_job_tracks_status_idx ON import_job_tracks(job_id, status, position);
+CREATE INDEX IF NOT EXISTS import_job_tracks_unplaced_idx ON import_job_tracks(video_id) WHERE placed = 0;
+
+-- ---------------------------------------------------------------- Connect Spotify
+-- One Spotify account per mousa account (Authorization Code + PKCE). The tokens never
+-- leave the server.
+CREATE TABLE IF NOT EXISTS spotify_links (
+  user_id         TEXT PRIMARY KEY,
+  spotify_user_id TEXT NOT NULL,
+  display_name    TEXT,
+  access_token    TEXT NOT NULL,
+  refresh_token   TEXT,
+  expires_at      INTEGER NOT NULL,
+  scope           TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+-- A sign-in to Spotify in progress: the PKCE verifier and the account it is for, keyed by
+-- the OAuth state. Single use, and only valid for ten minutes.
+CREATE TABLE IF NOT EXISTS spotify_auth_states (
+  state         TEXT PRIMARY KEY,
+  user_id       TEXT NOT NULL,
+  verifier      TEXT NOT NULL,
+  redirect_uri  TEXT NOT NULL,
+  return_origin TEXT,
+  created_at    INTEGER NOT NULL
+);
 `;
 
 db.exec(SCHEMA);
@@ -196,6 +300,27 @@ function migrate(): void {
   log("db", `schema migrated to v${SCHEMA_VERSION} (user data now per-account)`);
 }
 
+/**
+ * Library columns: album artist, track/disc numbers, file mtime (so a retagged file is
+ * re-read) and the `missing` flag (a scan never deletes rows). Not gated on user_version:
+ * every step checks PRAGMA table_info, so this is safe on each boot and on a database of
+ * any age, and it never collides with a version bump made elsewhere.
+ */
+function migrateTracks(): void {
+  addColumnIfMissing("tracks", "album_artist", "TEXT");
+  addColumnIfMissing("tracks", "track_number", "INTEGER");
+  addColumnIfMissing("tracks", "disc_number", "INTEGER");
+  addColumnIfMissing("tracks", "file_mtime", "INTEGER");
+  addColumnIfMissing("tracks", "missing", "INTEGER NOT NULL DEFAULT 0");
+}
+
+/** Tag hints for queued downloads (whole-playlist imports outlive restarts). Idempotent. */
+function migrateDownloads(): void {
+  addColumnIfMissing("downloads", "hint_title", "TEXT");
+  addColumnIfMissing("downloads", "hint_artist", "TEXT");
+  addColumnIfMissing("downloads", "hint_album", "TEXT");
+}
+
 /** SQLite has no "ADD COLUMN IF NOT EXISTS", so check first. */
 function addColumnIfMissing(table: string, column: string, definition: string): void {
   const columns = db.query(`PRAGMA table_info(${table})`).all() as { name: string }[];
@@ -225,6 +350,12 @@ export interface TrackRow {
   added_at: number;
   play_count: number;
   last_played_at: number | null;
+  album_artist: string | null;
+  track_number: number | null;
+  disc_number: number | null;
+  /** ms since epoch, truncated; null for rows written before mtimes were tracked */
+  file_mtime: number | null;
+  missing: number;
 }
 
 export interface ExportTrack {
@@ -248,6 +379,13 @@ export interface ExportTrack {
   addedAt: number;
   playCount: number;
   lastPlayedAt: number | null;
+  albumArtist: string | null;
+  trackNumber: number | null;
+  discNumber: number | null;
+  /** Lives in a read-only library folder (MOUSA_LIBRARY_DIRS): never deleted from disk. */
+  readOnly: boolean;
+  /** The file is not on disk right now; the row stays so playlists keep it. */
+  missing: boolean;
 }
 
 export function toTrack(row: TrackRow): ExportTrack {
@@ -272,6 +410,11 @@ export function toTrack(row: TrackRow): ExportTrack {
     addedAt: row.added_at,
     playCount: row.play_count,
     lastPlayedAt: row.last_played_at,
+    albumArtist: row.album_artist ?? null,
+    trackNumber: row.track_number ?? null,
+    discNumber: row.disc_number ?? null,
+    readOnly: isReadOnlyPath(row.file_path),
+    missing: !!row.missing,
   };
 }
 
@@ -338,3 +481,5 @@ export function jsonSetting<T>(key: string, fallback: T): T {
 // Run the migration last: it calls tx(), which reads module-level `let` bindings that
 // would still be in the temporal dead zone if this sat next to the schema.
 migrate();
+migrateTracks();
+migrateDownloads();

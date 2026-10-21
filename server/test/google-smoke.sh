@@ -6,7 +6,7 @@
 # the authorize URL is built correctly, the redirect_uri follows the host the user actually
 # reached (not a hardcoded localhost — that silently breaks sign-in from any other device),
 # a forged Host header cannot redirect the callback elsewhere, and email + password keeps
-# working with Google enabled alongside it.
+# working with Google enabled alongside it (sign-up stays closed; the account is seeded).
 set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -54,7 +54,10 @@ print(u.parse_qs(u.urlparse(url).query).get(sys.argv[2], ['(none)'])[0])" "$1" "
 }
 
 echo "== starting a Google-enabled server on :$PORT =="
-MOUSA_PORT="$PORT" MOUSA_DATA_DIR="$DATA_DIR" \
+# MOUSA_AUTH_RATE_LIMIT=0: the suite starts more sign-ins than the 3 per 10s Better Auth allows
+# one client. Its own music folder: nothing here needs a library.
+MUSIC="${MOUSA_MUSIC_DIR:-$DATA_DIR/music}"
+MOUSA_PORT="$PORT" MOUSA_DATA_DIR="$DATA_DIR" MOUSA_MUSIC_DIR="$MUSIC" MOUSA_AUTH_RATE_LIMIT=0 \
   GOOGLE_CLIENT_ID="dummy-client-id.apps.googleusercontent.com" \
   GOOGLE_CLIENT_SECRET="dummy-secret" \
   bun run "$REPO/server/src/index.ts" > "$LOG" 2>&1 &
@@ -105,12 +108,19 @@ esac
 
 echo "== password login still works alongside Google =="
 EMAIL="both-$(date +%s)-$$@example.com"
-check "sign-up with email + password" "200" \
-  "$(curl -s -o /dev/null -w '%{http_code}' -c "$DATA_DIR/cookies" \
+check "sign-up is closed, Google or not" "400" \
+  "$(curl -s -o /dev/null -w '%{http_code}' \
        -H "Origin: http://localhost:$PORT" -H "Content-Type: application/json" \
        -d "{\"email\":\"$EMAIL\",\"password\":\"password12345\",\"name\":\"Both Methods\"}" \
        -X POST "$BASE/api/auth/sign-up/email")"
-check "session is real after sign-up" "$EMAIL" \
+check "the account comes from seed:user instead" "0" \
+  "$(MOUSA_DATA_DIR="$DATA_DIR" MOUSA_MUSIC_DIR="$MUSIC" bun "$REPO/server/scripts/seed-user.ts" "$EMAIL" password12345 Both Methods >/dev/null 2>&1; echo $?)"
+check "sign-in with email + password" "200" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -c "$DATA_DIR/cookies" \
+       -H "Origin: http://localhost:$PORT" -H "Content-Type: application/json" \
+       -d "{\"email\":\"$EMAIL\",\"password\":\"password12345\"}" \
+       -X POST "$BASE/api/auth/sign-in/email")"
+check "session is real after sign-in" "$EMAIL" \
   "$(curl -s -b "$DATA_DIR/cookies" "$BASE/api/me" | python3 -c "
 import json,sys;d=json.load(sys.stdin);print((d.get('user') or {}).get('email') or '')")"
 check "sign-out" "200" \
@@ -126,10 +136,8 @@ check "wrong password is rejected" "401" \
        -H "Content-Type: application/json" \
        -d "{\"email\":\"$EMAIL\",\"password\":\"not-the-password\"}" \
        -X POST "$BASE/api/auth/sign-in/email")"
-check "short password is refused at sign-up" "400" \
-  "$(curl -s -o /dev/null -w '%{http_code}' -H "Origin: http://localhost:$PORT" \
-       -H "Content-Type: application/json" -d '{"email":"shorty@example.com","password":"short","name":"S"}' \
-       -X POST "$BASE/api/auth/sign-up/email")"
+check "seed:user refuses a short password" "1" \
+  "$(MOUSA_DATA_DIR="$DATA_DIR" MOUSA_MUSIC_DIR="$MUSIC" bun "$REPO/server/scripts/seed-user.ts" shorty@example.com short >/dev/null 2>&1; echo $?)"
 
 echo "== the OAuth callback route is mounted =="
 # With no state/code it must answer with a provider error, never "no route".

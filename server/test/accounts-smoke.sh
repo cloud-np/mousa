@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Verify the better-auth account layer and per-account data isolation.
+# Verify the account layer (@cloud-np/auth on better-auth, sign-up closed) and per-account
+# data isolation.
 #
 # Spawns its own server on a spare port with a temporary data dir, like auth-smoke.sh and
 # google-smoke.sh. Running it against a live instance leaves guest accounts and playlist
@@ -44,7 +45,9 @@ else
 fi
 
 echo "== starting an isolated server on :$PORT =="
-MOUSA_PORT="$PORT" MOUSA_DATA_DIR="$DATA_DIR" MOUSA_MUSIC_DIR="$MUSIC_DIR" \
+# MOUSA_REQUIRE_LOGIN=0: this suite covers the guest flow (anonymous sessions, linking a guest
+# into a real account). Sign-in required, the default, is covered by login.test.ts.
+MOUSA_REQUIRE_LOGIN=0 MOUSA_PORT="$PORT" MOUSA_DATA_DIR="$DATA_DIR" MOUSA_MUSIC_DIR="$MUSIC_DIR" \
   bun run "$REPO/server/src/index.ts" > "$LOG" 2>&1 &
 SERVER_PID=$!
 
@@ -92,6 +95,8 @@ check "A signedIn=false (anonymous)" "False" "$(python3 -c "
 import json;d=json.loads('''$ME_A''');print(d.get('signedIn'))")"
 check "google disabled without creds" "False" "$(python3 -c "
 import json;d=json.loads('''$ME_A''');print(d.get('googleEnabled'))")"
+check "sign-up reported closed" "False" "$(python3 -c "
+import json;d=json.loads('''$ME_A''');print(d.get('signUpEnabled'))")"
 
 echo "=== A creates a playlist ==="
 NEW=$(curl -s -b $JAR_A -H "Content-Type: application/json" \
@@ -137,11 +142,20 @@ check "anonymous account may not mint a token" "403" \
        -d '{"label":"nope"}' "$BASE/api/device-tokens")"
 
 CAR_EMAIL="car-test-$(date +%s)-$$@example.com"
+# sign-up is closed: the account comes from the operator's CLI, on the same database
+check "sign-up is closed" "400" \
+  "$(curl -s -o /dev/null -w '%{http_code}' -H "Origin: $ORIGIN" -H "Content-Type: application/json" \
+       -d "{\"email\":\"$CAR_EMAIL\",\"password\":\"carpassword123\",\"name\":\"Car Tester\"}" \
+       -X POST "$BASE/api/auth/sign-up/email")"
+MOUSA_DATA_DIR="$DATA_DIR" MOUSA_MUSIC_DIR="$MUSIC_DIR" bun "$REPO/server/scripts/seed-user.ts" "$CAR_EMAIL" carpassword123 Car Tester \
+  | sed 's/^/  /'
 curl -s -c $JAR_CAR -H "Origin: $ORIGIN" -H "Content-Type: application/json" \
-  -d "{\"email\":\"$CAR_EMAIL\",\"password\":\"carpassword123\",\"name\":\"Car Tester\"}" \
-  -X POST "$BASE/api/auth/sign-up/email" -o $DATA_DIR/car.json -w "  signup http=%{http_code}\n"
-echo "  signed up: $(python3 -c "
+  -d "{\"email\":\"$CAR_EMAIL\",\"password\":\"carpassword123\"}" \
+  -X POST "$BASE/api/auth/sign-in/email" -o $DATA_DIR/car.json -w "  sign-in http=%{http_code}\n"
+echo "  signed in: $(python3 -c "
 import json;print((json.load(open('$DATA_DIR/car.json')).get('user') or {}).get('email','?'))")"
+check "the seeded account is real and signed in" "True" "$(curl -s -b $JAR_CAR "$BASE/api/me" | python3 -c "
+import json,sys;print(json.load(sys.stdin).get('signedIn'))")"
 
 TOKEN_RESP=$(curl -s -b $JAR_CAR -H "Content-Type: application/json" -d '{"label":"car"}' \
   "$BASE/api/device-tokens")

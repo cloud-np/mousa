@@ -15,6 +15,13 @@
   --radius: 10px;
   --sidebar-w: 268px;
   --player-h: 92px;
+  /* The player bar's real height, home-indicator inset included. main.ts measures it
+     (it grows a row on phones); this is the first-paint guess. */
+  --pb-h: calc(var(--player-h) + env(safe-area-inset-bottom, 0px));
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
 }
 
 * {
@@ -96,8 +103,17 @@ select:focus {
 
 .shell {
   display: grid;
-  grid-template-columns: var(--sidebar-w) 1fr;
-  height: calc(100vh - var(--player-h));
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  height: calc(100vh - var(--pb-h));
+  /* dvh: on iOS 100vh is taller than what is visible while Safari's bars show */
+  height: calc(100dvh - var(--pb-h));
+  /* installed on iOS the page runs under the status bar (black-translucent) */
+  padding-top: var(--safe-top);
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+}
+.banner:not(.hidden) + .shell {
+  padding-top: 0;
 }
 
 .sidebar {
@@ -107,7 +123,11 @@ select:focus {
   padding: 18px 14px;
   background: var(--bg-soft);
   border-right: 1px solid var(--line);
-  overflow: hidden;
+  overflow-x: hidden;
+  /* A window too short for everything scrolls the sidebar. It used to clip it, and the
+     playlist list — the only part that can shrink — was squeezed to nothing. */
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .brand {
@@ -161,8 +181,9 @@ select:focus {
 .playlists {
   display: flex;
   flex-direction: column;
-  min-height: 0;
-  flex: 1;
+  /* always room for the head and a few playlists; the list scrolls inside what is left */
+  min-height: 150px;
+  flex: 1 1 auto;
 }
 .playlists-head {
   display: flex;
@@ -197,15 +218,57 @@ select:focus {
   color: var(--text);
 }
 .pl-name {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+/* How many tracks the playlist holds. A pill, so a bare number reads as a count, and it
+   never shrinks or wraps whatever the name does. */
+.pl-count {
+  flex: 0 0 auto;
+  min-width: 24px;
+  padding: 1px 7px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.playlist-link:hover .pl-count,
+.playlist-link.active .pl-count {
+  color: var(--text);
 }
 .sidebar-stats {
   padding: 0 8px;
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* Short desktop windows (a laptop with the browser's toolbars): tighten the sidebar so the
+   playlists keep their room instead of the account block and the stats taking it all. */
+@media (min-width: 901px) and (max-height: 820px) {
+  .sidebar {
+    gap: 8px;
+    padding-top: 12px;
+    padding-bottom: 12px;
+  }
+  .nav-item {
+    padding: 5px 12px;
+  }
+  /* (.sidebar .account: the plain .account rule sits further down and would win) */
+  .sidebar .account {
+    margin-top: 0;
+    padding-top: 8px;
+  }
+  /* the Google button explains the setup when it is clicked */
+  .account-hint {
+    display: none;
+  }
 }
 
 .view {
@@ -716,15 +779,43 @@ h2 {
   left: 0;
   right: 0;
   bottom: 0;
-  height: var(--player-h);
+  height: calc(var(--player-h) + var(--safe-bottom));
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(320px, 2fr) minmax(0, 1fr);
   align-items: center;
   gap: 18px;
-  padding: 0 20px;
+  padding: 0 max(20px, var(--safe-right)) var(--safe-bottom) max(20px, var(--safe-left));
   background: var(--bg-soft);
   border-top: 1px solid var(--line);
   z-index: 30;
+}
+
+/* The server is playing but this browser wants a tap first (autoplay policy). Without
+   this the tab showed a pause button and a frozen clock while staying silent. */
+.listen-here {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 10px);
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 18px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #05230f;
+  font-weight: 700;
+  white-space: nowrap;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  animation: toast-in 0.16s ease;
+}
+.listen-here svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+.listen-here:hover {
+  background: var(--accent-strong);
 }
 .pb-left {
   display: flex;
@@ -792,7 +883,6 @@ input[type="range"].seek {
 }
 input[type="range"].volume {
   width: 110px;
-  background: linear-gradient(to right, var(--text) 0%, #4a4a52 0%);
 }
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none;
@@ -819,9 +909,9 @@ input[type="range"]::-moz-range-thumb {
 
 .drawer {
   position: fixed;
-  top: 0;
+  top: var(--safe-top);
   right: 0;
-  bottom: var(--player-h);
+  bottom: var(--pb-h);
   width: 380px;
   max-width: 92vw;
   background: var(--bg-soft);
@@ -928,7 +1018,8 @@ input[type="range"]::-moz-range-thumb {
 .toasts {
   position: fixed;
   left: 50%;
-  bottom: calc(var(--player-h) + 16px);
+  bottom: calc(var(--pb-h) + 16px);
+  max-width: calc(100vw - 24px);
   transform: translateX(-50%);
   z-index: 60;
   pointer-events: none;
@@ -958,46 +1049,59 @@ input[type="range"]::-moz-range-thumb {
   }
 }
 
-/* ---------------------------------------------------------------- narrow / car screens */
+/* ---------------------------------------------------------------- narrow screens (phones, tablets) */
 
 @media (max-width: 900px) {
   :root {
     --sidebar-w: 0px;
   }
   .shell {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto 1fr;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
   }
-  /* The sidebar collapses into a horizontally scrollable top bar so navigation
-     and playlists stay reachable on phones and car screens instead of vanishing. */
+  /* The sidebar becomes a compact top bar: the views and the account share the first
+     row, the playlists scroll sideways under it. Nothing is hidden that has no other way
+     in — the account chip (just the avatar here) opens sign-in, car access and sign-out. */
   .sidebar {
-    flex-direction: row;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "nav account"
+      "playlists playlists";
     align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
+    gap: 6px 10px;
+    padding: 8px 12px 6px;
     border-right: 0;
     border-bottom: 1px solid var(--line);
-    overflow-x: auto;
-    overflow-y: hidden;
+    overflow: hidden;
   }
   .brand,
-  .account,
   .sidebar-stats {
     display: none;
   }
   .nav {
+    grid-area: nav;
     flex-direction: row;
-    flex: 0 0 auto;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .nav::-webkit-scrollbar,
+  .playlist-ul::-webkit-scrollbar {
+    display: none;
   }
   .nav-item {
-    padding: 8px 12px;
+    flex: 0 0 auto;
+    gap: 6px;
+    padding: 8px 11px;
     white-space: nowrap;
   }
   .playlists {
+    grid-area: playlists;
     flex-direction: row;
     align-items: center;
-    flex: 1 1 auto;
     min-width: 0;
+    min-height: 0;
   }
   .playlists-head {
     padding: 0 2px 0 0;
@@ -1013,44 +1117,160 @@ input[type="range"]::-moz-range-thumb {
     overflow-y: hidden;
     gap: 4px;
     padding-bottom: 2px;
+    scrollbar-width: none;
   }
   .playlist-ul li {
     flex: 0 0 auto;
+    /* a long name is cut with an ellipsis instead of pushing its count off-screen */
+    max-width: min(76vw, 260px);
   }
   .playlist-link {
-    width: auto;
+    /* fills its (capped) list item, so the name is what gives way, never the count */
+    width: 100%;
     white-space: nowrap;
-    padding: 8px 12px;
+    padding: 7px 12px;
   }
+
   .view {
-    padding: 18px 16px 40px;
+    padding: 18px max(16px, var(--safe-right)) 40px max(16px, var(--safe-left));
   }
+  .view-head h1 {
+    font-size: 26px;
+  }
+  .playlist-hero {
+    align-items: center;
+    gap: 16px;
+  }
+  .playlist-hero h1 {
+    font-size: 26px;
+  }
+  .art-lg {
+    width: 112px;
+    height: 112px;
+  }
+
+  /* Player bar: now playing + queue/mute/volume on top, transport and seek below. */
   .playerbar {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "left right"
+      "center center";
     height: auto;
-    padding: 10px 14px;
-    gap: 8px;
+    gap: 4px 10px;
+    padding: 8px max(12px, var(--safe-right)) calc(6px + var(--safe-bottom)) max(12px, var(--safe-left));
   }
-  .pb-left,
+  .pb-left {
+    grid-area: left;
+    gap: 10px;
+  }
   .pb-right {
-    display: none;
+    grid-area: right;
+    gap: 2px;
   }
+  .pb-center {
+    grid-area: center;
+    flex-direction: column-reverse;
+    gap: 2px;
+  }
+  .pb-left .art-md {
+    width: 44px;
+    height: 44px;
+  }
+  .pb-controls {
+    gap: 16px;
+  }
+  .playerbar .icon-btn {
+    width: 40px;
+    height: 40px;
+  }
+  .playerbar .icon-btn.play {
+    width: 48px;
+    height: 48px;
+  }
+  .playerbar .icon-btn.tiny {
+    width: 32px;
+    height: 32px;
+  }
+  input[type="range"].volume {
+    width: 88px;
+  }
+  /* no hover on touch: the thumbs are always visible, and the track is a bigger target */
+  input[type="range"].seek,
+  input[type="range"].volume {
+    height: 5px;
+  }
+  input[type="range"]::-webkit-slider-thumb {
+    opacity: 1;
+    width: 16px;
+    height: 16px;
+  }
+
   .track-row {
-    grid-template-columns: 34px 44px minmax(0, 1fr) auto 46px;
+    grid-template-columns: 30px 44px minmax(0, 1fr) auto 42px;
+    gap: 10px;
   }
   .col-album {
     display: none;
   }
   .result-row {
-    grid-template-columns: 34px 44px minmax(0, 1fr) auto;
+    grid-template-columns: 30px 44px minmax(0, 1fr) auto;
+    gap: 10px;
   }
   .result-row .col-duration {
     display: none;
   }
+  .import-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .import-row .col-match {
+    grid-column: 1 / -1;
+    grid-row: 2;
+  }
   .drawer {
-    bottom: auto;
-    top: 0;
-    height: 100%;
+    width: 100%;
+    max-width: 100%;
+  }
+  .modal-card {
+    max-height: calc(100dvh - var(--safe-top) - var(--safe-bottom) - 40px);
+  }
+}
+
+/* Phones: keep the title readable — the less common row actions stay on the desktop. */
+@media (max-width: 600px) {
+  .track-row {
+    grid-template-columns: 24px 40px minmax(0, 1fr) auto;
+  }
+  .track-row .col-duration,
+  .track-row [data-action="queue-add"],
+  .track-row [data-action="delete-track"] {
+    display: none;
+  }
+  .card-grid {
+    grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+    gap: 12px;
+  }
+  .card {
+    padding: 10px;
+  }
+  .search-bar {
+    padding: 6px 12px;
+  }
+}
+
+@media (max-width: 480px) {
+  /* iOS ignores page volume anyway (the hardware buttons own it); mute stays */
+  .pb-right input[type="range"].volume {
+    display: none;
+  }
+  .pb-controls {
+    gap: 10px;
+  }
+}
+
+/* Touch screens have no hover, so actions that only appeared on hover are always shown. */
+@media (hover: none) {
+  .icon-btn.danger-only {
+    opacity: 0.75;
   }
 }
 
@@ -1237,33 +1457,6 @@ img.avatar {
   line-height: 1.3;
 }
 
-.setup-steps {
-  margin: 12px 0;
-  padding-left: 18px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  color: var(--text-dim);
-  line-height: 1.45;
-}
-
-.setup-steps li::marker {
-  color: var(--accent);
-}
-
-.setup-steps em {
-  color: var(--text);
-  font-style: normal;
-}
-
-.setup-steps code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  color: var(--text);
-  background: var(--bg-soft);
-  padding: 1px 4px;
-  border-radius: 4px;
-}
 
 .modal-card .token-value {
   margin-top: 6px;
@@ -1286,4 +1479,641 @@ img.avatar {
 
 .linklike:hover {
   color: var(--accent);
+}
+
+/* ---------------------------------------------------------------- track states */
+
+/* The file is temporarily gone: still listed (it comes back), but it cannot play. */
+.track-row.missing,
+.queue-row.missing,
+.card.missing {
+  opacity: 0.45;
+}
+.track-row.missing .t-title::after {
+  content: " · file missing";
+  color: var(--text-dim);
+  font-weight: 400;
+  font-size: 12px;
+}
+.album-head {
+  list-style: none;
+  padding: 16px 10px 4px;
+  border-bottom: 1px solid var(--line);
+  margin-bottom: 4px;
+}
+.album-head:first-child {
+  padding-top: 0;
+}
+.track-row.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* ---------------------------------------------------------------- account chip, token */
+
+button.account-chip {
+  width: 100%;
+  text-align: left;
+  border-radius: var(--radius);
+}
+button.account-chip:hover {
+  background: var(--bg-hover);
+}
+.account-cta {
+  display: none;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+}
+
+.banner {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: max(10px, var(--safe-top));
+}
+.banner.hidden {
+  display: none;
+}
+.banner code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.modal {
+  padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+}
+
+/* After the account block above, so these win on phones. */
+@media (max-width: 900px) {
+  .account {
+    grid-area: account;
+    display: flex;
+    align-items: center;
+    padding: 0;
+    margin: 0;
+    border: 0;
+  }
+  .account > .btn,
+  .account .account-hint,
+  .account .account-actions,
+  .account .account-text {
+    display: none;
+  }
+  button.account-chip {
+    width: auto;
+    padding: 2px 8px 2px 2px;
+    gap: 6px;
+  }
+  .account-cta {
+    display: inline;
+  }
+}
+
+/* ---------------------------------------------------------------- sign-in page
+   With sign-in required (the default) nothing of the app shows until an account is signed
+   in: main.ts keeps <body data-auth> at "pending" while it asks the server, "gate" while
+   the sign-in page is up, and "app" once the app has booted. */
+
+body[data-auth="pending"] .shell,
+body[data-auth="pending"] .playerbar,
+body[data-auth="pending"] .drawer,
+body[data-auth="pending"] .banner,
+body[data-auth="gate"] .shell,
+body[data-auth="gate"] .playerbar,
+body[data-auth="gate"] .drawer,
+body[data-auth="gate"] .banner {
+  display: none;
+}
+
+.gate {
+  display: none;
+}
+body[data-auth="gate"] .gate {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  /* centred by the card's auto margins, which (unlike align-items: center) never push
+     the top of a tall card off-screen on a short phone */
+  align-items: flex-start;
+  overflow-y: auto;
+  padding: max(24px, var(--safe-top)) max(16px, var(--safe-right)) max(24px, var(--safe-bottom)) max(16px, var(--safe-left));
+  background: radial-gradient(120% 70% at 50% 0%, rgba(29, 185, 84, 0.12), transparent 60%), var(--bg);
+}
+.gate-card {
+  width: min(400px, 100%);
+  margin: auto 0;
+  padding: 28px 24px 22px;
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.gate-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.gate-logo {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+}
+.gate-title {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: -0.01em;
+}
+.gate-card p {
+  margin: 0;
+}
+.gate-card .form-col {
+  gap: 10px;
+  margin-top: 4px;
+}
+.gate-card .form-col input {
+  padding: 11px 12px;
+  /* 16px or iOS zooms the page in on focus */
+  font-size: 16px;
+}
+.gate-card .form-col .btn {
+  justify-content: center;
+  padding: 11px 14px;
+}
+.gate-card .divider {
+  margin: 4px 0;
+}
+.gate-card .modal-switch {
+  text-align: center;
+}
+@media (max-width: 480px) {
+  .gate-card {
+    padding: 22px 18px 18px;
+    border-radius: 14px;
+  }
+}
+
+/* ---------------------------------------------------------------- import jobs
+   The Import view (import-view.ts): the start form, one card per import job with its
+   review list, and Connect Spotify. */
+
+.import-start .search-bar {
+  margin-bottom: 8px;
+}
+.import-start .paste-section {
+  margin-top: 26px;
+}
+.import-jobs,
+.import-connect {
+  margin-top: 34px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+.import-jobs h2,
+.import-connect h2 {
+  margin-top: 0;
+}
+.ij-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.ij-file-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+/* the real file input stays in the label (a tap on the label opens the picker) but unseen */
+.file-pick {
+  position: relative;
+  overflow: hidden;
+}
+.file-pick input[type="file"] {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  width: 100%;
+  cursor: pointer;
+  font-size: 0;
+}
+.file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 4px 2px 12px;
+  border-radius: 999px;
+  border: 1px solid #1c3a26;
+  background: #0e2417;
+  font-size: 12.5px;
+}
+.file-chip .file-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--accent);
+  font-weight: 600;
+}
+.ij-text-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ij-warn {
+  color: var(--warn);
+}
+.ij-error-text {
+  color: #ff9a9d;
+}
+
+.ij-card {
+  padding: 14px 16px;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  min-width: 0;
+}
+.ij-card.focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent) inset;
+}
+.ij-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.ij-title {
+  min-width: 0;
+}
+.ij-title h3 {
+  margin: 0 0 2px;
+  font-size: 16px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ij-status {
+  flex: none;
+}
+.spinner.tiny {
+  width: 10px;
+  height: 10px;
+  border-width: 2px;
+}
+.ij-bar {
+  position: relative;
+  height: 6px;
+  margin: 12px 0 6px;
+  border-radius: 3px;
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+.ij-bar span {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: 3px;
+  transition: width 0.35s ease;
+}
+/* matched so far (the cursor), and over it what is already in the playlist */
+.ij-bar-matched {
+  background: #1f5e36;
+}
+.ij-bar-placed {
+  background: var(--accent);
+}
+.ij-progress {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 14px;
+  font-variant-numeric: tabular-nums;
+}
+.ij-placed b {
+  color: var(--accent);
+}
+.ij-line {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+.ij-countdown {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.ij-counts {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: 10px 0 0;
+  padding: 0;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.ij-counts b {
+  color: var(--text);
+}
+.ij-counts li.zero {
+  opacity: 0.55;
+}
+.ij-counts li[data-count="review"]:not(.zero) b,
+.ij-counts li[data-count="unmatched"]:not(.zero) b {
+  color: var(--warn);
+}
+.ij-counts li[data-count="failed"]:not(.zero) b {
+  color: var(--danger);
+}
+.ij-note {
+  margin: 8px 0 0;
+  color: var(--accent);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.ij-note svg {
+  width: 14px;
+  height: 14px;
+  fill: currentColor;
+}
+.ij-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 12px;
+}
+.btn.on {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.ij-n {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.8;
+}
+
+.callout {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--line);
+  background: var(--bg-raised);
+}
+.callout.warn {
+  border-color: #3d2f13;
+  background: #1d170b;
+}
+.callout p {
+  margin: 0 0 6px;
+  overflow-wrap: anywhere;
+}
+.callout code,
+.import-connect code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+}
+.ij-uri {
+  display: block;
+  margin: 6px 0 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  color: var(--accent-strong);
+  word-break: break-all;
+  user-select: all;
+}
+.ij-extend {
+  margin-top: 10px;
+}
+.ij-extend textarea {
+  width: 100%;
+  margin: 6px 0 8px;
+  resize: vertical;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+}
+
+/* the review list */
+.ij-review-tabs:not(:empty) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.seg {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 16px;
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+}
+.seg-btn {
+  padding: 5px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-dim);
+}
+.seg-btn.on {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.ij-review-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ij-review-list.loading {
+  opacity: 0.6;
+}
+.ij-item {
+  padding: 10px 12px;
+  border-radius: var(--radius);
+  background: var(--bg);
+  border: 1px solid var(--line);
+  min-width: 0;
+}
+.ij-item-head {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.ij-cands {
+  list-style: none;
+  margin: 8px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ij-cand {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 8px;
+  background: var(--bg-soft);
+}
+.ij-cand.current {
+  box-shadow: inset 2px 0 0 var(--danger);
+}
+.ij-cand-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 500;
+}
+.ij-more {
+  margin-top: 4px;
+}
+.ij-more summary {
+  cursor: pointer;
+  padding: 4px 2px;
+  color: var(--text-dim);
+}
+.ij-none,
+.ij-empty,
+.ij-loading,
+.ij-range {
+  margin: 8px 0 0;
+}
+.ij-loading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ij-manual {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+.ij-manual input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 7px 10px;
+  font-size: 13px;
+}
+.ij-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+/* Connect Spotify */
+.sp-who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 12px;
+}
+.sp-list {
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.sp-row {
+  display: grid;
+  grid-template-columns: 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 7px 10px;
+  border-radius: 8px;
+}
+.sp-row:hover {
+  background: var(--bg-hover);
+}
+.sp-heart {
+  color: #fff;
+  background: linear-gradient(135deg, #4b2bd6, #8e7cf0);
+}
+.sp-note {
+  margin-top: 2px;
+  color: var(--warn);
+}
+
+@media (max-width: 900px) {
+  /* 16px or iOS zooms the page in when one of these is focused */
+  .import-start input,
+  .import-start textarea,
+  .ij-extend textarea,
+  .ij-manual input {
+    font-size: 16px;
+  }
+  .ij-card {
+    padding: 12px;
+  }
+}
+
+@media (max-width: 600px) {
+  .ij-item {
+    padding: 10px;
+  }
+  .ij-item-head {
+    grid-template-columns: 24px minmax(0, 1fr);
+  }
+  .ij-item-head .pill {
+    grid-column: 2;
+    justify-self: start;
+  }
+  /* a candidate's title gets the whole width; its two buttons go underneath */
+  .ij-cand {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .ij-cand .col-main {
+    grid-column: 1 / -1;
+  }
+  .ij-cand .btn.ghost {
+    justify-self: start;
+  }
+  .ij-manual {
+    flex-wrap: wrap;
+  }
+  .seg-btn {
+    padding: 5px 10px;
+  }
+  .ij-manual input {
+    flex-basis: 100%;
+  }
+  .ij-text-row {
+    flex-wrap: wrap;
+  }
+  .ij-text-row input {
+    flex-basis: 100%;
+  }
+  .ij-top {
+    flex-direction: column;
+    gap: 6px;
+  }
+  .ij-title h3 {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .sp-row {
+    gap: 10px;
+    padding: 7px 4px;
+  }
 }
