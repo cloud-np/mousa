@@ -43,12 +43,16 @@
 
         <div id="account" class="account"></div>
         <div id="sidebar-stats" class="sidebar-stats"></div>
+        <!-- phones only: the sidebar shrinks to a top bar, this view's title next to the account (mobile.ts) -->
+        <div id="topbar" class="topbar"></div>
       </aside>
 
       <main id="view" class="view" tabindex="-1"></main>
     </div>
 
     <footer id="playerbar" class="playerbar"></footer>
+    <!-- phones only: Spotify-style bottom tabs (mobile.ts) -->
+    <nav id="tabbar" class="tabbar" aria-label="Main"></nav>
     <aside id="queue" class="drawer"></aside>
     <!-- the sign-in page, shown instead of everything above while sign-in is required -->
     <section id="gate" class="gate" aria-label="Sign in"></section>

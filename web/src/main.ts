@@ -65,12 +65,14 @@ import {
   startImportPolling,
 } from "./imports.ts";
 import { tickCountdowns } from "./import-view.ts";
+import { discoverTrack, enterDiscover, handleDiscoverAction, initDiscover } from "./discover.ts";
 import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "./connectivity.ts";
 import { reconnectLive, startLive } from "./live.ts";
 import { localDb } from "./local-db.ts";
 import { installMediaSession, updateMediaSession } from "./media-session.ts";
 import { manifestPlaylist, prepareAround, requestSync, startOffline } from "./offline.ts";
 import { registerServiceWorker } from "./pwa.ts";
+import { installMobile } from "./mobile.ts";
 import {
   bootstrap,
   compareAlbumOrder,
@@ -97,6 +99,7 @@ import {
   queueInPlayOrder,
   render,
   renderDeviceTokens,
+  renderDevicesModal,
   renderNewPlaylistModal,
   renderPlaylistPicker,
   renderSignInModal,
@@ -114,6 +117,8 @@ onServerTokenRejected(() => renderTokenModal("rejected"));
 // ---------------------------------------------------------------- rendering
 
 subscribe(render);
+// the phone layout: tab bar, top bar, Now Playing sheet, track action sheets
+installMobile();
 
 /** Entering the Import view reads the jobs at once; leaving it lets the poll slow down. */
 let shownView = getState().view;
@@ -153,7 +158,7 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
     return;
   }
   if (origin === "server" && audio.isStale(state)) return;
-  setState({ player: state });
+  setState(state.devices ? { player: state, devices: state.devices } : { player: state });
   rememberPlayer(state);
   audio.sync(state);
   noteApplied(origin);
@@ -370,7 +375,8 @@ function findTrack(id: number): Track | undefined {
     state.home.tracks.find((t) => t.id === id) ??
     state.currentPlaylist?.tracks.find((t) => t.id === id) ??
     state.recent.find((t) => t.id === id) ??
-    state.player?.queue.find((q) => q.track.id === id)?.track
+    state.player?.queue.find((q) => q.track.id === id)?.track ??
+    discoverTrack(id)
   );
 }
 
@@ -444,7 +450,8 @@ const mediaCommands = {
   pause: () => {
     // stop the sound at once — that is what the button promised — then tell the server
     audio.pauseElement();
-    void guard("pause", () => playerCall(() => api.pause(), localPlayer.pause)).then((done) => {
+    const heard = audio.heardPositionIfPlayer();
+    void guard("pause", () => playerCall(() => api.pause(heard), localPlayer.pause)).then((done) => {
       // refused by the server (offline it pauses locally instead): back to what it holds
       if (done === null) audio.sync(getState().player);
     });
@@ -467,6 +474,36 @@ const mediaCommands = {
 };
 installMediaSession(mediaCommands);
 
+// The Discover page plays and searches through the same paths as every other view.
+initDiscover({
+  playTracks: async (tracks, startId, context) => {
+    const ids = playableIds(tracks);
+    if (ids.length === 0) {
+      toast("Nothing to play", "error");
+      return;
+    }
+    const startIndex = startId === null ? 0 : Math.max(0, ids.indexOf(startId));
+    await playerCall(
+      () => api.play({ trackIds: ids, context, startIndex }),
+      () => localPlayer.playTracks(tracks, startId, context),
+    );
+  },
+  playIds: async (ids, context) => {
+    await playerCall(() => api.play({ trackIds: ids, context }), localPlayer.needsServer);
+  },
+  playTrack: async (trackId) => {
+    const track = findTrack(trackId);
+    await playerCall(
+      () => api.play({ trackId }),
+      () => localPlayer.playTracks(track ? [track] : [], trackId, null),
+    );
+  },
+  search: async (query) => {
+    setState({ view: "search", searchQuery: query, searchSuggestions: [], searchResults: [] });
+    await runSearch(query);
+  },
+});
+
 // ---------------------------------------------------------------- events
 
 /** Toast prefixes: the wire action name reads badly in an error message. */
@@ -487,6 +524,10 @@ const PLAYBACK_ACTIONS = new Set([
   "next",
   "previous",
   "jump-queue",
+  // Discover: play a shelf, download-and-play, play a YouTube list's downloaded songs
+  "dsc-play",
+  "dsc-get",
+  "dsc-play-list",
 ]);
 
 document.addEventListener("click", (event) => {
@@ -502,10 +543,17 @@ document.addEventListener("click", (event) => {
   // iOS needs play() inside the gesture once; the server's answer arrives after it
   if (PLAYBACK_ACTIONS.has(action)) audio.prime();
 
+  // the Discover page's own actions (discover.ts)
+  if (action.startsWith("dsc-")) {
+    stopAnd(() => handleDiscoverAction(action, target));
+    return;
+  }
+
   switch (action) {
     case "set-view":
       setState({ view: (target.dataset.view ?? "home") as never });
       void guard("library", async () => {
+        if (target.dataset.view === "discover") await enterDiscover();
         if (target.dataset.view === "library") await refreshLibrary();
         if (target.dataset.view === "home") await refreshHome();
         // another tab or the car may have changed a playlist since the last look
@@ -700,13 +748,38 @@ document.addEventListener("click", (event) => {
     // offline, each of these acts on this device (local-player.ts) — queue edits and shuffle
     // need the server and say so
     case "toggle":
-      stopAnd(() => playerCall(() => api.toggle(), localPlayer.toggle));
+      if (getState().player?.isPlaying) {
+        // stop the sound at once, then tell the server where it stopped (mediaCommands.pause)
+        event.stopPropagation();
+        event.preventDefault();
+        mediaCommands.pause();
+      } else {
+        stopAnd(() => playerCall(() => api.toggle(), localPlayer.toggle));
+      }
       break;
     case "listen-here":
-      // the server is already playing; this only lets THIS device join in (no toggle)
+      // play on THIS device, from where playback is: the audio starts inside the tap (iOS),
+      // and the server makes this the active device, which silences the others (no toggle)
       event.preventDefault();
       audio.listenHere();
       break;
+    case "devices":
+      event.preventDefault();
+      renderDevicesModal();
+      break;
+    case "transfer-to": {
+      event.preventDefault();
+      const deviceId = target.dataset.deviceId ?? "";
+      closeModal();
+      if (deviceId === audio.device.id) {
+        // this device: same as "Listen here" (inside the tap)
+        audio.listenHere();
+        break;
+      }
+      if (deviceId === getState().player?.activeDevice?.id) break;
+      stopAnd(() => playerCall(() => api.transfer({ deviceId }), localPlayer.needsServer));
+      break;
+    }
     case "next":
       stopAnd(() => playerCall(() => api.next(), localPlayer.next));
       break;
@@ -1318,7 +1391,9 @@ document.addEventListener("keydown", (event) => {
     case " ":
       event.preventDefault();
       audio.prime();
-      command("toggle", () => api.toggle(), localPlayer.toggle);
+      // playing: the sound stops at once, then the server hears where (as the pause button)
+      if (getState().player?.isPlaying) mediaCommands.pause();
+      else command("toggle", () => api.toggle(), localPlayer.toggle);
       break;
     case "ArrowRight":
       event.preventDefault();
@@ -1704,6 +1779,7 @@ void (async () => {
   startLive({
     state: applyPlayer,
     clock: applyClock,
+    devices: (devices) => setState({ devices }),
     // frames were missed while the stream was down: the whole state, once — and whatever
     // other devices changed meanwhile
     reopened: () => {

@@ -5,11 +5,12 @@
  * whatever does not depend on them — a player heartbeat or a downloads poll must not
  * rebuild the page someone is typing into.
  */
-import type { DownloadJob, Playlist, SearchResult } from "../../server/src/types.ts";
+import type { DeviceInfo, DownloadJob, Playlist, SearchResult } from "../../server/src/types.ts";
 import type { ImportJob, ImportJobTrack, ImportTrackFilter, PlayerState, SpotifyPlaylistSummary, SpotifyStatus, Track } from "./api.ts";
 import { api, isNetworkError, NetworkError } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb } from "./local-db.ts";
+import type { DiscoverState } from "./discover.ts";
 import { manifestPlaylist, manifestTracks, requestSync } from "./offline.ts";
 
 /** A CSV / JSON export read from a file picker. */
@@ -19,7 +20,7 @@ export interface ImportFile {
   text: string;
 }
 
-export type ViewName = "home" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads";
+export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads";
 export type LibrarySort = "added" | "title" | "artist" | "plays" | "album";
 
 export interface AppState {
@@ -102,6 +103,8 @@ export interface AppState {
    * (autoplay policy). The UI then offers "Tap to listen here" instead of pretending.
    */
   autoplayBlocked: boolean;
+  /** The account's devices with the player open (the server's list; for "Connect to a device"). */
+  devices: DeviceInfo[];
   loading: boolean;
   /** connectivity.ts: false while the server cannot be reached (the app runs on its snapshots) */
   reachable: boolean;
@@ -109,6 +112,8 @@ export interface AppState {
   localMode: boolean;
   /** bumped whenever offline.ts stores or drops a track, so views can redraw "downloaded" marks */
   offlineRev: number;
+  /** The Discover page: its shelves and the pages opened from it (discover.ts). */
+  discover: DiscoverState;
 }
 
 const state: AppState = {
@@ -147,10 +152,13 @@ const state: AppState = {
   spotifyError: null,
   spotifyPlaylists: null,
   autoplayBlocked: false,
+  devices: [],
   loading: false,
   reachable: true,
   localMode: false,
   offlineRev: 0,
+  // the same as discover.ts's EMPTY_DISCOVER (not imported: discover.ts imports this module)
+  discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, filter: "all", stack: [] },
 };
 
 export type StateKey = keyof AppState;

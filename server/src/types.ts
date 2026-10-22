@@ -125,6 +125,19 @@ export interface PlayerState {
   /** Monotonic per account; bumps only on a real change, so older frames can be dropped. */
   updatedAt: number;
   sessionId: string;
+  /**
+   * The one device that plays the audio (Spotify Connect style); every other device signed in
+   * to the account is a remote control. Null until a device has claimed playback.
+   */
+  activeDevice: DeviceInfo | null;
+  /** The account's devices with the player open right now (event stream connected). */
+  devices: DeviceInfo[];
+}
+
+/** A browser/app instance, named by itself (X-Mousa-Device / X-Mousa-Device-Name). */
+export interface DeviceInfo {
+  id: string;
+  name: string;
 }
 
 /**

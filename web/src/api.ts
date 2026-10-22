@@ -1,6 +1,8 @@
 /** Typed wrapper around the mousa HTTP API. */
 import { reportNetworkFailure, reportServerOk } from "./connectivity.ts";
+import { thisDevice } from "./device.ts";
 import type {
+  DeviceInfo,
   DownloadJob,
   ImportJob,
   ImportJobTrack,
@@ -9,7 +11,7 @@ import type {
   SearchResult,
 } from "../../server/src/types.ts";
 
-export type { ImportJob, ImportJobTrack };
+export type { DeviceInfo, ImportJob, ImportJobTrack };
 
 /** GET /api/spotify/status — whether Connect Spotify is set up, and whether this account is linked. */
 export interface SpotifyStatus {
@@ -80,11 +82,16 @@ export interface QueueItem {
  * shuffle is on) and where in it we are; older ones leave them out, so both are optional
  * and every reader falls back to plain queue order.
  */
-export interface PlayerState extends Omit<WirePlayerState, "track" | "queue" | "playOrder" | "playOrderIndex"> {
+export interface PlayerState
+  extends Omit<WirePlayerState, "track" | "queue" | "playOrder" | "playOrderIndex" | "activeDevice" | "devices"> {
   track: Track | null;
   queue: QueueItem[];
   playOrder?: number[];
   playOrderIndex?: number;
+  /** The device that plays the audio; older servers and offline snapshots may leave it out. */
+  activeDevice?: DeviceInfo | null;
+  /** The account's connected devices (also kept fresh by the SSE `devices` event). */
+  devices?: DeviceInfo[];
 }
 
 /** PUT /api/player/sync body. */
@@ -95,6 +102,8 @@ export interface PlayerSyncRequest {
   queueIndex: number;
   positionMs: number;
   isPlaying: boolean;
+  /** apply only while the server still holds the state with this updatedAt (a plain position correction) */
+  ifUpdatedAt?: number;
 }
 
 /** GET /api/sync/manifest: the account's playlists (ids only) plus every track they reference. */
@@ -266,6 +275,9 @@ async function requestFull<T>(path: string, init: RequestInit = {}, timeoutMs = 
   const current = token();
   if (current) headers.set("Authorization", `Bearer ${current}`);
   if (init.body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  // which device asks: the player decides from it which one plays (header values are ASCII)
+  headers.set("X-Mousa-Device", thisDevice.id);
+  headers.set("X-Mousa-Device-Name", encodeURIComponent(thisDevice.name));
 
   const res = await fetchWithTimeout(path, { ...init, headers }, timeoutMs);
   if (res.status === 204) return { status: 204, body: undefined as T };
@@ -333,6 +345,18 @@ export const api = {
     request<{ query: string; results: SearchResult[] }>(`/api/search?q=${encodeURIComponent(q)}&limit=${limit}`, {}, 30_000),
 
   suggest: (q: string) => request<{ suggestions: string[] }>(`/api/suggest?q=${encodeURIComponent(q)}`),
+
+  // the Discover page (discover.ts): library shelves, then YouTube Music shelves, lists and moods
+  discover: <T>() => request<{ shelves: T[] }>("/api/discover"),
+  discoverYoutube: <T>() => request<{ shelves: T[]; error: string | null }>("/api/discover/youtube", {}, 45_000),
+  discoverList: <T>(playlistId: string, videoId: string | null = null) =>
+    request<{ playlistId: string; items: T[] }>(
+      `/api/discover/list?playlistId=${encodeURIComponent(playlistId)}${videoId ? `&videoId=${encodeURIComponent(videoId)}` : ""}`,
+      {},
+      30_000,
+    ),
+  discoverMood: <T>(params: string) =>
+    request<{ title: string | null; shelves: T[] }>(`/api/discover/mood?params=${encodeURIComponent(params)}`, {}, 30_000),
 
   downloads: (status = "all") => request<{ jobs: DownloadJob[]; active: number }>(`/api/downloads?status=${status}`),
   download: (payload: { videoIds?: (string | { videoId: string; title?: string; artist?: string; thumbnailUrl?: string })[]; query?: string; playlistId?: number }) =>
@@ -404,8 +428,17 @@ export const api = {
   player: () => request<PlayerState>("/api/player"),
   play: (payload: { trackId?: number; trackIds?: number[]; context?: string | null; startIndex?: number } = {}) =>
     request<PlayerState>("/api/player/play", { method: "PUT", body: JSON.stringify(payload) }),
-  pause: () => request<PlayerState>("/api/player/pause", { method: "PUT" }),
-  toggle: () => request<PlayerState>("/api/player/toggle", { method: "PUT" }),
+  /** `positionMs`: where this device's audio is, when it is the one playing (see audio.heardPositionIfPlayer). */
+  pause: (positionMs?: number) =>
+    request<PlayerState>("/api/player/pause", { method: "PUT", body: positionMs === undefined ? undefined : JSON.stringify({ positionMs }) }),
+  toggle: (positionMs?: number) =>
+    request<PlayerState>("/api/player/toggle", { method: "PUT", body: positionMs === undefined ? undefined : JSON.stringify({ positionMs }) }),
+  /**
+   * Move playback to a device — this one when `deviceId` is left out ("Listen here"). It
+   * becomes the one device that plays; the others fall silent. `play` also resumes.
+   */
+  transfer: (payload: { deviceId?: string; play?: boolean } = {}) =>
+    request<PlayerState>("/api/player/transfer", { method: "PUT", body: JSON.stringify(payload) }),
   seek: (positionMs: number) => request<PlayerState>("/api/player/seek", { method: "PUT", body: JSON.stringify({ positionMs }) }),
   next: () => request<PlayerState>("/api/player/next", { method: "PUT" }),
   /**
@@ -505,5 +538,8 @@ export function spotifyConnectUrl(): string {
 
 export function playerEventsUrl(): string {
   const current = token();
-  return `/api/player/events${current ? `?token=${encodeURIComponent(current)}` : ""}`;
+  // EventSource sends no custom headers: the device names itself in the query
+  const query = new URLSearchParams({ device: thisDevice.id, deviceName: thisDevice.name });
+  if (current) query.set("token", current);
+  return `/api/player/events?${query}`;
 }

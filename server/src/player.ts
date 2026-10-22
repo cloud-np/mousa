@@ -3,15 +3,17 @@
  *
  * Every account owns its own queue, position, volume, shuffle order and repeat mode, so
  * two people (or one person signed in on a phone and in a car) never fight over a single
- * global transport. The audio itself is still played by whichever client is active; the
- * server owns the ordering, the queue and the position clock.
+ * global transport. The server owns the ordering, the queue and the position clock; the
+ * audio is played by exactly one of the account's devices, the *active device* (Spotify
+ * Connect style). Every other device is a remote control: it shows the state and sends
+ * commands, and stays silent. See claimFor / transfer for how a device becomes the active one.
  */
 import { existsSync } from "node:fs";
 import { db, tx } from "./db.ts";
 import { getTracksByIds, recordPlay } from "./library.ts";
 import { fail, log } from "./util.ts";
 import type { ExportTrack } from "./db.ts";
-import type { ClockFrame, PlayerState, QueueItem, RepeatMode } from "./types.ts";
+import type { ClockFrame, DeviceInfo, PlayerState, QueueItem, RepeatMode } from "./types.ts";
 
 interface PlayerRow {
   user_id: string;
@@ -29,6 +31,8 @@ interface PlayerRow {
   shuffle_json: string;
   session_id: string;
   updated_at: number;
+  active_device_id: string | null;
+  active_device_name: string | null;
 }
 
 /**
@@ -61,6 +65,17 @@ const HEARTBEAT_MS = 5000;
  * chosen track, and adding to a full queue is refused.
  */
 export const MAX_QUEUE = 10_000;
+/**
+ * A device whose event stream dropped still counts as connected for this long: phones switch
+ * networks and the client replaces a silent stream within 45 s, so a blip must not let
+ * another device take playback over from it.
+ */
+export const DEVICE_GRACE_MS = 60_000;
+/**
+ * A paused active device keeps playback for this long: pressing play elsewhere within it
+ * resumes on that device (a remote control); after it, the device that presses play takes over.
+ */
+export const IDLE_TAKEOVER_MS = 5 * 60_000;
 /** Ids per library lookup, well under SQLite's bound-variable limit. */
 const LOOKUP_CHUNK = 500;
 
@@ -209,7 +224,10 @@ function currentPosition(snapshot: PlayerRow, at = Date.now()): number {
  * The heartbeat leaves the queue out: with a thousand-track queue a full frame is most of a
  * megabyte, which every five seconds is more than a phone on mobile data should carry.
  */
-export type PlayerFrame = { kind: "state"; state: PlayerState } | { kind: "clock"; clock: ClockFrame };
+export type PlayerFrame =
+  | { kind: "state"; state: PlayerState }
+  | { kind: "clock"; clock: ClockFrame }
+  | { kind: "devices"; devices: DeviceInfo[] };
 type Listener = (frame: PlayerFrame) => void;
 /** One set of subscribers per account. */
 const listeners = new Map<string, Set<Listener>>();
@@ -220,7 +238,7 @@ const lastFrameAt = new Map<string, number>();
  * Add a subscriber. The returned function is idempotent: an SSE stream can be torn down by
  * both its abort signal and its cancel hook, and a reconnect may land between the two.
  */
-export function subscribe(userId: string, listener: Listener): () => void {
+export function subscribe(userId: string, listener: Listener, device: DeviceInfo | null = null): () => void {
   let set = listeners.get(userId);
   if (!set) {
     set = new Set();
@@ -228,11 +246,114 @@ export function subscribe(userId: string, listener: Listener): () => void {
   }
   const bucket = set;
   bucket.add(listener);
+  const leave = device ? deviceJoined(userId, device) : null;
+  let left = false;
   return () => {
+    if (!left) {
+      left = true;
+      leave?.();
+    }
     if (!bucket.delete(listener)) return;
     // only drop the map entry if it is still this bucket, never a newer one
     if (bucket.size === 0 && listeners.get(userId) === bucket) listeners.delete(userId);
   };
+}
+
+// ---------------------------------------------------------------- devices
+
+interface Presence {
+  name: string;
+  /** open event streams (a reconnect can overlap the stream it replaces) */
+  streams: number;
+  /** when the last stream closed; meaningless while streams > 0 */
+  leftAt: number;
+}
+
+/** Per account: the devices with the player open, and those that left within the grace. */
+const presence = new Map<string, Map<string, Presence>>();
+
+/** Device ids and names come from the client: keep them short and printable. */
+export function cleanDevice(id: unknown, name: unknown): DeviceInfo | null {
+  if (typeof id !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(id)) return null;
+  const label = typeof name === "string" ? name.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 60) : "";
+  return { id, name: label || "Unknown device" };
+}
+
+/** The devices connected right now (an open stream), in the order they joined. */
+export function connectedDevices(userId: string): DeviceInfo[] {
+  const devices: DeviceInfo[] = [];
+  for (const [id, entry] of presence.get(userId) ?? []) if (entry.streams > 0) devices.push({ id, name: entry.name });
+  return devices;
+}
+
+/** Connected now, or within DEVICE_GRACE_MS. */
+function isAround(userId: string, deviceId: string, now = Date.now()): boolean {
+  const entry = presence.get(userId)?.get(deviceId);
+  if (!entry) return false;
+  return entry.streams > 0 || now - entry.leftAt < DEVICE_GRACE_MS;
+}
+
+function deviceJoined(userId: string, device: DeviceInfo): () => void {
+  let devices = presence.get(userId);
+  if (!devices) {
+    devices = new Map();
+    presence.set(userId, devices);
+  }
+  const entry = devices.get(device.id) ?? { name: device.name, streams: 0, leftAt: 0 };
+  const changed = entry.streams === 0 || entry.name !== device.name;
+  entry.name = device.name;
+  entry.streams++;
+  devices.set(device.id, entry);
+  if (changed) fanOutDevices(userId);
+  return () => {
+    entry.streams = Math.max(0, entry.streams - 1);
+    if (entry.streams > 0) return;
+    entry.leftAt = Date.now();
+    fanOutDevices(userId);
+    // forget it once the grace is over (unless it came back meanwhile)
+    setTimeout(() => {
+      if (entry.streams === 0 && presence.get(userId)?.get(device.id) === entry) {
+        presence.get(userId)?.delete(device.id);
+        if (presence.get(userId)?.size === 0) presence.delete(userId);
+      }
+    }, DEVICE_GRACE_MS + 1000).unref?.();
+  };
+}
+
+function fanOutDevices(userId: string): void {
+  if (!listeners.has(userId)) return;
+  // not a state change: the heartbeat's silence timer is left alone
+  const frame: PlayerFrame = { kind: "devices", devices: connectedDevices(userId) };
+  for (const listener of listeners.get(userId) ?? []) {
+    try {
+      listener(frame);
+    } catch {
+      /* a broken client must not break the others */
+    }
+  }
+}
+
+/** Test hook: forget every device. */
+export function resetPresence(): void {
+  presence.clear();
+}
+
+/**
+ * A device asked for playback (play, play a list, resume): it becomes the active device
+ * unless another one is using it — Spotify's rule, where a phone opened next to a playing
+ * laptop is a remote control for the laptop. "Using it" means: still connected (or within the
+ * grace), and playing — or paused less than IDLE_TAKEOVER_MS ago. An unknown caller (an
+ * older client, a script) never claims.
+ */
+function claimFor(userId: string, caller: DeviceInfo | null, before: PlayerRow): void {
+  if (!caller) return;
+  const now = Date.now();
+  const holder = before.active_device_id;
+  if (holder && holder !== caller.id) {
+    const inUse = isAround(userId, holder, now) && (before.is_playing === 1 || now - before.anchor_at < IDLE_TAKEOVER_MS);
+    if (inUse) return;
+  }
+  write(userId, { active_device_id: caller.id, active_device_name: caller.name });
 }
 
 function fanOut(userId: string, frame: PlayerFrame): void {
@@ -307,6 +428,10 @@ export function getState(userId: string): PlayerState {
     playOrderIndex: current ? order.indexOf(snapshot.queue_index) : -1,
     updatedAt: snapshot.updated_at,
     sessionId: snapshot.session_id,
+    activeDevice: snapshot.active_device_id
+      ? { id: snapshot.active_device_id, name: snapshot.active_device_name || "Another device" }
+      : null,
+    devices: connectedDevices(userId),
   };
 }
 
@@ -324,6 +449,8 @@ type RowUpdate = Partial<{
   queue_index: number;
   shuffle_json: string;
   session_id: string;
+  active_device_id: string | null;
+  active_device_name: string | null;
 }>;
 
 /**
@@ -498,8 +625,9 @@ export interface PlayOptions {
   startIndex?: number;
 }
 
-export function play(userId: string, options: PlayOptions = {}): PlayerState {
+export function play(userId: string, options: PlayOptions = {}, caller: DeviceInfo | null = null): PlayerState {
   return commit(userId, () => {
+    claimFor(userId, caller, row(userId));
     if (options.trackIds && options.trackIds.length > 0) {
       playTracks(userId, options.trackIds, options.context ?? null, options.startIndex ?? 0);
     } else if (options.trackId !== undefined) {
@@ -510,19 +638,54 @@ export function play(userId: string, options: PlayOptions = {}): PlayerState {
   });
 }
 
-function pauseNow(userId: string): void {
+export interface PauseOptions {
+  /**
+   * Where the caller's audio is. The clock runs ahead of what is heard (it started before the
+   * first bytes arrived), so a pause on the clock's word made the device that plays jump
+   * forward by that much on resume. Taken only from the device that plays (or when none is known).
+   */
+  positionMs?: number;
+  caller?: DeviceInfo | null;
+}
+
+function pauseNow(userId: string, { positionMs, caller = null }: PauseOptions = {}): void {
   const snapshot = row(userId);
   if (!snapshot.is_playing) return;
   const now = Date.now();
-  write(userId, { is_playing: 0, position_ms: currentPosition(snapshot, now), anchor_at: now });
+  const duration = durationOf(snapshot);
+  const fromPlayer = !snapshot.active_device_id || (caller !== null && caller.id === snapshot.active_device_id);
+  const at =
+    positionMs !== undefined && fromPlayer
+      ? Math.max(0, Math.min(Math.trunc(positionMs), duration || Number.MAX_SAFE_INTEGER))
+      : positionAt(snapshot, duration, now);
+  write(userId, { is_playing: 0, position_ms: at, anchor_at: now });
 }
 
-export function pause(userId: string): PlayerState {
-  return commit(userId, () => pauseNow(userId));
+export function pause(userId: string, options: PauseOptions = {}): PlayerState {
+  return commit(userId, () => pauseNow(userId, options));
 }
 
-export function toggle(userId: string): PlayerState {
-  return row(userId).is_playing === 1 ? pause(userId) : play(userId);
+export function toggle(userId: string, caller: DeviceInfo | null = null, positionMs?: number): PlayerState {
+  return row(userId).is_playing === 1 ? pause(userId, { positionMs, caller }) : play(userId, {}, caller);
+}
+
+/**
+ * Move playback to a device ("Listen here", or picking one from the device list): it becomes
+ * the active device and the others fall silent, from the same position — the clock does not
+ * stop. `play` also resumes a paused player. The target must be the caller or a connected device.
+ */
+export function transfer(userId: string, target: DeviceInfo, { play: resumeToo = false }: { play?: boolean } = {}): PlayerState {
+  return commit(userId, () => {
+    write(userId, { active_device_id: target.id, active_device_name: target.name });
+    if (resumeToo) resume(userId);
+  });
+}
+
+/** The name a connected device of this account goes by, if it is connected (or within the grace). */
+export function knownDevice(userId: string, deviceId: string): DeviceInfo | null {
+  const entry = presence.get(userId)?.get(deviceId);
+  if (!entry || !isAround(userId, deviceId)) return null;
+  return { id: deviceId, name: entry.name };
 }
 
 function seekTo(userId: string, positionMs: number): void {
@@ -584,6 +747,11 @@ export interface SyncReport {
   queueIndex: number;
   positionMs: number;
   isPlaying: boolean;
+  /**
+   * Only apply this report if the state is still the one with this updatedAt: a plain position
+   * correction must not undo a command someone gave meanwhile (a play right after a pause).
+   */
+  ifUpdatedAt?: number;
 }
 
 /**
@@ -597,9 +765,10 @@ export interface SyncReport {
  * 409 and the device takes the server's state instead. A play is recorded only when the item
  * changes, so re-anchoring the same item many times counts it once.
  */
-export function sync(userId: string, report: SyncReport): PlayerState {
+export function sync(userId: string, report: SyncReport, caller: DeviceInfo | null = null): PlayerState {
   return commit(userId, () => {
     const snapshot = row(userId);
+    if (report.ifUpdatedAt !== undefined && snapshot.updated_at !== report.ifUpdatedAt) return;
     if (snapshot.session_id !== report.sessionId) {
       fail(409, "session_changed", "the queue was replaced since this device loaded it");
     }
@@ -618,6 +787,8 @@ export function sync(userId: string, report: SyncReport): PlayerState {
       is_playing: report.isPlaying ? 1 : 0,
     });
     if (!sameItem) recordPlay(userId, track.id);
+    // the device whose audio this is plays it (a hand-back after playing offline included)
+    if (report.isPlaying && caller) write(userId, { active_device_id: caller.id, active_device_name: caller.name });
   });
 }
 

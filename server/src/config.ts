@@ -46,6 +46,8 @@ export const MATCH_CANDIDATES = clampInt(process.env.MOUSA_MATCH_CANDIDATES, 8, 
 /** How many YouTube Music search results a /api/search returns. */
 export const SEARCH_LIMIT = clampInt(process.env.MOUSA_SEARCH_LIMIT, 15, 1, 40);
 export const SEARCH_CACHE_TTL_MS = clampInt(process.env.MOUSA_SEARCH_TTL, 10 * 60_000, 0, 24 * 3600_000);
+/** How long the Discover page's YouTube Music shelves (home feed, charts, moods) are reused. */
+export const DISCOVER_CACHE_TTL_MS = clampInt(process.env.MOUSA_DISCOVER_TTL, 30 * 60_000, 0, 24 * 3600_000);
 
 /** Browse-enabled YouTube Music search endpoint (yt-dlp understands these URLs). */
 export const YTM_SEARCH = "https://music.youtube.com/search?q=";

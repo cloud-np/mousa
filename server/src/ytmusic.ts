@@ -115,8 +115,37 @@ async function innertubeQuery(query: string, params: string | null): Promise<{ i
   }
 }
 
+/**
+ * Any other InnerTube call (`browse`, `next`) with the WEB_REMIX client context — used by
+ * the Discover page (discover.ts). The raw JSON, or (data null) why it could not run.
+ */
+export async function innertubeCall(
+  endpoint: "browse" | "next",
+  payload: Record<string, unknown>,
+  timeoutMs = 12_000,
+): Promise<{ data: unknown; error: string | null }> {
+  const cfg = await loadConfig();
+  if (!cfg) return { data: null, error: `YouTube Music is unreachable (${configError ?? "no client config"})` };
+  try {
+    const res = await fetch(`https://music.youtube.com/youtubei/v1/${endpoint}?key=${cfg.apiKey}&prettyPrint=false`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9" },
+      body: JSON.stringify({
+        context: { client: { clientName: "WEB_REMIX", clientVersion: cfg.clientVersion, hl: "en", gl: "US", userAgent: UA } },
+        ...payload,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return { data: null, error: `YouTube Music ${endpoint} answered HTTP ${res.status}` };
+    return { data: await res.json(), error: null };
+  } catch (err) {
+    log("ytmusic", `${endpoint} failed:`, (err as Error).message);
+    return { data: null, error: `YouTube Music ${endpoint} failed: ${(err as Error).message}` };
+  }
+}
+
 /** Recursively collect every value stored under `key`, in document order. */
-function collect(node: unknown, key: string): unknown[] {
+export function collect(node: unknown, key: string): unknown[] {
   const out: unknown[] = [];
   const visit = (current: unknown): void => {
     if (Array.isArray(current)) {

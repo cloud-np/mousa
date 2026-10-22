@@ -58,6 +58,7 @@ import {
 import { REQUIRE_LOGIN } from "./config.ts";
 import { matchTracks, type MatchResult } from "./matcher.ts";
 import { searchYtMusic, suggest } from "./ytmusic.ts";
+import { libraryShelves, moodPage, youtubeList, youtubeShelves } from "./discover.ts";
 import {
   hasSpotifyCredentials,
   libraryArtist,
@@ -111,7 +112,7 @@ import {
   readJson,
   iterateStream,
 } from "./util.ts";
-import type { DownloadStatus, ImportTrack, RepeatMode, SearchResult } from "./types.ts";
+import type { DeviceInfo, DownloadStatus, ImportTrack, RepeatMode, SearchResult } from "./types.ts";
 
 interface Ctx {
   req: Request;
@@ -489,6 +490,39 @@ on("GET", "/api/search", async ({ url }) => {
 on("GET", "/api/suggest", async ({ url }) => {
   const query = url.searchParams.get("q") ?? "";
   return json({ suggestions: await suggest(query) });
+});
+
+// ---------------------------------------------------------------- discover
+
+/** The Discover page's library shelves: this account's history, playlists and library. No network. */
+on("GET", "/api/discover", ({ userId }) => json({ shelves: libraryShelves(userId) }));
+
+/**
+ * Its YouTube Music shelves, cached on the server. Fails soft: with YouTube out of reach this is
+ * still a 200, with no shelves and the reason in `error`.
+ */
+on("GET", "/api/discover/youtube", async ({ userId }) => json(await youtubeShelves(userId)));
+
+const YT_PLAYLIST_ID = /^[A-Za-z0-9_-]{2,120}$/;
+
+/** The tracks of a YouTube Music album, playlist or radio, marked with what is already downloaded. */
+on("GET", "/api/discover/list", async ({ url }) => {
+  const playlistId = (url.searchParams.get("playlistId") ?? "").trim();
+  if (!YT_PLAYLIST_ID.test(playlistId)) fail(400, "invalid_field", "playlistId must be a YouTube playlist id");
+  const rawVideo = url.searchParams.get("videoId");
+  const videoId = rawVideo ? videoIdOf(rawVideo, "videoId") : null;
+  const items = await youtubeList(playlistId, videoId);
+  if (!items) fail(502, "youtube_unavailable", "YouTube Music could not be reached");
+  return json({ playlistId, items });
+});
+
+/** A moods & genres page: shelves of YouTube Music playlists. */
+on("GET", "/api/discover/mood", async ({ url }) => {
+  const params = (url.searchParams.get("params") ?? "").trim();
+  if (!/^[A-Za-z0-9_%=-]{4,300}$/.test(params)) fail(400, "invalid_field", "params must be a moods & genres id");
+  const page = await moodPage(params);
+  if (!page) fail(502, "youtube_unavailable", "YouTube Music could not be reached");
+  return json(page);
 });
 
 // ---------------------------------------------------------------- downloads
@@ -1107,6 +1141,21 @@ on("GET", "/api/spotify/playlists", async ({ url, userId }) => {
 
 on("GET", "/api/player", ({ userId }) => json(player.getState(userId)));
 
+/** Header values are ASCII: the client percent-encodes the name. */
+function decodeName(value: string | null): string | null {
+  if (value === null) return null;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+/** The device a player command came from (X-Mousa-Device / X-Mousa-Device-Name), if it said. */
+function callerDevice(req: Request): DeviceInfo | null {
+  return player.cleanDevice(req.headers.get("X-Mousa-Device"), decodeName(req.headers.get("X-Mousa-Device-Name")));
+}
+
 /**
  * How often an open event stream gets a `ping` event. A real event rather than an SSE comment,
  * because EventSource hides comments from JavaScript: a client that hears nothing for a few
@@ -1118,7 +1167,7 @@ const SSE_PING_MS = 15_000;
  * The player's event stream: `state` with the full PlayerState on open and on every change,
  * `clock` (the position heartbeat, no queue) while playing, and `ping` to show it is alive.
  */
-on("GET", "/api/player/events", ({ req, userId }) => {
+on("GET", "/api/player/events", ({ req, url, userId }) => {
   const encoder = new TextEncoder();
   let unsubscribe: (() => void) | null = null;
   let ping: ReturnType<typeof setInterval> | null = null;
@@ -1150,10 +1199,15 @@ on("GET", "/api/player/events", ({ req, userId }) => {
         }
       };
       const event = (name: string, data: unknown) => write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
-      const send = (frame: player.PlayerFrame) =>
-        frame.kind === "clock" ? event("clock", frame.clock) : event("state", frame.state);
+      const send = (frame: player.PlayerFrame) => {
+        if (frame.kind === "clock") event("clock", frame.clock);
+        else if (frame.kind === "devices") event("devices", frame.devices);
+        else event("state", frame.state);
+      };
+      // EventSource sends no custom headers: the device names itself in the query
+      const device = player.cleanDevice(url.searchParams.get("device"), url.searchParams.get("deviceName"));
+      unsubscribe = player.subscribe(userId, send, device);
       send({ kind: "state", state: player.getState(userId) });
-      unsubscribe = player.subscribe(userId, send);
       ping = setInterval(() => event("ping", { t: Date.now() }), SSE_PING_MS);
       if (req.signal.aborted) close();
       else req.signal.addEventListener("abort", () => close(), { once: true });
@@ -1182,11 +1236,45 @@ on("PUT", "/api/player/play", async ({ req, userId }) => {
   if (body.trackId !== undefined && body.trackId !== null) options.trackId = asInt(body.trackId, "trackId");
   if (body.context !== undefined) options.context = body.context === null ? null : asString(body.context, "context");
   if (body.startIndex !== undefined && body.startIndex !== null) options.startIndex = asInt(body.startIndex, "startIndex");
-  return json(player.play(userId, options));
+  return json(player.play(userId, options, callerDevice(req)));
 });
 
-on("PUT", "/api/player/pause", ({ userId }) => json(player.pause(userId)));
-on("PUT", "/api/player/toggle", ({ userId }) => json(player.toggle(userId)));
+/** An optional `positionMs`: where the caller's audio is (see player.PauseOptions). */
+async function heardPosition(req: Request): Promise<number | undefined> {
+  const body = await readJson(req);
+  if (body.positionMs === undefined || body.positionMs === null) return undefined;
+  const positionMs = body.positionMs;
+  if (typeof positionMs !== "number" || !Number.isFinite(positionMs) || positionMs < 0) {
+    fail(400, "invalid_field", "positionMs must be a number of at least 0");
+  }
+  return positionMs;
+}
+
+on("PUT", "/api/player/pause", async ({ req, userId }) =>
+  json(player.pause(userId, { positionMs: await heardPosition(req), caller: callerDevice(req) })),
+);
+on("PUT", "/api/player/toggle", async ({ req, userId }) =>
+  json(player.toggle(userId, callerDevice(req), await heardPosition(req))),
+);
+
+/**
+ * Move playback to a device: `deviceId` (one of the account's connected devices), or the
+ * calling device when left out ("Listen here"). `play: true` also resumes a paused player.
+ */
+on("PUT", "/api/player/transfer", async ({ req, userId }) => {
+  const body = await readJson(req);
+  const caller = callerDevice(req);
+  let target: DeviceInfo | null;
+  if (body.deviceId === undefined || body.deviceId === null || body.deviceId === caller?.id) {
+    target = caller;
+    if (!target) fail(400, "invalid_field", "name the device (X-Mousa-Device) or pass deviceId");
+  } else {
+    target = player.knownDevice(userId, asString(body.deviceId, "deviceId"));
+    if (!target) fail(404, "device_not_found", "that device is not connected");
+  }
+  const resumeToo = body.play === undefined ? false : asBool(body.play, "play");
+  return json(player.transfer(userId, target, { play: resumeToo }));
+});
 
 on("PUT", "/api/player/seek", async ({ req, userId }) => {
   const body = await readJson(req);
@@ -1237,7 +1325,8 @@ on("PUT", "/api/player/sync", async ({ req, userId }) => {
       queueIndex: integerField(body.queueIndex, "queueIndex", 0),
       positionMs,
       isPlaying: body.isPlaying,
-    }),
+      ifUpdatedAt: body.ifUpdatedAt === undefined || body.ifUpdatedAt === null ? undefined : integerField(body.ifUpdatedAt, "ifUpdatedAt", 0),
+    }, callerDevice(req)),
   );
 });
 

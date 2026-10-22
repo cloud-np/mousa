@@ -30,6 +30,8 @@ import { join } from "node:path";
 
 const BASE = (process.env.BASE ?? "http://localhost:8787").replace(/\/$/, "");
 const HEADED = process.env.HEADED === "1";
+/** E2E_ONLY=devices,player,…: run only these sections (see main). */
+const ONLY = new Set((process.env.E2E_ONLY ?? "").split(",").map((s) => s.trim()).filter(Boolean));
 const MIN_TRACKS = 3;
 /** The account the suite signs in with (`bun run seed:test` creates it). */
 const E2E_EMAIL = process.env.E2E_EMAIL ?? process.env.MOUSA_TEST_EMAIL ?? "test@mousa.local";
@@ -525,28 +527,40 @@ async function main(): Promise<void> {
     if (LOGIN_REQUIRED) await signInPage(browser, app);
     await app.ready();
 
-    await boot(browser, app, health, tracks);
-    await bundleIntegrity(app);
-    await navigation(app);
-    await search(app, tracks);
-    await suggestions(app);
-    await recentlyPlayed(app, tracks);
-    await library(app, tracks);
-    await playlists(app, tracks);
-    await playlistCounts(browser, app, tracks);
-    await player(app, tracks);
-    await queue(app, tracks);
-    await keyboard(app, tracks);
-    await playbackEngine(browser, app, tracks);
-    await downloads(app);
-    await importReal(app);
-    await importJobsUi(browser, health);
-    await lockScreenArtwork(browser);
-    await account(app, tracks);
-    await liveSync(browser, app, tracks);
-    await installable(app);
-    await mobileLayout(browser);
-    await consoleHealth(browser);
+    if (ONLY.size > 0) {
+      // E2E_ONLY=devices,…: just those sections, against the signed-in page
+      if (ONLY.has("player")) await player(app, tracks);
+      if (ONLY.has("queue")) await queue(app, tracks);
+      if (ONLY.has("keyboard")) await keyboard(app, tracks);
+      if (ONLY.has("engine")) await playbackEngine(browser, app, tracks);
+      if (ONLY.has("live")) await liveSync(browser, app, tracks);
+      if (ONLY.has("devices")) await connectDevices(app, executable, tracks);
+      if (ONLY.has("mobile")) await mobileLayout(browser);
+    } else {
+      await boot(browser, app, health, tracks);
+      await bundleIntegrity(app);
+      await navigation(app);
+      await search(app, tracks);
+      await suggestions(app);
+      await recentlyPlayed(app, tracks);
+      await library(app, tracks);
+      await playlists(app, tracks);
+      await playlistCounts(browser, app, tracks);
+      await player(app, tracks);
+      await queue(app, tracks);
+      await keyboard(app, tracks);
+      await playbackEngine(browser, app, tracks);
+      await downloads(app);
+      await importReal(app);
+      await importJobsUi(browser, health);
+      await lockScreenArtwork(browser);
+      await account(app, tracks);
+      await liveSync(browser, app, tracks);
+      await connectDevices(app, executable, tracks);
+      await installable(app);
+      await mobileLayout(browser);
+      await consoleHealth(browser);
+    }
 
     await cleanup(app);
   } finally {
@@ -715,7 +729,7 @@ async function signInPage(browser: Browser, app: Page): Promise<void> {
 async function boot(browser: Browser, app: Page, health: any, tracks: FixtureTrack[]): Promise<void> {
   section("boot");
   check("the page title is mousa", (await app.eval<string>("return document.title")).includes("mousa"));
-  eq("all six nav items render", await app.eval<number>("return document.querySelectorAll('#nav .nav-item').length"), 6);
+  eq("all seven nav items render (Discover included)", await app.eval<number>("return document.querySelectorAll('#nav .nav-item').length"), 7);
 
   const me = await app.eval<any>("return fetch('/api/me').then((r) => r.json())");
   if (LOGIN_REQUIRED) {
@@ -1441,6 +1455,27 @@ async function playlistCounts(browser: Browser, app: Page, tracks: FixtureTrack[
   for (const { width, height, mobile, label, second } of screens) {
     const tab = await browser.newPage(`${BASE}/`, { width, height, mobile });
     const page = new Page(browser, tab);
+    if (width < 768) {
+      // a phone has no sidebar: the playlists are a list under the Your Library tab
+      await page.waitFor("document.body.dataset.auth === 'app' && document.querySelector('#tabbar .tab')", 20_000, `${label}: the app`).catch(() => undefined);
+      await page.click('#tabbar [data-view="playlists"]');
+      const row = await page
+        .waitFor(
+          `[...document.querySelectorAll('#view .playlist-grid .card')].some((c) => c.querySelector('.card-title')?.innerText === ${JSON.stringify(longName)} && c.getBoundingClientRect().width > 0)`,
+          20_000,
+          `${label}: Your Library`,
+        )
+        .then(() =>
+          page.eval<any>(`const card = [...document.querySelectorAll('#view .playlist-grid .card')].find((c) => c.querySelector('.card-title').innerText === ${JSON.stringify(longName)});
+            const sub = card.querySelector('.card-sub'); const box = sub.getBoundingClientRect();
+            const hit = document.elementFromPoint(box.left + 4, box.top + box.height / 2);
+            return { sub: sub.innerText, shown: box.width > 0 && box.right <= innerWidth && !!hit && card.contains(hit), overflow: document.documentElement.scrollWidth > innerWidth + 1 };`),
+        )
+        .catch(() => null);
+      check(`${label}: Your Library lists the newest playlist with its count (2), long name and all`, !!row && /^2 tracks/.test(row.sub) && row.shown && !row.overflow, JSON.stringify(row));
+      await tab.send("Page.close");
+      continue;
+    }
     const listed = await page
       // listed AND laid out: the markup exists a moment before the app is revealed
       .waitFor(
@@ -2016,30 +2051,51 @@ async function mobileLayout(browser: Browser): Promise<void> {
     const tab = await browser.newPage(`${BASE}/`, { width, height: width === 390 ? 844 : 1024, mobile: true });
     const page = new Page(browser, tab);
     await page.waitFor("document.querySelectorAll('#nav .nav-item').length >= 6 && document.querySelector('#account .account-chip')", 20_000, `the ${label} layout`);
-    const layout = await page.eval<any>(`
-      const visible = (sel) => {
+    const VISIBLE = `const visible = (sel) => {
         const el = document.querySelector(sel);
         if (!el) return false;
         const r = el.getBoundingClientRect();
         const style = getComputedStyle(el);
         return r.width > 0 && r.height > 0 && style.visibility !== 'hidden' && style.display !== 'none' && r.right <= innerWidth + 1 && r.bottom <= innerHeight + 1 && r.left >= -1;
-      };
+      };`;
+    const measure = () =>
+      page.eval<any>(`${VISIBLE}
       return {
         account: visible('#account .account-chip'),
         queue: visible('#playerbar [data-action="toggle-queue"]'),
         mute: visible('#playerbar [data-action="toggle-mute"]'),
+        devices: visible('#playerbar [data-action="devices"]'),
         volume: visible('#playerbar #volume'),
         title: visible('#playerbar .pb-title'),
         play: visible('#playerbar [data-action="toggle"]'),
         seek: visible('#playerbar #seek'),
+        tabs: [...document.querySelectorAll('#tabbar .tab')].filter((t) => { const r = t.getBoundingClientRect(); return r.width > 0 && r.bottom <= innerHeight + 1; }).map((t) => t.dataset.view),
         overflow: document.documentElement.scrollWidth > innerWidth + 1,
         overlap: document.querySelector('.shell').getBoundingClientRect().bottom > document.querySelector('#playerbar').getBoundingClientRect().top + 1,
+        sheet: document.querySelector('#playerbar').classList.contains('np-expanded'),
       };`);
+    const layout = await measure();
     check(`${label}: the account (sign-in) is reachable`, layout.account);
-    check(`${label}: queue, mute, play and seek are on screen`, layout.queue && layout.mute && layout.play && layout.seek, JSON.stringify(layout));
     check(`${label}: the now-playing title is shown`, layout.title);
-    if (width >= 768) check(`${label}: so is the volume slider`, layout.volume);
     check(`${label}: nothing scrolls sideways and the page ends above the player bar`, !layout.overflow && !layout.overlap, JSON.stringify(layout));
+    if (width < 768) {
+      // a phone: Spotify's layout — bottom tabs, a mini player that opens Now Playing
+      eqJson(`${label}: the bottom tabs are on screen`, layout.tabs, ["home", "discover", "search", "playlists"]);
+      check(`${label}: the mini player has play and devices`, layout.play && layout.devices, JSON.stringify(layout));
+      await page.click("#playerbar .pb-left");
+      const sheet = await page.waitFor("document.querySelector('#playerbar').classList.contains('np-expanded')", 5_000, "the Now Playing sheet").catch(() => false);
+      check(`${label}: tapping the mini player opens Now Playing`, sheet === true);
+      await Bun.sleep(500); // it slides up
+      const opened = await measure();
+      check(`${label}: Now Playing has queue, mute, play and seek on screen`, opened.queue && opened.mute && opened.play && opened.seek, JSON.stringify(opened));
+      await page.click('#playerbar [data-action="np-close"]');
+      const closed = await page.waitFor("!document.querySelector('#playerbar').classList.contains('np-expanded')", 5_000, "the sheet to close").catch(() => false);
+      check(`${label}: the chevron closes it again`, closed === true);
+    } else {
+      check(`${label}: queue, mute, play and seek are on screen`, layout.queue && layout.mute && layout.play && layout.seek, JSON.stringify(layout));
+      check(`${label}: so is the volume slider`, layout.volume);
+      eqJson(`${label}: no bottom tabs (the sidebar strip has the views)`, layout.tabs, []);
+    }
     await page.click("#account .account-chip");
     const dialog = await page.waitFor("document.querySelector('#modal').classList.contains('open')", 5_000, "the account dialog").catch(() => false);
     check(`${label}: tapping the account opens sign-in`, dialog === true);
@@ -3016,6 +3072,90 @@ async function liveSync(browser: Browser, app: Page, tracks: FixtureTrack[]): Pr
   eq("…and the current track's index", state.queueIndex, 1);
 
   await other.send("Page.close");
+}
+
+// ---------------------------------------------------------------- devices
+
+/**
+ * Two devices on one account (two browsers: each has its own device id). Exactly one plays:
+ * "Listen here" moves the audio to the device it is pressed on and silences the other, the
+ * other device's controls drive the one that plays, and the device list moves it back.
+ */
+async function connectDevices(app: Page, executable: string, tracks: FixtureTrack[]): Promise<void> {
+  section("devices (one plays, the others are remote controls)");
+  const profile = await mkdtemp(join(tmpdir(), "mousa-e2e-second-"));
+  const other = new Browser();
+  try {
+    await other.launch(profile, executable);
+    const phone = new Page(other, await other.newPage(`${BASE}/`));
+    if (LOGIN_REQUIRED) {
+      const signedIn = await signInThroughPage(phone, E2E_EMAIL, E2E_PASSWORD);
+      if (!check("a second device signs in to the same account", signedIn === true)) return;
+    }
+    await phone.ready();
+
+    const audioState = (page: Page) =>
+      page.eval<{ paused: boolean; src: boolean; time: number }>(
+        "const a = document.querySelector('audio'); return { paused: a.paused, src: !!a.getAttribute('src'), time: a.currentTime };",
+      );
+    const deviceId = (page: Page) => page.eval<string>("return localStorage.getItem('mousa.deviceId')");
+    const appId = await deviceId(app);
+    const phoneId = await deviceId(phone);
+    check("each browser names itself as its own device", !!appId && !!phoneId && appId !== phoneId, `${appId} / ${phoneId}`);
+
+    // the laptop plays (a "listen here" of its own, as its play button would claim it)
+    await app.eval(`await fetch('/api/player/play', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Mousa-Device': ${JSON.stringify(appId)} }, body: JSON.stringify({ trackIds: ${JSON.stringify(tracks.map((t) => t.id))} }) });
+      await fetch('/api/player/transfer', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Mousa-Device': ${JSON.stringify(appId)} }, body: '{"play":true}' });`);
+    const laptopPlays = await app.waitFor("!document.querySelector('audio').paused", 12_000, "the laptop to play").catch(() => false);
+    check("the active device plays", laptopPlays === true);
+    const phoneQuiet = await phone.waitFor("document.querySelector('audio').paused && !document.querySelector('audio').getAttribute('src')", 12_000, "the phone to stay silent").catch(() => false);
+    check("…and the other device stays silent, with nothing loaded", phoneQuiet === true, JSON.stringify(await audioState(phone)));
+    const strip = await phone
+      .waitFor("(() => { const b = document.querySelector('#playerbar .listen-here'); return b && !b.classList.contains('hidden') && /Playing on .+Listen here/.test(b.innerText); })()", 12_000, "the Playing on strip")
+      .catch(() => false);
+    check("…which says where it plays: \"Playing on … · Listen here\"", strip === true);
+
+    // Listen here on the phone: it plays, the laptop stops
+    await phone.click('#playerbar [data-action="listen-here"]');
+    const phonePlays = await phone.waitFor("!document.querySelector('audio').paused", 12_000, "the phone to play").catch(() => false);
+    check("Listen here plays on the device it is pressed on", phonePlays === true);
+    const laptopStops = await app.waitFor("document.querySelector('audio').paused", 12_000, "the laptop to stop").catch(() => false);
+    check("…and stops the other device (only one plays)", laptopStops === true, JSON.stringify(await audioState(app)));
+    const moved = await app.api<any>("/api/player");
+    eq("…the server names the phone as the active device", moved.activeDevice?.id, phoneId);
+    check("…playback went on from where it was (the track did not restart)", moved.isPlaying === true);
+    // and it stays that way: no echo, no flip-flop between the two
+    await Bun.sleep(3000);
+    const settled = [await audioState(app), await audioState(phone)];
+    check("a few seconds later still exactly one plays", settled[0]!.paused && !settled[1]!.paused, JSON.stringify(settled));
+
+    // the laptop is a remote control now: its pause pauses the phone, its play resumes there
+    await app.click('#playerbar [data-action="toggle"]');
+    const phonePaused = await phone.waitFor("document.querySelector('audio').paused", 12_000, "the phone to pause").catch(() => false);
+    check("pause on the remote pauses the device that plays", phonePaused === true);
+    const heard = (await audioState(phone)).time * 1000;
+    const pausedState = await phone.api<any>("/api/player");
+    check("…and holds where it was heard (no jump forward on resume)", Math.abs(pausedState.positionMs - heard) < 1600, `${pausedState.positionMs} vs ${Math.round(heard)}`);
+    await app.click('#playerbar [data-action="toggle"]');
+    const phoneResumes = await phone.waitFor("!document.querySelector('audio').paused", 12_000, "the phone to resume").catch(() => false);
+    check("play on the remote resumes on the device that plays", phoneResumes === true);
+    check("…while the remote stays silent", (await audioState(app)).paused);
+
+    // the device list moves it back
+    await phone.click('#playerbar [data-action="devices"]');
+    const listed = await phone.waitFor(`!!document.querySelector('#modal .device-row[data-device-id=${JSON.stringify(appId)}]')`, 8_000, "the device list").catch(() => false);
+    check("the device list shows the other device", listed === true);
+    await phone.click(`#modal .device-row[data-device-id=${JSON.stringify(appId)}]`);
+    const back = await app.waitFor("!document.querySelector('audio').paused", 12_000, "the laptop to play again").catch(() => false);
+    check("picking a device moves playback there", back === true);
+    const phoneStops = await phone.waitFor("document.querySelector('audio').paused", 12_000, "the phone to stop").catch(() => false);
+    check("…and the device it left falls silent", phoneStops === true);
+
+    await app.api("/api/player/pause", { method: "PUT" });
+  } finally {
+    await other.close();
+    await rm(profile, { recursive: true, force: true });
+  }
 }
 
 // ---------------------------------------------------------------- console

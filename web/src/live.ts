@@ -6,13 +6,14 @@
  * server restart could leave several streams open, each applying every update twice.
  *
  * The server sends `state` (a full player state, on open and on every change), `clock` (the
- * position heartbeat without the queue) and `ping` (every 15 s, so silence means trouble). A
+ * position heartbeat without the queue), `devices` (who has the player open) and `ping`
+ * (every 15 s, so silence means trouble). A
  * stream can die without an error event — a phone waking up, a proxy dropping an idle
  * connection, a NAT forgetting it — so a watchdog replaces one that has gone quiet. While
  * connectivity.ts says the server is out of reach no stream is held or retried; it opens again
  * when the server answers.
  */
-import { playerEventsUrl, type ClockFrame, type PlayerState } from "./api.ts";
+import { playerEventsUrl, type ClockFrame, type DeviceInfo, type PlayerState } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 
 export interface LiveHandlers {
@@ -20,6 +21,8 @@ export interface LiveHandlers {
   state(state: PlayerState): void;
   /** The position heartbeat: only valid against the state already held (see ClockFrame). */
   clock(frame: ClockFrame): void;
+  /** The account's connected devices changed (one opened or closed the player). */
+  devices?(devices: DeviceInfo[]): void;
   /** A stream opened after an earlier one was lost: frames may have been missed meanwhile. */
   reopened?(): void;
 }
@@ -136,6 +139,16 @@ function connect(): void {
       return;
     }
     handlers.clock(frame);
+  });
+  stream.addEventListener("devices", (event) => {
+    if (source !== stream) return;
+    alive();
+    try {
+      const devices = JSON.parse((event as MessageEvent).data) as DeviceInfo[];
+      if (Array.isArray(devices)) handlers.devices?.(devices);
+    } catch {
+      /* ignore malformed frame */
+    }
   });
   stream.addEventListener("ping", alive);
   stream.addEventListener("open", () => {

@@ -11,11 +11,13 @@
 import type { DownloadJob, Playlist, RepeatMode, SearchResult } from "../../server/src/types.ts";
 import { coverUrl, api, token, type PlayerState, type QueueItem, type Track } from "./api.ts";
 import { accountConfig, currentAccount, initials } from "./account.ts";
-import { playOrderIndexOf, playOrderOf } from "./audio.ts";
+import { audio, playOrderIndexOf, playOrderOf } from "./audio.ts";
+import { thisDevice } from "./device.ts";
 import { albumKey, getState, type AppState, type StateKey, type ViewName } from "./store.ts";
 import { jobWorking } from "./imports.ts";
 import { renderImportRegions, renderImportSkeleton } from "./import-view.ts";
 import { markOfflineRows, markPlayerCached, renderNetBar, renderOfflinePanel } from "./offline-ui.ts";
+import { discoverViewKey, renderDiscover } from "./discover-view.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -85,6 +87,7 @@ const ICON_PATHS: Record<string, string> = {
   volume: '<path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/>',
   muted: '<path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3L3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4L9.91 6.09 12 8.18V4z"/>',
   queue: '<path d="M15,6H3v2h12V6z M15,10H3v2h12V10z M3,16h8v-2H3V16z M17,6v8.18C16.69,14.07,16.35,14,16,14c-1.66,0-3,1.34-3,3s1.34,3,3,3 s3-1.34,3-3V8h3V6H17z"/>',
+  devices: '<path d="M17 2H7c-1.1 0-2 .9-2 2v16c0 1.1.9 1.99 2 1.99L17 22c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM12 4c1.1 0 2 .9 2 2s-.9 2-2 2a2 2 0 110-4zm0 16c-2.76 0-5-2.24-5-5s2.24-5 5-5 5 2.24 5 5-2.24 5-5 5zm0-8c-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3-1.34-3-3-3z"/>',
   queueAdd: '<path d="M14 10H2v2h12v-2zm0-4H2v2h12V6zm4 8v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zM2 16h8v-2H2v2z"/>',
   download: '<path d="M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z"/>',
   trash: '<path d="M6 19c0 1.1.9 2 2 2h8c1.1 0 2-.9 2-2V7H6v12zM19 4h-3.5l-1-1h-5l-1 1H5v2h14V4z"/>',
@@ -97,6 +100,11 @@ const ICON_PATHS: Record<string, string> = {
   library: '<path d="M20 2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 5h-3v5.5c0 1.38-1.12 2.5-2.5 2.5S10 13.88 10 12.5s1.12-2.5 2.5-2.5c.57 0 1.08.19 1.5.51V5h4v2zM4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6z"/>',
   settings: '<path d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"/>',
   back: '<path d="M20 11H7.83l5.59-5.59L12 4l-8 8 8 8 1.41-1.41L7.83 13H20v-2z"/>',
+  // phone layout (mobile.ts): the Now Playing sheet's close chevron, row "⋯" menus, Discover's tab
+  chevronDown: '<path d="M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z"/>',
+  chevronRight: '<path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/>',
+  more: '<path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
+  explore: '<path d="M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z"/>',
   person: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 4c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm0 14c-2.03 0-4.43-.82-6.14-2.88C7.55 15.8 9.68 15 12 15s4.45.8 6.14 2.12C16.43 19.18 14.03 20 12 20z"/>',
   cloudOff: '<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/>',
   offlinePin: '<path d="M12,2C6.5,2,2,6.5,2,12s4.5,10,10,10s10-4.5,10-10S17.5,2,12,2z M17,18H7v-2h10V18z M10.3,14L7,10.7l1.4-1.4l1.9,1.9 l5.3-5.3L17,7.3L10.3,14z"/>',
@@ -122,6 +130,7 @@ function renderSidebar(state: AppState): void {
   if (nav) {
     const items: { view: AppState["view"]; label: string; badge?: number }[] = [
       { view: "home", label: "Home" },
+      { view: "discover", label: "Discover" },
       { view: "search", label: "Search" },
       { view: "library", label: "Library" },
       { view: "playlists", label: "Playlists" },
@@ -225,9 +234,20 @@ function trackRow(track: Track, options: { index?: number; playlistId?: number; 
             ? ""
             : `<button class="icon-btn tiny danger-only" data-action="delete-track" data-id="${track.id}" title="Delete from library">${icon("trash")}</button>`
         }
+        ${rowMore(track)}
       </div>
       <div class="col-duration small muted">${fmtDuration(track.durationMs)}</div>
     </li>`;
+}
+
+/**
+ * The row's "⋯": on a phone it stands in for the hover actions and opens the track's action
+ * sheet (mobile.ts). Hidden on wider screens, where the row's own buttons are there.
+ */
+function rowMore(track: Track, playlistId?: number): string {
+  return `<button class="icon-btn row-more" data-action="track-menu" data-id="${track.id}"${
+    playlistId ? ` data-playlist="${playlistId}"` : ""
+  } title="More" aria-label="More options for ${esc(track.title)}">${icon("more")}</button>`;
 }
 
 /** A card in a grid — used by "Recently added", "Recently played" and the playlists view. */
@@ -270,18 +290,18 @@ function renderHome(state: AppState): string {
              </div>
            </div>`
         : `
-      <section>
+      <section class="home-added">
         <h2>Recently added</h2>
-        <div class="card-grid">
+        <div class="card-grid shelf">
           ${recent.map((track) => trackCard(track)).join("")}
         </div>
       </section>
 
       ${
         state.recent.length > 0
-          ? `<section>
+          ? `<section class="home-recent">
               <h2>Recently played</h2>
-              <div class="card-grid">
+              <div class="card-grid recent-grid">
                 ${state.recent.slice(0, 12).map((track) => trackCard(track)).join("")}
               </div>
             </section>`
@@ -290,7 +310,7 @@ function renderHome(state: AppState): string {
 
       ${
         artists.length > 1
-          ? `<section>
+          ? `<section class="home-artists">
               <h2>Artists</h2>
               <div class="chip-row">
                 ${artists
@@ -304,7 +324,7 @@ function renderHome(state: AppState): string {
           : ""
       }
 
-      <section>
+      <section class="home-songs">
         <h2>All songs</h2>
         <ul class="track-list">
           ${library
@@ -495,6 +515,8 @@ function renderPlaylists(state: AppState): string {
       </div>
     </header>
 
+    ${libraryShortcuts(state)}
+
     ${
       playlists.length === 0
         ? `<div class="empty">
@@ -502,7 +524,7 @@ function renderPlaylists(state: AppState): string {
              <p class="muted">Create one, then add songs from your library or search results.</p>
              <button class="btn primary" data-action="create-playlist-prompt">New playlist</button>
            </div>`
-        : `<div class="card-grid">
+        : `<div class="card-grid playlist-grid">
              ${playlists
                .map(
                  (p) => `
@@ -517,6 +539,28 @@ function renderPlaylists(state: AppState): string {
                .join("")}
            </div>`
     }`;
+}
+
+/**
+ * Phone layout only (hidden from 768 px up, where the sidebar has them): Your Library is the
+ * way in to the songs, Import and Downloads, the way Spotify's Library tab lists more than
+ * playlists.
+ */
+function libraryShortcuts(state: AppState): string {
+  const importing = state.importJobs.filter(jobWorking).length;
+  const row = (view: string, iconName: string, title: string, sub: string, badge = 0, cls = "") => `
+    <button class="lib-row" data-action="set-view" data-view="${view}">
+      <span class="lib-icon ${cls}">${icon(iconName)}</span>
+      <span class="lib-text"><span class="lib-title">${esc(title)}</span><span class="small muted">${esc(sub)}</span></span>
+      ${badge ? `<span class="badge">${badge}</span>` : ""}
+      <span class="lib-chevron">${icon("chevronRight")}</span>
+    </button>`;
+  return `
+    <div class="lib-shortcuts">
+      ${row("library", "library", "All songs", `${state.home.total} track${state.home.total === 1 ? "" : "s"}`, 0, "songs")}
+      ${row("import", "plus", "Import from Spotify", importing ? `${importing} import${importing === 1 ? "" : "s"} running` : "Playlists, albums, Liked Songs", importing)}
+      ${row("downloads", "download", "Downloads", state.downloadsActive ? `${state.downloadsActive} in progress` : "From YouTube Music", state.downloadsActive)}
+    </div>`;
 }
 
 function renderPlaylist(state: AppState): string {
@@ -567,6 +611,7 @@ function renderPlaylist(state: AppState): string {
             ${button("queue-add", "Add to queue", { id: track.id }, "icon-btn tiny", "queueAdd")}
             <button class="icon-btn tiny danger-only" data-action="remove-from-playlist"
                     data-id="${track.id}" data-playlist="${playlist.id}" title="Remove from playlist">${icon("close")}</button>
+            ${rowMore(track, playlist.id)}
           </div>
           <div class="col-duration small muted">${fmtDuration(track.durationMs)}</div>
         </li>`;
@@ -650,10 +695,12 @@ let lastViewKey: string | null = null;
  */
 const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   home: ["home", "recent", "health"],
+  discover: ["discover", "health", "reachable"],
   // the server-only views turn into a "needs the server" page while it is out of reach
   search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "health", "reachable"],
   library: ["library", "libraryTotal", "librarySort"],
-  playlists: ["playlists"],
+  // (+ what the phone layout's Your Library shortcuts count: songs, imports, downloads)
+  playlists: ["playlists", "home", "importJobs", "downloadsActive"],
   playlist: ["currentPlaylist"],
   // a fixed frame: its regions are redrawn on their own (import-view.ts), never by the jobs poll
   import: ["reachable"],
@@ -668,6 +715,9 @@ function renderView(state: AppState): boolean {
   switch (state.view) {
     case "home":
       html = renderHome(state);
+      break;
+    case "discover":
+      html = renderDiscover(state);
       break;
     case "search":
       html = renderSearch(state);
@@ -690,7 +740,12 @@ function renderView(state: AppState): boolean {
   }
   const changed = setHtml(container, html);
   // Opening a different playlist counts as a view change even though the view name is the same.
-  const key = state.view === "playlist" ? `playlist:${state.currentPlaylist?.playlist.id ?? "none"}` : state.view;
+  const key =
+    state.view === "playlist"
+      ? `playlist:${state.currentPlaylist?.playlist.id ?? "none"}`
+      : state.view === "discover"
+        ? discoverViewKey(state)
+        : state.view;
   if (key !== lastViewKey) {
     container.scrollTop = 0;
     lastViewKey = key;
@@ -736,9 +791,15 @@ function sliderBusy(id: "seek" | "volume"): boolean {
 /** The fixed skeleton. Built once; everything inside is then updated in place. */
 function buildPlayerBar(bar: HTMLElement): void {
   bar.innerHTML = `
-    <button class="listen-here hidden" data-action="listen-here" title="This browser needs a tap before it may play audio">
-      ${icon("play")}<span>Tap to listen here</span>
+    <button class="listen-here hidden" data-action="listen-here" title="Play on this device">
+      ${icon("play")}<span class="listen-here-label">Tap to listen here</span>
     </button>
+    <!-- phone only: the head of the full-screen Now Playing sheet the bar opens into (mobile.ts) -->
+    <div class="np-head">
+      <button class="icon-btn np-close" data-action="np-close" title="Close" aria-label="Close Now Playing">${icon("chevronDown")}</button>
+      <div class="np-label small upper">Now playing</div>
+      <span class="np-spacer"></span>
+    </div>
     <div class="pb-left"></div>
 
     <div class="pb-center">
@@ -758,6 +819,7 @@ function buildPlayerBar(bar: HTMLElement): void {
 
     <div class="pb-right">
       <button class="icon-btn" data-action="toggle-queue" title="Queue (q)" aria-label="Queue">${icon("queue")}</button>
+      <button class="icon-btn" data-action="devices" title="Connect to a device" aria-label="Devices">${icon("devices")}</button>
       <button class="icon-btn" data-action="toggle-mute" title="Mute (m)" aria-label="Mute">${icon("volume")}</button>
       <input id="volume" class="volume" type="range" min="0" max="100" value="80" aria-label="Volume" />
     </div>`;
@@ -818,8 +880,67 @@ function renderPlayerBar(state: AppState): void {
     volume.style.setProperty("--fill", `${Math.round(volumeValue * 100)}%`);
   }
 
-  find(".listen-here")?.classList.toggle("hidden", !(state.autoplayBlocked && player?.isPlaying));
-  bar.classList.toggle("blocked", state.autoplayBlocked && !!player?.isPlaying);
+  renderListenHere(bar, state);
+}
+
+/**
+ * The strip above the controls. Another device plays: "Playing on <it> · Listen here" (moves
+ * playback to this device). This device plays but the browser refused to autoplay: "Tap to
+ * listen here" (starts it in the tap). Hidden otherwise.
+ */
+function renderListenHere(bar: HTMLElement, state: AppState): void {
+  const player = state.player;
+  const elsewhere = !!player?.track && !!player.activeDevice && !audio.isActiveHere(player);
+  // playing, but on no device yet (started by a script, or from before devices were tracked)
+  const unclaimed = !!player?.track && player.isPlaying && player.activeDevice === null;
+  const blocked = !elsewhere && !!player?.isPlaying && (state.autoplayBlocked || unclaimed);
+  const button = bar.querySelector<HTMLElement>(".listen-here");
+  if (button) {
+    button.classList.toggle("hidden", !(elsewhere || blocked));
+    button.classList.toggle("elsewhere", elsewhere);
+    const label = button.querySelector(".listen-here-label");
+    const text = elsewhere ? `Playing on ${player?.activeDevice?.name ?? "another device"} · Listen here` : "Tap to listen here";
+    if (label && label.textContent !== text) label.textContent = text;
+    button.title = elsewhere ? "Move playback to this device" : "This browser needs a tap before it may play audio";
+  }
+  bar.classList.toggle("blocked", blocked);
+  bar.classList.toggle("remote", elsewhere);
+  bar.querySelector('[data-action="devices"]')?.classList.toggle("on", elsewhere);
+}
+
+/**
+ * "Connect to a device": the account's devices with the player open, the one that plays
+ * marked. Picking one moves playback there (the others go silent).
+ */
+export function renderDevicesModal(): void {
+  const host = document.getElementById("modal");
+  if (!host) return;
+  const state = getState();
+  const player = state.player;
+  const active = player?.activeDevice?.id ?? null;
+  const others = state.devices.filter((device) => device.id !== thisDevice.id);
+  const row = (id: string, name: string, note: string) => {
+    const current = id === active;
+    return `<li>
+      <button class="device-row${current ? " current" : ""}" data-action="transfer-to" data-device-id="${esc(id)}"${current ? ' aria-current="true"' : ""}>
+        <span class="device-icon">${icon(current ? "volume" : "devices")}</span>
+        <span class="device-text"><span class="device-name">${esc(name)}</span><span class="small muted">${esc(note)}</span></span>
+        ${current ? `<span class="device-check">${icon("check")}</span>` : ""}
+      </button>
+    </li>`;
+  };
+  const playingHere = active === thisDevice.id;
+  host.classList.add("open");
+  host.innerHTML = `
+    <div class="modal-card devices-card" role="dialog" aria-label="Connect to a device">
+      <h2>Connect to a device</h2>
+      <ul class="device-list">
+        ${row(thisDevice.id, thisDevice.name, playingHere ? "This device · playing" : "This device")}
+        ${others.map((device) => row(device.id, device.name, device.id === active ? "Playing" : "Available")).join("")}
+      </ul>
+      ${others.length === 0 ? `<p class="small muted">Open mousa on another phone or computer signed in to this account and it shows up here.</p>` : ""}
+      <button class="btn ghost" data-action="close-modal">Close</button>
+    </div>`;
 }
 
 /** Paint the volume thumb's fill while it is being dragged (the state lags behind). */

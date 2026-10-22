@@ -183,6 +183,55 @@ Behaviour the implementation must follow:
 - A download that fails for any reason — including yt-dlp disappearing mid-queue — ends
   as `status: "error"` with a readable `error`; it never takes the server down.
 
+## Discover
+
+The web app's Discover page: Spotify-style shelves. The library half and the YouTube Music
+half are separate requests, so the first never waits on the second.
+
+| Method | Path | Body / query | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/discover` | – | `{"shelves":[Shelf]}` — from this server's own data, per account: *Jump back in* (recent plays), *Your top artists* (by this account's plays; *Artists in your library* by track count before there are any), *Your playlists* (non-empty, newest first, with up to 4 covers each), *Forgotten favourites* (played 2+ times, not in 30 days), *Rediscover your library* (never played or not in 60 days; a different handful each day, stable through the day). No network: works with YouTube unreachable. A shelf with too little in it is left out |
+| GET | `/api/discover/youtube` | – | `{"shelves":[Shelf],"error":"string \| null"}` — *Because you listened to …* (a YouTube Music radio, `next` with `RDAMVM<videoId>`, for up to two recently played artists; a track without a `videoId` is looked up by artist + title first), the YouTube Music home feed's first shelves, *New releases* (albums & singles), charts and *Moods & genres*. **Always `200`**: when YouTube Music cannot be reached the shelves are `[]` and `error` says why |
+| GET | `/api/discover/list` | `?playlistId=OLAK5uy_…` (an album, playlist or `RDAMVM…` radio; with `&videoId=` for a radio) | `{"playlistId":"…","items":[YtItem]}` — its tracks. `400 invalid_field` for a malformed id, `502 youtube_unavailable` when YouTube Music cannot be reached |
+| GET | `/api/discover/mood` | `?params=…` (a `MoodChip.params`) | `{"title":"Chill","shelves":[Shelf]}` — a moods & genres page: shelves of YouTube Music playlists. `400` / `502` as above |
+
+```jsonc
+Shelf {
+  "id": "jump-back-in",                 // stable per kind ("radio-<trackId>", "yt-home-0", …)
+  "title": "Jump back in", "subtitle": "string | null",
+  "source": "library | youtube",
+  "order": 10,                          // where it goes on the page; both halves interleave by it
+  "layout": "tracks | artists | playlists | youtube | moods",
+  // one of, by layout:
+  "tracks": [Track],
+  "artists": [{ "name": "…", "trackCount": 9, "plays": 14, "artTrackId": 3, "artUrl": "…|null", "thumbnailUrl": "…|null" }],
+  "playlists": [{ "playlist": Playlist, "covers": [{ "artUrl": "…|null", "thumbnailUrl": "…|null" }] }],
+  "items": [YtItem],
+  "moods": [MoodChip],
+  // a radio shelf: GET /api/discover/list?playlistId=…&videoId=… lists all of it
+  "playlistId": "RDAMVM… | absent", "seedVideoId": "string | absent"
+}
+YtItem {                                // a YouTube Music card
+  "type": "song | video | album | playlist | artist",
+  "title": "…", "subtitle": "Album • Artist", "artist": "…",
+  "thumbnailUrl": "https://… | null",
+  "videoId": "string | null",           // songs and videos: download with POST /api/downloads
+  "playlistId": "string | null",        // albums and playlists: list with /api/discover/list
+  "durationMs": 0,                      // 0 when YouTube Music does not say
+  "downloaded": false, "trackId": "int | null"   // already a library track
+}
+MoodChip { "title": "Chill", "params": "ggMPOg1u…", "color": "#a4c5ff | null" }
+```
+
+- YouTube results are cached on the server: the feed shelves for `MOUSA_DISCOVER_TTL`
+  (default 30 minutes), a radio for 6 hours, the YouTube id found for a library track for a
+  week. A refresh that fails keeps serving the last answer (up to a day old); a source that
+  failed with nothing cached is not retried for a minute, so an unreachable YouTube costs the
+  page nothing. `downloaded` / `trackId` are worked out on every request.
+- The client downloads items through `POST /api/downloads` as search does; "download and
+  play" watches the job and plays the track once it is `done`. An album or playlist can be
+  downloaded whole, optionally into a new playlist named after it (`playlistId`).
+
 ## Playlists
 
 | Method | Path | Body | Returns |
@@ -426,15 +475,16 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/player` | – | `PlayerState` |
-| GET | `/api/player/events` | – | `text/event-stream`: `state` (a `PlayerState`) on open and on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, and `ping` every 15s (see below) |
+| GET | `/api/player/events` | – (`?device=<id>&deviceName=<name>`: the device that opens it; see [Devices](#devices-one-plays)) | `text/event-stream`: `state` (a `PlayerState`) on open and on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, `devices` when a device opens or closes the player, and `ping` every 15s (see below) |
 | PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume) | `PlayerState` |
-| PUT | `/api/player/pause` | – | `PlayerState` |
-| PUT | `/api/player/toggle` | – | `PlayerState` |
+| PUT | `/api/player/pause` | – or `{"positionMs":41250}`: where the caller's audio stopped, taken only from the device that plays | `PlayerState` |
+| PUT | `/api/player/toggle` | – or `{"positionMs":41250}` (as `pause`, when it pauses) | `PlayerState` |
+| PUT | `/api/player/transfer` | `{}` (to the calling device, "Listen here") or `{"deviceId":"…"}` (a connected device), optional `"play":true` to resume as well | `PlayerState` with the new `activeDevice`; `404 device_not_found` for a device that is not connected; `400` without a device |
 | PUT | `/api/player/seek` | `{"positionMs":42000}` | `PlayerState` |
 | PUT | `/api/player/next` | – | `PlayerState` — a skip: ignores `repeat=one` |
 | PUT | `/api/player/previous` | – | `PlayerState` |
 | PUT | `/api/player/finished` | `{"trackId":12,"queueIndex":3}` — the client's audio for that item ended on its own | `PlayerState` — natural-end rules (see below); a no-op when that item is no longer current |
-| PUT | `/api/player/sync` | `{"sessionId":"uuid","trackId":12,"queueIndex":3,"positionMs":41250,"isPlaying":true}` — where this device's audio actually is | `PlayerState`; `409 session_changed` / `queue_changed` / `track_unavailable` (see below) |
+| PUT | `/api/player/sync` | `{"sessionId":"uuid","trackId":12,"queueIndex":3,"positionMs":41250,"isPlaying":true}` — where this device's audio actually is; optional `"ifUpdatedAt":<updatedAt>` applies it only while the server still holds that state (a plain position correction must not undo a command given meanwhile) | `PlayerState`; `409 session_changed` / `queue_changed` / `track_unavailable` (see below) |
 | PUT | `/api/player/volume` | `{"volume":0.65}` (0..1) | `PlayerState` |
 | PUT | `/api/player/mute` | `{"muted":true}` | `PlayerState` — `volume` is preserved, so unmuting returns to the previous level |
 | PUT | `/api/player/shuffle` | `{"enabled":true}` | `PlayerState` |
@@ -461,7 +511,9 @@ PlayerState {
   "playOrder": [0, 3, 1, 2],             // queue indices in the order they play (identity without shuffle)
   "playOrderIndex": 0,                   // where the current item sits in playOrder; -1 when track is null
   "updatedAt": 1758000000000,            // monotonic per account, bumps only on a real change
-  "sessionId": "uuid"                    // bumps when the queue is rebuilt
+  "sessionId": "uuid",                   // bumps when the queue is rebuilt
+  "activeDevice": { "id": "…", "name": "iPhone" } | null, // the one device that plays the audio
+  "devices": [{ "id": "…", "name": "Linux · Chrome" }]    // the account's devices with the player open
 }
 
 ClockFrame {                             // the `clock` event: the heartbeat, without the queue
@@ -481,10 +533,37 @@ Events on `/api/player/events`:
   moves the clock of the state a client holds — apply it when its `updatedAt` and `trackId` match
   that state; otherwise a `state` was missed and `GET /api/player` catches up. Leaving the queue
   out keeps the heartbeat small (a full state with a 1 000-track queue is most of a megabyte).
+- `event: devices` carries the account's connected devices (`[{id, name}]`, as
+  `PlayerState.devices`) whenever one opens or closes the player. It is not a state change:
+  `updatedAt` does not move.
 - `event: ping` with `data: {"t":<server ms>}` every 15s. It is a real event, not an SSE comment,
   because `EventSource` hides comments from JavaScript: a client that has had neither a frame nor
   a ping for a while can tell the stream is dead and reconnect.
 - Older clients that listen only for `state` keep working; they just get no heartbeat.
+
+### Devices: one plays
+
+Spotify Connect style: of all the devices signed in to an account, exactly one — the *active
+device*, `PlayerState.activeDevice` — plays the audio. The others are remote controls: they show
+the state and send commands, and stay silent (the web client holds no audio source on them and
+never reports positions or track ends from them).
+
+- A device names itself on every request with `X-Mousa-Device: <id>` (8–64 of `A-Za-z0-9_-`) and
+  `X-Mousa-Device-Name: <percent-encoded name>`, and on the event stream with
+  `?device=&deviceName=` (EventSource sends no custom headers). The web client keeps a random id
+  in `localStorage` and derives the name from the browser ("iPhone", "Linux · Chrome").
+- A play (`play` with or without tracks, `toggle` resuming) makes the caller the active device,
+  unless another device is using it: connected (or disconnected less than 60 s ago — a network
+  blip must not hand playback away) and playing, or paused less than 5 minutes ago. Then the
+  command plays on that device, as a remote control would. A caller that names no device never
+  claims.
+- `PUT /api/player/transfer` moves playback ("Listen here", or a device picked from the list). The
+  clock does not stop: the new device picks up where playback is.
+- `PUT /api/player/sync` with `isPlaying: true` makes the reporting device the active one (a device
+  handing back what it played offline).
+- `pause` / `toggle` accept the position the device that plays has reached: the server clock runs a
+  little ahead of what is heard (it starts before the first bytes arrive), and pausing on the clock
+  made every resume jump forward.
 
 Behaviour the implementation must follow:
 - The queue is server-side and ordered; `queueIndex` points at the current item. `track` is

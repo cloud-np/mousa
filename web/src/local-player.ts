@@ -20,6 +20,7 @@ import { api, ApiError, isNetworkError, type PlayerState, type Track } from "./a
 import { audio, isPlayable, type StateOrigin } from "./audio.ts";
 import { buildLocalQueue, localStep, reconcilePlan, settingsToPush, withCurrentItem, withPosition } from "./audio-policy.ts";
 import { isReachable, onReachabilityChange } from "./connectivity.ts";
+import { isThisDevice, thisDevice } from "./device.ts";
 import { isCached } from "./offline.ts";
 import { pickAdjacent, playOrderOf } from "./play-order.ts";
 import { getState, setState, toast } from "./store.ts";
@@ -108,7 +109,8 @@ function base(state: PlayerState): PlayerState {
 function applyLocal(state: PlayerState): void {
   if (!getState().localMode) enterLocalMode();
   dirty = true;
-  apply(state, "local");
+  // a command given here, offline, plays here: this device is the active one now
+  apply(isThisDevice(state.activeDevice) ? state : { ...state, activeDevice: thisDevice }, "local");
 }
 
 /** Start a queue item from its beginning (the element restarts it even when it is the same file). */

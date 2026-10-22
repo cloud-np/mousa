@@ -16,7 +16,9 @@ copied straight from Spotify links — mousa finds the same music on YouTube and
 ```
 
 The server owns playback state, so pausing on your phone pauses the laptop tab signed in to
-the same account — a poor man's Spotify Connect. No client keeps its own queue.
+the same account — a poor man's Spotify Connect. Exactly one device plays the audio (the
+*active device*); the others are remote controls showing "Playing on <device>", and **Listen
+here** or the device picker moves playback between them. No client keeps its own queue.
 
 The web app is the only client. The Android Automotive OS app in `android/` is
 [not maintained](#android-automotive-os-client-not-maintained); in the car, mousa is
@@ -26,7 +28,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 
 | Requested | How it works |
 | --- | --- |
-| Music controls | Play/pause, next/previous, seek. Every transport action is a server call, so all clients agree — except with the server out of reach, when the device drives playback itself and hands it back on reconnect (see [Offline](#offline-downloads-on-each-device)). |
+| Music controls | Play/pause, next/previous, seek. One device plays, the others are remote controls (Listen here / device picker moves it). Every transport action is a server call, so all clients agree — except with the server out of reach, when the device drives playback itself and hands it back on reconnect (see [Offline](#offline-downloads-on-each-device)). |
 | Volume adjustment | App-level volume lives in the shared player state; every client applies it and changing it on one moves the others. |
 | Playlist creation | Create, rename, delete, add/remove tracks, drag to reorder. |
 | Random play | Shuffle builds a stable permutation per session (seeded by session id), so going back doesn't re-shuffle. |
@@ -34,6 +36,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | Copy a Spotify list | Paste a playlist/album/track link → fuzzy match each track on YouTube → download. Also accepts Exportify CSV/JSON. Whole playlists (thousands of tracks) and Liked Songs import as a background job, 100 tracks at a time — see [Whole playlists](#whole-playlists). |
 | Search (YouTube Music) | Real YouTube Music search via its InnerTube API (≈0.6 s), songs + videos, with a yt-dlp fallback. Typeahead suggestions come from YouTube Music's own suggestion endpoint. |
 | Recently played | Per-account play history, newest first, shown on Home. Replaying a track moves it to the front instead of adding a duplicate. |
+| Discover | A Spotify-style page of shelves that scroll sideways: *Jump back in*, *Your top artists*, *Your playlists*, *Forgotten favourites* and a daily *Rediscover* from your own library (works offline), plus *Because you listened to …* radios, YouTube Music's home feed, new releases, charts and moods & genres. YouTube picks download (or download and play) with one tap; an album or playlist downloads whole, into a new playlist if you like. If YouTube Music is unreachable its shelves just stay away. |
 | Lidarr library | Lidarr's root folder is scanned **read-only** alongside mousa's own downloads; a Lidarr webhook triggers a rescan after every import, upgrade or rename. |
 | Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. |
 | Phone and car | Installable PWA over HTTPS. The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
@@ -567,6 +570,7 @@ Environment variables (all optional). In Docker, the image sets `MOUSA_DATA_DIR=
 | `MOUSA_DOWNLOADS` | `2` | Parallel downloads (1–6). |
 | `MOUSA_SEARCH_LIMIT` | `15` | Results per search (1–40). |
 | `MOUSA_SEARCH_TTL` | `600000` | How long search results are cached, in milliseconds (`0` disables, max 24 h). |
+| `MOUSA_DISCOVER_TTL` | `1800000` | How long the Discover page's YouTube Music shelves (home feed, new releases, charts, moods) are reused, in milliseconds (max 24 h). |
 | `MOUSA_MATCH_CANDIDATES` | `8` | YouTube candidates considered per Spotify track (3–20). |
 | `MOUSA_COOKIES` | *(unset)* | Path to a `cookies.txt` for yt-dlp (age-restricted or bot-checked videos). |
 | `SPOTIFY_CLIENT_ID` | *(unset)* | Enables [Connect Spotify](#connect-spotify): whole playlists you own or collaborate on, and Liked Songs, read with each person's own Spotify sign-in. Since February 2026 that is the only way past a playlist's first 100 tracks short of an Exportify CSV. |

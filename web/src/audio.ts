@@ -18,6 +18,11 @@
  * moments after its audio stops, so the skip happens in the event handler (or timer) that
  * noticed, synchronously, and the server is told afterwards — never the other way round.
  *
+ * Only the account's *active device* makes a sound (state.activeDevice, Spotify Connect
+ * style): every other device signed in is a remote control. Its element holds no source and
+ * it never reports positions or track ends, so two devices can no longer play over each other
+ * or fight over the server's clock. "Listen here" (listenHere) moves playback to this device.
+ *
  * Where the audio comes from: the device's own copy when offline.ts has its object URL ready
  * (instant, and the only option with the server out of reach), else the server's stream.
  * Offline, a track the device does not hold is not playable and is skipped.
@@ -54,6 +59,7 @@ import {
   type PlaybackPoint,
 } from "./audio-policy.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+import { isThisDevice, thisDevice } from "./device.ts";
 import { ensureObjectUrl, evictBroken, isCached, objectUrlFor } from "./offline.ts";
 import { pickAdjacent, playOrderIndexOf, playOrderOf } from "./play-order.ts";
 import { getState } from "./store.ts";
@@ -68,6 +74,17 @@ const MAX_RETRIES = 3;
 const MAX_FAILED_TRACKS = 5;
 /** Playing, but no sound for this long after 'waiting' / 'stalled': the stream is stuck. */
 const STALL_TIMEOUT_MS = 8000;
+/**
+ * After "Listen here", frames no newer than the state it was pressed on still name the old
+ * device: for this long they do not silence this one again (the server's answer is on its way).
+ */
+const CLAIM_HOLD_MS = 8000;
+/**
+ * A pause from elsewhere lands on the server clock, which may run ahead of what this device
+ * plays by a second or two. Within this distance the element stays where it stopped (and tells
+ * the server so) instead of seeking forward — the jump people heard on every resume.
+ */
+const PAUSE_IN_PLACE_MS = 10_000;
 /** A new source asked to play that has made no sound after this long is stuck too. */
 const START_TIMEOUT_MS = 10_000;
 /** The HEAD request that asks the server why a stream failed. */
@@ -178,6 +195,8 @@ class AudioEngine {
   /** True once play() has run inside a user gesture, which iOS requires once per element. */
   private primed = false;
   private blocked = false;
+  /** "Listen here" was pressed on the state with this updatedAt, at this time (see CLAIM_HOLD_MS). */
+  private claim: { fromUpdatedAt: number; at: number } | null = null;
   private apply: ((state: PlayerState, origin: StateOrigin) => void) | null = null;
   private onBlockedChange: ((blocked: boolean) => void) | null = null;
   private onPlaybackChange: (() => void) | null = null;
@@ -280,6 +299,27 @@ class AudioEngine {
     this.confirmTimer = null;
   }
 
+  /**
+   * Whether this device is the one that plays `state`. The server names it (activeDevice); a
+   * state from a server that names none (an older one) plays everywhere, as it used to. Just
+   * after "Listen here", until the server's answer arrives, this device plays.
+   */
+  isActiveHere(state: PlayerState | null = this.state): boolean {
+    if (!state) return false;
+    if (state.activeDevice === undefined) return true;
+    if (isThisDevice(state.activeDevice)) {
+      this.claim = null;
+      return true;
+    }
+    const claim = this.claim;
+    if (claim) {
+      const pending = performance.now() - claim.at < CLAIM_HOLD_MS && (typeof state.updatedAt !== "number" || state.updatedAt <= claim.fromUpdatedAt);
+      if (pending) return true;
+      this.claim = null;
+    }
+    return false;
+  }
+
   /** Reconcile the element with the state the app holds (the server's, or one built locally). */
   sync(state: PlayerState | null): void {
     if (!state) return;
@@ -303,6 +343,12 @@ class AudioEngine {
     this.anchor = { positionMs: state.positionMs, at: performance.now(), playing: state.isPlaying, durationMs: state.durationMs };
 
     const trackId = state.track?.id ?? null;
+    if (!this.isActiveHere(state)) {
+      // a remote control: silent, no source (nothing buffers), nothing reported
+      this.goQuiet();
+      this.applyVolume(state);
+      return;
+    }
     // Someone chose what plays now (a command here or elsewhere, the server's pick): a fresh
     // run of failures starts — else, once MAX_FAILED_TRACKS tripped, every later failure
     // would stop playback instead of skipping the track.
@@ -346,6 +392,25 @@ class AudioEngine {
         moved = playbackMoved(held, next);
       }
     }
+    // paused from elsewhere while this element plays: stop right here, and say where that is
+    if (
+      newUpdate &&
+      !state.isPlaying &&
+      previous?.isPlaying &&
+      previous.track?.id === trackId &&
+      !this.el.paused &&
+      actual !== null &&
+      Math.abs(actual - state.positionMs) <= PAUSE_IN_PLACE_MS
+    ) {
+      this.pauseElement();
+      this.disarmWatchdog();
+      this.setBlocked(false);
+      if (Math.abs(actual - state.positionMs) > DRIFT_TOLERANCE_MS / 3) {
+        this.anchor = { ...this.anchor, positionMs: actual };
+        this.reportPosition();
+      }
+      return;
+    }
     const action = driftAction({
       newUpdate,
       moved,
@@ -384,6 +449,23 @@ class AudioEngine {
     this.retryTimer = null;
     this.pendingVolume = null;
     this.failedTracks = 0;
+    this.claim = null;
+    this.setBlocked(false);
+  }
+
+  /** Another device plays: stop, drop the source and anything this device had going on its own. */
+  private goQuiet(): void {
+    this.pauseElement();
+    this.disarmWatchdog();
+    this.clearAdvance();
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    if (this.loadedTrackId !== null || this.el.getAttribute("src")) {
+      this.loadedTrackId = null;
+      this.unloadable = false;
+      this.el.removeAttribute("src");
+      this.el.load();
+    }
     this.setBlocked(false);
   }
 
@@ -410,12 +492,48 @@ class AudioEngine {
     attempt?.catch(() => undefined);
   }
 
-  /** "Tap to listen here": start the audio on this device. A local play(), not a server toggle. */
+  /**
+   * "Listen here": play on this device, from where playback is. Call it inside the tap: the
+   * audio starts in the gesture (iOS needs that), and the others go silent once the server has
+   * made this the active device. With this device already the active one (the browser refused
+   * to autoplay) it only starts the element.
+   */
   listenHere(): void {
     this.primed = true;
-    if (this.loadedTrackId === null) return;
-    this.correctDrift();
-    this.play();
+    const state = this.state;
+    if (!state?.track) return;
+    const alreadyHere = this.isActiveHere(state);
+    // the source has to be set in this task (no stored copy to open first): play() follows at once
+    if (this.loadedTrackId !== state.track.id) this.load(state.track.id);
+    if (!alreadyHere) {
+      this.claim = { fromUpdatedAt: typeof state.updatedAt === "number" ? state.updatedAt : 0, at: performance.now() };
+      // follow the held state as the active device from here on, playing (sync plays it)
+      const wasPlaying = state.isPlaying;
+      this.sync({ ...state, isPlaying: true });
+      if (!wasPlaying) this.anchor = { ...this.anchor, playing: true, at: performance.now() };
+    } else {
+      this.correctDrift();
+      this.play();
+    }
+    // an older server has no active device to move; a device already playing here has nothing to ask
+    if (state.activeDevice === undefined || (alreadyHere && state.isPlaying)) return;
+    if (!isReachable()) return;
+    const epoch = this.epoch;
+    void api
+      .transfer({ play: true })
+      .then((next) => {
+        if (epoch === this.epoch) this.apply?.(next, "server");
+      })
+      .catch((err: Error) => {
+        this.claim = null;
+        console.warn("[mousa] could not move playback to this device:", err.message);
+        if (epoch === this.epoch) this.takeServerState();
+      });
+  }
+
+  /** This device's identity (for the UI: "Playing on …"). */
+  get device(): typeof thisDevice {
+    return thisDevice;
   }
 
   /**
@@ -528,6 +646,17 @@ class AudioEngine {
       return this.el.currentTime * 1000;
     }
     return this.expectedMs();
+  }
+
+  /**
+   * Where this device's audio is, for a pause it sends — only when it is the device that plays
+   * and its element knows a position. The server then pauses there instead of on its clock.
+   */
+  heardPositionIfPlayer(): number | undefined {
+    const state = this.state;
+    if (!state?.track || !this.isActiveHere(state) || state.track.id !== this.loadedTrackId) return undefined;
+    if (this.unloadable || this.el.readyState < HTMLMediaElement.HAVE_METADATA || !Number.isFinite(this.el.currentTime)) return undefined;
+    return Math.round(this.el.currentTime * 1000);
   }
 
   // ------------------------------------------------------------ internals
@@ -689,6 +818,7 @@ class AudioEngine {
   private notePausedBySystem(): void {
     const state = this.state;
     if (!state?.isPlaying || !state.track || state.track.id !== this.loadedTrackId) return;
+    if (!this.isActiveHere(state)) return;
     if (this.el.ended || this.el.error || !this.el.getAttribute("src") || this.blocked) return;
     const paused = withPosition(state, this.heardPosition(state), false, Date.now());
     this.apply?.(paused, "local");
@@ -905,7 +1035,13 @@ class AudioEngine {
 
   /** The server can be told about this state: it is reachable, and the queue is the server's. */
   private canReport(state: PlayerState): boolean {
-    return isReachable() && !getState().localMode && !!state.sessionId && !isLocalSession(state.sessionId);
+    return (
+      isReachable() &&
+      !getState().localMode &&
+      !!state.sessionId &&
+      !isLocalSession(state.sessionId) &&
+      this.isActiveHere(state)
+    );
   }
 
   /**
@@ -916,7 +1052,12 @@ class AudioEngine {
    * outlives an account switch (reset). A PUT /sync is remembered (lastSent) so its echo is not
    * mistaken for someone else's seek.
    */
-  private report(kind: "finished" | "sync", advance: Advance | null, finished?: { trackId: number; queueIndex: number }): void {
+  private report(
+    kind: "finished" | "sync",
+    advance: Advance | null,
+    finished?: { trackId: number; queueIndex: number },
+    { onlyIfUnchanged = false }: { onlyIfUnchanged?: boolean } = {},
+  ): void {
     const epoch = this.epoch;
     // replaced by a later move — or the account changed (reset)
     const superseded = () => epoch !== this.epoch || (advance !== null && this.advance !== null && this.advance !== advance);
@@ -933,7 +1074,8 @@ class AudioEngine {
         sent = {
           trackId: state.track.id,
           queueIndex: state.queueIndex,
-          positionMs: Math.round(this.position(state)),
+          // what the element plays, playing or paused (the clock only when it knows none yet)
+          positionMs: Math.round(this.heardPosition(state)),
           isPlaying: state.isPlaying,
           at: performance.now(),
         };
@@ -944,6 +1086,8 @@ class AudioEngine {
           queueIndex: sent.queueIndex,
           positionMs: sent.positionMs,
           isPlaying: sent.isPlaying,
+          // a plain correction must not undo a command given meanwhile (play right after a pause)
+          ...(onlyIfUnchanged && typeof state.updatedAt === "number" ? { ifUpdatedAt: state.updatedAt } : {}),
         });
       }
       request
@@ -987,7 +1131,7 @@ class AudioEngine {
     const state = this.state;
     if (!state || !this.canReport(state)) return;
     this.lastReportAt = performance.now();
-    this.report("sync", null);
+    this.report("sync", null, undefined, { onlyIfUnchanged: true });
   }
 
   /** Drop whatever this device did on its own and follow the server's state. */

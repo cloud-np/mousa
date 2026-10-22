@@ -171,7 +171,11 @@ CREATE TABLE IF NOT EXISTS player_states (
   queue_index   INTEGER NOT NULL DEFAULT 0,
   shuffle_json  TEXT NOT NULL DEFAULT '[]',
   session_id    TEXT NOT NULL,
-  updated_at    INTEGER NOT NULL
+  updated_at    INTEGER NOT NULL,
+  -- the one device whose speaker plays (Spotify Connect style); existing databases get
+  -- these from migratePlayer()
+  active_device_id   TEXT,
+  active_device_name TEXT
 );
 
 -- Every playlist a download should land in. One job per video, but two imports that
@@ -319,6 +323,12 @@ function migrateDownloads(): void {
   addColumnIfMissing("downloads", "hint_title", "TEXT");
   addColumnIfMissing("downloads", "hint_artist", "TEXT");
   addColumnIfMissing("downloads", "hint_album", "TEXT");
+}
+
+/** The active device (which one device plays the audio). Idempotent. */
+function migratePlayer(): void {
+  addColumnIfMissing("player_states", "active_device_id", "TEXT");
+  addColumnIfMissing("player_states", "active_device_name", "TEXT");
 }
 
 /** SQLite has no "ADD COLUMN IF NOT EXISTS", so check first. */
@@ -483,3 +493,4 @@ export function jsonSetting<T>(key: string, fallback: T): T {
 migrate();
 migrateTracks();
 migrateDownloads();
+migratePlayer();

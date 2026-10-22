@@ -677,3 +677,152 @@ describe("heartbeats", () => {
     }
   });
 });
+
+describe("the active device (one device plays, the others are remote controls)", () => {
+  const phone = { id: "phone-0000-aaaa", name: "iPhone" };
+  const laptop = { id: "laptop-000-bbbb", name: "Linux · Chrome" };
+
+  /** A device with the player open (an event stream connected). */
+  function connect(user: string, device: { id: string; name: string }): { frames: PlayerFrame[]; off: () => void } {
+    const frames: PlayerFrame[] = [];
+    const off = player.subscribe(user, (frame) => frames.push(frame), device);
+    return { frames, off };
+  }
+
+  test("the first device to press play becomes the active one", () => {
+    const user = newUser();
+    const [a] = tracks(1);
+    const s = player.play(user, { trackIds: [a!] }, phone);
+    expect(s.activeDevice).toEqual(phone);
+  });
+
+  test("play from another device while the active one plays keeps the audio there (remote control)", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    const l = connect(user, laptop);
+    try {
+      player.play(user, { trackIds: [a!] }, laptop);
+      const s = player.play(user, { trackIds: [b!] }, phone);
+      expect(s.track?.id).toBe(b!);
+      expect(s.activeDevice?.id).toBe(laptop.id);
+    } finally {
+      l.off();
+    }
+  });
+
+  test("play from another device takes over when the active one is gone or long paused", () => {
+    const user = newUser();
+    const [a] = tracks(1);
+    // gone: never connected
+    player.play(user, { trackIds: [a!] }, laptop);
+    expect(player.toggle(user, phone).activeDevice?.id).toBe(laptop.id); // a pause: no claim
+    expect(player.play(user, {}, phone).activeDevice?.id).toBe(phone.id);
+
+    // connected but paused for longer than IDLE_TAKEOVER_MS
+    const other = newUser();
+    const l = connect(other, laptop);
+    try {
+      player.play(other, { trackIds: [a!] }, laptop);
+      player.pause(other);
+      expect(player.play(other, {}, phone).activeDevice?.id).toBe(laptop.id); // recently paused: stays
+      player.pause(other);
+      elapse(other, player.IDLE_TAKEOVER_MS + 1000);
+      expect(player.play(other, {}, phone).activeDevice?.id).toBe(phone.id);
+    } finally {
+      l.off();
+    }
+  });
+
+  test("Listen here (transfer) moves playback to the caller without stopping the clock", () => {
+    const user = newUser();
+    const [a] = tracks(1, 60_000);
+    player.play(user, { trackIds: [a!] }, laptop);
+    elapse(user, 5000);
+    const s = player.transfer(user, phone);
+    expect(s.activeDevice).toEqual(phone);
+    expect(s.isPlaying).toBe(true);
+    expect(s.positionMs).toBeGreaterThanOrEqual(5000);
+  });
+
+  test("transfer with play resumes a paused player on the new device", () => {
+    const user = newUser();
+    const [a] = tracks(1, 60_000);
+    player.play(user, { trackIds: [a!] }, laptop);
+    player.pause(user);
+    const s = player.transfer(user, phone, { play: true });
+    expect(s.activeDevice?.id).toBe(phone.id);
+    expect(s.isPlaying).toBe(true);
+  });
+
+  test("the HTTP route reads the device from headers and refuses unknown target devices", async () => {
+    const [a] = tracks(1, 60_000);
+    const call = async (method: string, path: string, body: unknown, device = phone) => {
+      const url = new URL(`http://localhost${path}`);
+      const res = await handleApi(
+        new Request(url, {
+          method,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Mousa-Device": device.id,
+            "X-Mousa-Device-Name": encodeURIComponent(device.name),
+          },
+          body: JSON.stringify(body),
+        }),
+        url,
+      );
+      return { status: res.status, data: (await res.json()) as any };
+    };
+    const played = await call("PUT", "/api/player/play", { trackIds: [a!] }, laptop);
+    expect(played.status).toBe(200);
+    const moved = await call("PUT", "/api/player/transfer", { play: true });
+    expect(moved.status).toBe(200);
+    expect(moved.data.activeDevice).toEqual(phone);
+    const unknown = await call("PUT", "/api/player/transfer", { deviceId: "nobody-00000000" });
+    expect(unknown.status).toBe(404);
+  });
+
+  test("devices connect and leave: listed in the state, announced to subscribers", () => {
+    const user = newUser();
+    const watcher = record(user);
+    const p = connect(user, phone);
+    const l = connect(user, laptop);
+    try {
+      expect(player.getState(user).devices.map((d) => d.id)).toEqual([phone.id, laptop.id]);
+      const announced = watcher.frames.filter((f) => f.kind === "devices");
+      expect(announced.length).toBe(2);
+      l.off();
+      expect(player.getState(user).devices.map((d) => d.id)).toEqual([phone.id]);
+      // a second off() (abort + cancel) changes nothing
+      l.off();
+      expect(watcher.frames.filter((f) => f.kind === "devices").length).toBe(3);
+    } finally {
+      p.off();
+      watcher.off();
+    }
+  });
+
+  test("a device that just dropped its stream still holds playback during the grace", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    const l = connect(user, laptop);
+    player.play(user, { trackIds: [a!] }, laptop);
+    l.off(); // a network blip
+    const s = player.play(user, { trackIds: [b!] }, phone);
+    expect(s.activeDevice?.id).toBe(laptop.id);
+  });
+
+  test("a device's sync while playing makes it the active one (handing back offline playback)", () => {
+    const user = newUser();
+    const [a] = tracks(1, 60_000);
+    const s0 = player.play(user, { trackIds: [a!] }, laptop);
+    const s = player.sync(user, { sessionId: s0.sessionId, trackId: a!, queueIndex: 0, positionMs: 1000, isPlaying: true }, phone);
+    expect(s.activeDevice?.id).toBe(phone.id);
+  });
+
+  test("device ids and names from the client are checked", () => {
+    expect(player.cleanDevice("short", "x")).toBeNull();
+    expect(player.cleanDevice("ok-device-id-1", "")).toEqual({ id: "ok-device-id-1", name: "Unknown device" });
+    expect(player.cleanDevice("ok-device-id-1", "a\u0000b".padEnd(100, "c"))!.name.length).toBe(60);
+    expect(player.cleanDevice("bad id with spaces", "x")).toBeNull();
+  });
+});

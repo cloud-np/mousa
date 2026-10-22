@@ -2326,3 +2326,1726 @@ body[data-auth="gate"] .netbar {
   border: 1px solid #3a2224;
   background: #241112;
 }
+
+/* ---------------------------------------------------------------- devices ("Connect to a device")
+   The devices dialog (ui.ts renderDevicesModal) and the strip that says another device plays. */
+
+.device-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.device-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 56px;
+  padding: 8px;
+  border-radius: 8px;
+  text-align: left;
+}
+.device-row:hover {
+  background: var(--bg-hover);
+}
+.device-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 8px;
+  background: var(--bg-soft);
+  color: var(--text-dim);
+}
+.device-icon svg,
+.device-check svg {
+  width: 22px;
+  height: 22px;
+  fill: currentColor;
+}
+.device-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-width: 0;
+}
+.device-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device-check {
+  display: flex;
+  flex: none;
+  color: var(--accent);
+}
+.device-row.current .device-name,
+.device-row.current .device-icon {
+  color: var(--accent);
+}
+.device-row.current .device-icon {
+  background: #0e2417;
+}
+
+/* Another device plays: a green strip along the top of the player bar, not a floating pill. */
+.listen-here.elsewhere {
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  transform: none;
+  justify-content: flex-end;
+  padding: 5px max(20px, var(--safe-right)) 5px max(20px, var(--safe-left));
+  border-radius: 0;
+  font-size: 13px;
+  box-shadow: none;
+}
+.listen-here.elsewhere svg {
+  width: 16px;
+  height: 16px;
+}
+
+/* ---------------------------------------------------------------- mobile
+   The phone layout (≤ 767 px), after Spotify's app: mobile.ts draws the bottom tab bar and the
+   top bar, opens the player bar as the Now Playing sheet and the track action sheets. Tablets
+   (768–900 px) keep the compact sidebar strip from "narrow screens" above. Everything the
+   phone layout adds is hidden on wider screens: */
+
+.topbar,
+.tabbar,
+.np-head,
+.row-more,
+.lib-shortcuts {
+  display: none;
+}
+
+/* iOS zooms the page in on a focused field under 16px; touch screens of any width get 16px */
+@media (max-width: 900px), (pointer: coarse) {
+  input:not([type="range"]):not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select {
+    font-size: 16px;
+  }
+}
+
+@media (max-width: 767px) {
+  :root {
+    --tab-h: 56px;
+    /* the mini player's height, its "Playing on" strip included (mobile.ts measures it) */
+    --mini-h: 56px;
+    --mini-row: 56px;
+    /* what the fixed bottom chrome covers: tabs, the home indicator, the mini player, a gap */
+    --m-bottom: calc(var(--tab-h) + var(--safe-bottom) + var(--mini-h) + 6px);
+  }
+  html,
+  body {
+    overscroll-behavior: none;
+    overflow-x: hidden;
+  }
+  body {
+    -webkit-tap-highlight-color: transparent;
+  }
+  button,
+  .track-row,
+  .card {
+    touch-action: manipulation;
+  }
+
+  /* ---- shell: a top bar, the view, then the mini player and tabs over the bottom */
+  .shell,
+  .netbar:not(.hidden) ~ .shell {
+    height: calc(100vh - var(--m-bottom) - var(--net-h, 0px));
+    height: calc(100dvh - var(--m-bottom) - var(--net-h, 0px));
+  }
+  .netbar.hidden ~ .shell {
+    --net-h: 0px;
+  }
+  .view {
+    padding: 4px max(16px, var(--safe-right)) 28px max(16px, var(--safe-left));
+    overscroll-behavior-y: contain;
+    scroll-behavior: auto;
+  }
+
+  /* the sidebar is the top bar: the account avatar and the view's title */
+  .sidebar {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 10px;
+    min-height: 56px;
+    padding: 8px max(16px, var(--safe-right)) 8px max(16px, var(--safe-left));
+    background: var(--bg);
+    border: 0;
+  }
+  .nav,
+  .playlists {
+    display: none;
+  }
+  .account {
+    order: -1;
+    flex: none;
+  }
+  button.account-chip {
+    padding: 0;
+    border-radius: 50%;
+  }
+  .account-cta {
+    display: none;
+  }
+  body[data-view="playlist"] .account,
+  body[data-view="library"] .account,
+  body[data-view="import"] .account,
+  body[data-view="downloads"] .account {
+    display: none;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex: 1;
+    min-width: 0;
+  }
+  .topbar-back {
+    margin-left: -8px;
+    width: 40px;
+    height: 40px;
+    color: var(--text);
+  }
+  .topbar-back svg {
+    width: 24px;
+    height: 24px;
+  }
+  .topbar-title {
+    flex: 1;
+    min-width: 0;
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .topbar-actions .icon-btn {
+    width: 40px;
+    height: 40px;
+    color: var(--text);
+  }
+  .topbar-actions .icon-btn svg {
+    width: 26px;
+    height: 26px;
+  }
+
+  /* ---- view headers: the top bar has the title; the rest gets compact */
+  body:not([data-view="playlist"]) #view > .view-head h1 {
+    display: none;
+  }
+  .view-head {
+    gap: 12px;
+    margin-bottom: 16px;
+    align-items: center;
+  }
+  .view-head p {
+    margin: 0;
+    font-size: 13px;
+  }
+  .view-head .btn {
+    padding: 8px 14px;
+  }
+  body[data-view="search"] .view-head,
+  body[data-view="playlists"] .view-head {
+    display: none;
+  }
+  /* Home: "Play all" and "Rescan" as chips, the line about the library under them */
+  body[data-view="home"] #view {
+    display: flex;
+    flex-direction: column;
+  }
+  body[data-view="home"] .view-head {
+    flex-direction: column-reverse;
+    align-items: flex-start;
+    gap: 8px;
+  }
+  .view section {
+    margin-bottom: 8px;
+  }
+  h2 {
+    font-size: 20px;
+    margin: 22px 0 12px;
+    letter-spacing: -0.01em;
+  }
+  .view-head h1 {
+    font-size: 24px;
+  }
+
+  /* ---- Home: recent tiles (2 columns), shelves that scroll sideways */
+  body[data-view="home"] .home-recent {
+    order: -1;
+  }
+  /* (the recent tiles come first here, so "first section" is not Recently added) */
+  body[data-view="home"] #view section h2 {
+    margin-top: 22px;
+  }
+  body[data-view="home"] #view .home-recent h2 {
+    margin-top: 4px;
+  }
+  body[data-view="home"] .view-head {
+    order: -2;
+  }
+  .recent-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .recent-grid .card:nth-child(n + 9) {
+    display: none;
+  }
+  .recent-grid .card {
+    display: grid;
+    grid-template-columns: 56px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    padding: 0 8px 0 0;
+    min-height: 56px;
+    overflow: hidden;
+    border: 0;
+    border-radius: 6px;
+    background: #222228;
+  }
+  .recent-grid .card .art {
+    width: 56px;
+    height: 56px;
+    border-radius: 0;
+  }
+  .recent-grid .card-title {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.25;
+  }
+  .recent-grid .card-sub {
+    display: none;
+  }
+  .card-grid.shelf {
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: 140px;
+    gap: 14px;
+    margin: 0 calc(-1 * max(16px, var(--safe-right))) 0 calc(-1 * max(16px, var(--safe-left)));
+    padding: 0 max(16px, var(--safe-right)) 4px max(16px, var(--safe-left));
+    overflow-x: auto;
+    overscroll-behavior-x: contain;
+    scroll-snap-type: x mandatory;
+    scroll-padding: 0 16px;
+    scrollbar-width: none;
+  }
+  .card-grid.shelf::-webkit-scrollbar,
+  .home-artists .chip-row::-webkit-scrollbar {
+    display: none;
+  }
+  .shelf .card {
+    padding: 0;
+    background: none;
+    border: 0;
+    scroll-snap-align: start;
+  }
+  .shelf .card-title {
+    margin-top: 8px;
+    font-size: 13.5px;
+    line-height: 1.3;
+  }
+  .home-artists .chip-row {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    margin: 0 calc(-1 * max(16px, var(--safe-right))) 0 calc(-1 * max(16px, var(--safe-left)));
+    padding: 0 max(16px, var(--safe-right)) 2px max(16px, var(--safe-left));
+    scrollbar-width: none;
+  }
+  .chip {
+    flex: none;
+    padding: 8px 14px;
+  }
+
+  /* ---- track rows: art, title/artist, "⋯" — the hover buttons go into the action sheet */
+  .track-row,
+  .result-row,
+  .download-row {
+    gap: 12px;
+    min-height: 60px;
+    padding: 6px 0;
+    border-radius: 6px;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+  .track-row,
+  .track-row.draggable {
+    grid-template-columns: 48px minmax(0, 1fr) auto;
+  }
+  .track-row .col-index,
+  .track-row .col-album,
+  .track-row .col-duration,
+  .track-row .col-actions > :not(.row-more),
+  .result-row .col-index,
+  .result-row .col-badge,
+  .result-row .col-duration {
+    display: none;
+  }
+  .result-row {
+    grid-template-columns: 48px minmax(0, 1fr) auto;
+  }
+  .track-row:hover,
+  .result-row:hover,
+  .download-row:hover {
+    background: none;
+  }
+  .track-row:active,
+  .result-row:active,
+  .card:active,
+  .lib-row:active,
+  .sheet-item:active,
+  .queue-row:active {
+    background: var(--bg-hover);
+  }
+  .track-row .art-sm,
+  .result-row .art-sm,
+  .download-row .art-sm {
+    width: 48px;
+    height: 48px;
+    border-radius: 4px;
+  }
+  .t-title {
+    font-size: 15px;
+  }
+  .row-more {
+    display: inline-flex;
+    width: 44px;
+    height: 44px;
+    margin-right: -8px;
+  }
+  .row-more svg {
+    width: 22px;
+    height: 22px;
+  }
+  .album-head {
+    padding: 14px 0 4px;
+  }
+
+  /* ---- Search: the field is the header, full width, and stays put while results scroll */
+  body[data-view="search"] .search-bar {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    margin: 0 0 14px;
+    padding: 10px 14px;
+    border: 0;
+    border-radius: 8px;
+    background: #fff;
+    box-shadow: 0 -4px 0 var(--bg), 0 8px 16px var(--bg);
+  }
+  body[data-view="search"] .search-bar svg {
+    fill: #121212;
+  }
+  body[data-view="search"] .search-bar input {
+    color: #121212;
+    padding: 2px 0;
+  }
+  body[data-view="search"] .search-bar input::placeholder {
+    color: #535353;
+  }
+  .suggestion-list {
+    margin: -6px 0 14px;
+  }
+  .suggestion {
+    padding: 8px 14px;
+  }
+
+  /* ---- Your Library: songs, imports, downloads, then the playlists as a list */
+  .lib-shortcuts {
+    display: flex;
+    flex-direction: column;
+    margin-bottom: 6px;
+  }
+  .lib-row {
+    display: grid;
+    grid-template-columns: 56px minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 68px;
+    padding: 6px 0;
+    border-radius: 6px;
+    text-align: left;
+  }
+  .lib-icon {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 56px;
+    height: 56px;
+    border-radius: 6px;
+    background: var(--bg-raised);
+    color: var(--text-dim);
+  }
+  .lib-icon.songs {
+    background: linear-gradient(135deg, #4b2bd6, #8ec5e8);
+    color: #fff;
+  }
+  .lib-icon svg {
+    width: 26px;
+    height: 26px;
+    fill: currentColor;
+  }
+  .lib-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .lib-title {
+    font-weight: 600;
+  }
+  .lib-chevron svg {
+    width: 22px;
+    height: 22px;
+    fill: var(--text-dim);
+  }
+  .card-grid.playlist-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+  }
+  .playlist-grid .card {
+    display: grid;
+    grid-template-columns: 56px minmax(0, 1fr);
+    grid-template-areas:
+      "art title"
+      "art sub";
+    column-gap: 12px;
+    align-items: center;
+    min-height: 68px;
+    padding: 6px 0;
+    background: none;
+    border: 0;
+    border-radius: 6px;
+  }
+  .playlist-grid .card .art {
+    grid-area: art;
+    width: 56px;
+    height: 56px;
+    border-radius: 4px;
+    font-size: 20px;
+  }
+  .playlist-grid .card-title {
+    grid-area: title;
+    align-self: end;
+    margin: 0;
+    -webkit-line-clamp: 1;
+  }
+  .playlist-grid .card-sub {
+    grid-area: sub;
+    align-self: start;
+  }
+
+  /* ---- a playlist: its art and name big, the actions in one row */
+  .playlist-head {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .playlist-hero {
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 14px;
+  }
+  .playlist-hero .art-lg {
+    width: min(58vw, 240px);
+    height: min(58vw, 240px);
+  }
+  .playlist-hero h1 {
+    font-size: 24px;
+    overflow-wrap: anywhere;
+  }
+  .playlist-head .head-actions {
+    justify-content: center;
+    gap: 6px;
+  }
+  .playlist-head .head-actions .btn {
+    padding: 7px 12px;
+    font-size: 13.5px;
+  }
+
+  /* ---- the mini player, docked above the tabs */
+  .playerbar {
+    left: max(8px, var(--safe-left));
+    right: max(8px, var(--safe-right));
+    bottom: calc(var(--tab-h) + var(--safe-bottom));
+    height: auto;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    grid-template-rows: var(--mini-row) auto;
+    grid-template-areas:
+      "left devices play"
+      "strip strip strip";
+    gap: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: #2a2a31;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+    overflow: hidden;
+    cursor: pointer;
+    -webkit-user-select: none;
+    user-select: none;
+    z-index: 30;
+  }
+  .pb-center,
+  .pb-controls,
+  .pb-right {
+    display: contents;
+  }
+  .pb-left {
+    grid-area: left;
+    gap: 10px;
+    padding-left: 8px;
+  }
+  .pb-left .art-md {
+    width: 40px;
+    height: 40px;
+    border-radius: 4px;
+    font-size: 16px;
+  }
+  .pb-title {
+    font-size: 13.5px;
+    line-height: 1.3;
+  }
+  .pb-meta .small {
+    font-size: 12.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pb-add,
+  .playerbar [data-action="toggle-shuffle"],
+  .playerbar [data-action="previous"],
+  .playerbar [data-action="next"],
+  .playerbar [data-action="cycle-repeat"],
+  .playerbar [data-action="toggle-queue"],
+  .playerbar [data-action="toggle-mute"],
+  .playerbar .time,
+  .pb-right input[type="range"].volume {
+    display: none;
+  }
+  .playerbar [data-action="devices"] {
+    grid-area: devices;
+    width: 44px;
+    height: 44px;
+    align-self: center;
+  }
+  .playerbar [data-action="devices"].on {
+    color: var(--accent);
+  }
+  .playerbar [data-action="devices"].on::after {
+    display: none;
+  }
+  .playerbar .icon-btn.play,
+  .playerbar .icon-btn.play:hover {
+    grid-area: play;
+    align-self: center;
+    width: 48px;
+    height: 48px;
+    margin-right: 2px;
+    background: none;
+    color: var(--text);
+    transform: none;
+  }
+  .playerbar .icon-btn.play svg {
+    width: 28px;
+    height: 28px;
+  }
+  /* the thin progress line along the mini player's bottom edge (the seek bar, untouchable) */
+  .pb-seek {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    top: calc(var(--mini-row) - 2px);
+    height: 2px;
+    pointer-events: none;
+  }
+  .pb-seek input[type="range"].seek {
+    height: 2px;
+    border-radius: 1px;
+    background: linear-gradient(to right, #fff var(--fill, 0%), rgba(255, 255, 255, 0.22) var(--fill, 0%));
+  }
+  .pb-seek input[type="range"].seek::-webkit-slider-thumb {
+    opacity: 0;
+    width: 0;
+    height: 0;
+  }
+  .pb-seek input[type="range"].seek::-moz-range-thumb {
+    width: 0;
+    height: 0;
+  }
+  /* "Playing on <device>" / "Tap to listen here": a strip attached under the mini player */
+  .playerbar .listen-here,
+  .playerbar .listen-here.elsewhere {
+    position: static;
+    grid-area: strip;
+    transform: none;
+    justify-content: flex-start;
+    gap: 6px;
+    min-height: 28px;
+    padding: 4px 10px;
+    border-radius: 0;
+    font-size: 12.5px;
+    box-shadow: none;
+    animation: none;
+  }
+  .playerbar .listen-here svg {
+    width: 15px;
+    height: 15px;
+  }
+  .listen-here-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* ---- the tab bar */
+  body[data-auth="app"] .tabbar {
+    display: grid;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(var(--tab-h) + var(--safe-bottom));
+    padding: 0 var(--safe-right) var(--safe-bottom) var(--safe-left);
+    background: linear-gradient(to bottom, rgba(11, 11, 13, 0.86), rgba(0, 0, 0, 0.98) 55%);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    z-index: 31;
+  }
+  .tab {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    min-width: 0;
+    color: var(--text-dim);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .tab-icon {
+    position: relative;
+    display: flex;
+  }
+  .tab svg {
+    width: 25px;
+    height: 25px;
+    fill: currentColor;
+  }
+  .tab.active {
+    color: var(--text);
+  }
+  .tab:active .tab-icon {
+    transform: scale(0.92);
+  }
+  .tab-label {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tab-dot {
+    position: absolute;
+    top: -1px;
+    right: -3px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    box-shadow: 0 0 0 2px #000;
+  }
+
+  /* ---- the Now Playing sheet: the same player bar, full screen */
+  .playerbar.np-expanded {
+    position: fixed;
+    inset: 0;
+    height: auto;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-rows: auto minmax(0, 1fr) auto auto auto auto auto;
+    grid-template-areas:
+      "head head head head head"
+      "art art art art art"
+      "meta meta meta meta add"
+      "seek seek seek seek seek"
+      "shuffle previous play next repeat"
+      "devices mute volume volume queue"
+      "strip strip strip strip strip";
+    align-items: center;
+    row-gap: 14px;
+    padding: calc(var(--safe-top) + 4px) max(24px, var(--safe-right)) calc(var(--safe-bottom) + 16px) max(24px, var(--safe-left));
+    border-radius: 0;
+    background: linear-gradient(180deg, #3a3a44 0%, #16161a 62%, var(--bg) 100%);
+    box-shadow: none;
+    cursor: default;
+    isolation: isolate;
+    z-index: 40;
+    touch-action: pan-x;
+  }
+  /* the cover, blurred, behind it all (mobile.ts sets --np-art) */
+  .playerbar.np-expanded::before {
+    content: "";
+    position: absolute;
+    inset: -10%;
+    z-index: -1;
+    background: var(--np-art, none) center / cover no-repeat;
+    filter: blur(60px) saturate(1.4) brightness(0.55);
+    opacity: 0.85;
+    pointer-events: none;
+  }
+  .playerbar.np-expanded::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: linear-gradient(180deg, rgba(0, 0, 0, 0.1) 0%, rgba(0, 0, 0, 0.35) 45%, var(--bg) 100%);
+    pointer-events: none;
+  }
+  .playerbar.np-entering {
+    animation: np-up 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  @keyframes np-up {
+    from {
+      transform: translateY(100%);
+    }
+  }
+  body.np-open .toasts {
+    bottom: calc(var(--safe-bottom) + 24px);
+  }
+  .np-expanded .np-head {
+    grid-area: head;
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) 44px;
+    align-items: center;
+    margin: 0 -10px;
+  }
+  .np-close {
+    width: 44px;
+    height: 44px;
+    color: var(--text);
+  }
+  .np-close svg {
+    width: 30px;
+    height: 30px;
+  }
+  .np-label {
+    text-align: center;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.12em;
+  }
+  .np-expanded .pb-left {
+    display: contents;
+  }
+  .np-expanded .pb-left > .art {
+    grid-area: art;
+    justify-self: center;
+    align-self: center;
+    width: min(100%, calc(100dvh - 430px - var(--safe-top) - var(--safe-bottom)));
+    min-width: 160px;
+    max-width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+    border-radius: 8px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+    font-size: 64px;
+  }
+  .np-expanded .pb-meta {
+    grid-area: meta;
+    min-width: 0;
+  }
+  .np-expanded .pb-title {
+    font-size: 21px;
+    font-weight: 700;
+    line-height: 1.25;
+    letter-spacing: -0.01em;
+  }
+  .np-expanded .pb-meta .small {
+    font-size: 15px;
+    margin-top: 2px;
+  }
+  .np-expanded .pb-add {
+    grid-area: add;
+    display: inline-flex;
+    justify-self: end;
+    width: 44px;
+    height: 44px;
+    margin-right: -8px;
+    color: var(--text);
+  }
+  .np-expanded .pb-add svg {
+    width: 26px;
+    height: 26px;
+  }
+  .np-expanded .pb-seek {
+    grid-area: seek;
+    position: static;
+    display: grid;
+    grid-template-columns: auto auto;
+    grid-template-areas:
+      "bar bar"
+      "current total";
+    row-gap: 6px;
+    height: auto;
+    pointer-events: auto;
+  }
+  .np-expanded .time {
+    display: block;
+    font-size: 11.5px;
+  }
+  .np-expanded #time-current {
+    grid-area: current;
+  }
+  .np-expanded #time-total {
+    grid-area: total;
+    justify-self: end;
+  }
+  .np-expanded .pb-seek input[type="range"].seek {
+    grid-area: bar;
+    height: 4px;
+    border-radius: 2px;
+    /* a taller hit area than the 4px line: the track is the input's own background */
+    margin: 8px 0;
+    background: linear-gradient(to right, #fff var(--fill, 0%), rgba(255, 255, 255, 0.25) var(--fill, 0%));
+  }
+  .np-expanded .pb-seek input[type="range"].seek::-webkit-slider-thumb {
+    opacity: 1;
+    width: 14px;
+    height: 14px;
+  }
+  .np-expanded .pb-seek input[type="range"].seek::-moz-range-thumb {
+    width: 14px;
+    height: 14px;
+  }
+  .np-expanded [data-action="toggle-shuffle"],
+  .np-expanded [data-action="previous"],
+  .np-expanded [data-action="next"],
+  .np-expanded [data-action="cycle-repeat"],
+  .np-expanded [data-action="toggle-queue"],
+  .np-expanded [data-action="toggle-mute"] {
+    display: inline-flex;
+    justify-self: center;
+    width: 48px;
+    height: 48px;
+    color: var(--text);
+  }
+  .np-expanded [data-action="toggle-shuffle"] {
+    grid-area: shuffle;
+    justify-self: start;
+    margin-left: -10px;
+  }
+  .np-expanded [data-action="cycle-repeat"] {
+    grid-area: repeat;
+    justify-self: end;
+    margin-right: -10px;
+  }
+  .np-expanded [data-action="toggle-shuffle"]:not(.on),
+  .np-expanded [data-action="cycle-repeat"]:not(.on) {
+    color: var(--text-dim);
+  }
+  .np-expanded [data-action="toggle-shuffle"] svg,
+  .np-expanded [data-action="cycle-repeat"] svg {
+    width: 24px;
+    height: 24px;
+  }
+  .np-expanded [data-action="previous"] {
+    grid-area: previous;
+  }
+  .np-expanded [data-action="next"] {
+    grid-area: next;
+  }
+  .np-expanded [data-action="previous"] svg,
+  .np-expanded [data-action="next"] svg {
+    width: 36px;
+    height: 36px;
+  }
+  .np-expanded .icon-btn.play,
+  .np-expanded .icon-btn.play:hover {
+    justify-self: center;
+    width: 66px;
+    height: 66px;
+    margin: 0;
+    background: #fff;
+    color: #000;
+  }
+  .np-expanded .icon-btn.play svg {
+    width: 32px;
+    height: 32px;
+  }
+  .np-expanded .icon-btn.play:active {
+    transform: scale(0.95);
+  }
+  .np-expanded [data-action="devices"] {
+    grid-area: devices;
+    justify-self: start;
+    margin-left: -10px;
+    color: var(--text-dim);
+  }
+  .np-expanded [data-action="toggle-mute"] {
+    grid-area: mute;
+    width: 40px;
+    height: 40px;
+    color: var(--text-dim);
+  }
+  .np-expanded [data-action="toggle-queue"] {
+    grid-area: queue;
+    justify-self: end;
+    margin-right: -10px;
+    color: var(--text-dim);
+  }
+  .np-expanded .icon-btn svg {
+    width: 24px;
+    height: 24px;
+  }
+  /* page volume, small: iOS ignores it (the hardware buttons own it), so not there at all */
+  .np-expanded .pb-right input[type="range"].volume {
+    grid-area: volume;
+    display: block;
+    width: 100%;
+    height: 3px;
+  }
+  .ios .np-expanded .pb-right input[type="range"].volume {
+    display: none;
+  }
+  .np-expanded .listen-here,
+  .np-expanded .listen-here.elsewhere {
+    justify-self: center;
+    justify-content: center;
+    max-width: 100%;
+    padding: 8px 16px;
+    border-radius: 999px;
+    font-size: 13px;
+  }
+
+  /* ---- the queue: a full-screen sheet over everything but dialogs */
+  .drawer,
+  .netbar:not(.hidden) ~ .drawer {
+    top: 0;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    width: 100%;
+    padding: var(--safe-top) var(--safe-right) var(--safe-bottom) var(--safe-left);
+    border: 0;
+    background: var(--bg-soft);
+    transform: translateY(100%);
+    transition: transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s linear 0.3s;
+    visibility: hidden;
+    z-index: 45;
+  }
+  .drawer.open {
+    transform: none;
+    visibility: visible;
+    transition: transform 0.3s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .drawer-head {
+    padding: 10px 12px 6px 16px;
+  }
+  .drawer-head h2 {
+    font-size: 18px;
+  }
+  .drawer-body {
+    flex: 1;
+    overscroll-behavior: contain;
+    padding: 0 12px 24px;
+  }
+  .queue-row {
+    grid-template-columns: 48px minmax(0, 1fr) auto;
+    min-height: 60px;
+    padding: 6px 4px;
+  }
+  .queue-row .art-sm {
+    width: 48px;
+    height: 48px;
+    border-radius: 4px;
+  }
+  .queue-row .icon-btn.tiny {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* ---- dialogs are bottom sheets */
+  .modal {
+    align-items: flex-end;
+    padding: var(--safe-top) 0 0;
+  }
+  .modal-card {
+    width: 100%;
+    max-width: 100%;
+    max-height: calc(100dvh - var(--safe-top) - 24px);
+    padding: 8px max(18px, var(--safe-right)) calc(18px + var(--safe-bottom)) max(18px, var(--safe-left));
+    border: 0;
+    border-radius: 14px 14px 0 0;
+    background: #202026;
+    overscroll-behavior: contain;
+    animation: sheet-up 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+  .modal-card::before {
+    content: "";
+    flex: none;
+    align-self: center;
+    width: 36px;
+    height: 4px;
+    margin-bottom: 4px;
+    border-radius: 2px;
+    background: #55555e;
+  }
+  @keyframes sheet-up {
+    from {
+      transform: translateY(100%);
+    }
+  }
+  .modal-card .btn {
+    justify-content: center;
+    min-height: 44px;
+  }
+  .modal-item,
+  .device-row {
+    min-height: 52px;
+  }
+  .sheet-track {
+    display: grid;
+    grid-template-columns: 48px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    padding: 4px 0 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .sheet-track .art-sm {
+    width: 48px;
+    height: 48px;
+    border-radius: 4px;
+  }
+  .sheet-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+  }
+  .sheet-item {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    width: 100%;
+    min-height: 52px;
+    padding: 0 4px;
+    border-radius: 6px;
+    text-align: left;
+    font-size: 15.5px;
+  }
+  .sheet-item svg {
+    width: 24px;
+    height: 24px;
+    fill: var(--text-dim);
+    flex: none;
+  }
+  .sheet-item.danger,
+  .sheet-item.danger svg {
+    color: var(--danger);
+    fill: var(--danger);
+  }
+
+  .toasts {
+    bottom: calc(var(--m-bottom) + 10px);
+  }
+}
+
+@media (max-width: 767px) and (prefers-reduced-motion: reduce) {
+  .modal-card,
+  .playerbar.np-entering {
+    animation: none;
+  }
+  .drawer,
+  .drawer.open {
+    transition: none;
+  }
+}
+
+/* ---- discover ---- */
+/* Spotify "Home"-style shelves: a heading, a row of cards that scrolls sideways (snapping,
+   arrows on wide screens, no scrollbar on touch), "Show all". Drawn by web/src/discover-view.ts. */
+
+.dsc-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: -6px 0 22px;
+}
+.dsc-filters .chip {
+  cursor: pointer;
+  color: var(--text);
+}
+.dsc-filters .chip.active {
+  background: var(--text);
+  border-color: var(--text);
+  color: var(--bg);
+}
+.dsc-note {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 20px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--bg-soft);
+}
+.dsc-note svg {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  fill: currentColor;
+}
+
+.dsc-shelf {
+  margin: 0 0 30px;
+  min-width: 0;
+}
+.dsc-shelf-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.dsc-shelf-titles {
+  min-width: 0;
+}
+.view .dsc-shelf-titles h2 {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsc-shelf-titles p {
+  margin: 3px 0 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsc-shelf-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+.dsc-link {
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: none;
+  color: var(--text-dim);
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.dsc-link:hover {
+  color: var(--text);
+  text-decoration: underline;
+}
+.dsc-arrow,
+.dsc-head-play {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  cursor: pointer;
+}
+.dsc-arrow {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  background: var(--bg-raised);
+  color: var(--text);
+}
+.dsc-arrow:hover {
+  background: var(--bg-hover);
+}
+.dsc-head-play {
+  width: 36px;
+  height: 36px;
+  border: 0;
+  background: var(--accent);
+  color: #000;
+}
+.dsc-head-play:hover {
+  background: var(--accent-strong);
+}
+.dsc-arrow svg,
+.dsc-head-play svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+
+/* the sideways row */
+.dsc-row {
+  --card-w: 178px;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: var(--card-w);
+  gap: 14px;
+  margin: 0 -10px;
+  padding: 2px 10px 10px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x mandatory;
+  scroll-padding-inline: 10px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+.dsc-row > * {
+  scroll-snap-align: start;
+}
+.dsc-row::-webkit-scrollbar {
+  height: 8px;
+}
+.dsc-row::-webkit-scrollbar-thumb {
+  border-radius: 4px;
+  background: var(--line);
+}
+.dsc-row::-webkit-scrollbar-track {
+  background: transparent;
+}
+.dsc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 16px 14px;
+  margin: 0 -10px;
+}
+
+/* cards: a transparent button over the whole card does the main thing; play / download sit on top */
+.dsc-card {
+  position: relative;
+  min-width: 0;
+  padding: 10px;
+  border-radius: var(--radius);
+  transition: background 0.15s;
+}
+.dsc-card:hover,
+.dsc-card:focus-within {
+  background: var(--bg-hover);
+}
+.dsc-hit {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+.dsc-hit:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.dsc-art {
+  position: relative;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--bg-raised);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.dsc-card.round .dsc-art {
+  /* the picture is round; the play button may stick out of it */
+  overflow: visible;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+}
+.dsc-card.round .dsc-img {
+  border-radius: 50%;
+  background: var(--bg-raised);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+.dsc-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.dsc-art .art-fallback {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  font-size: 42px;
+}
+.dsc-mosaic {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  width: 100%;
+  height: 100%;
+}
+.dsc-mosaic .dsc-img {
+  aspect-ratio: 1;
+  height: auto;
+}
+.dsc-card-title {
+  margin-top: 10px;
+  overflow: hidden;
+  font-size: 14.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dsc-card-sub {
+  display: -webkit-box;
+  margin-top: 3px;
+  overflow: hidden;
+  line-height: 1.35;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.dsc-card.round .dsc-card-title,
+.dsc-card.round .dsc-card-sub {
+  text-align: center;
+}
+.dsc-card.missing {
+  opacity: 0.5;
+}
+.dsc-play {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #000;
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.45);
+  opacity: 0;
+  transform: translateY(8px);
+  transition: opacity 0.18s, transform 0.18s, background 0.12s;
+  cursor: pointer;
+}
+.dsc-play svg {
+  width: 26px;
+  height: 26px;
+  fill: currentColor;
+}
+.dsc-card:hover .dsc-play,
+.dsc-card:focus-within .dsc-play {
+  opacity: 1;
+  transform: none;
+}
+.dsc-play:hover {
+  background: var(--accent-strong);
+  transform: scale(1.06);
+}
+.dsc-card.round .dsc-play {
+  right: 4px;
+  bottom: 4px;
+}
+.dsc-corner {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  opacity: 0;
+  transition: opacity 0.15s, background 0.12s;
+  cursor: pointer;
+}
+.dsc-corner:hover {
+  background: rgba(0, 0, 0, 0.85);
+}
+.dsc-corner svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+.dsc-card:hover .dsc-corner,
+.dsc-card:focus-within .dsc-corner {
+  opacity: 1;
+}
+.dsc-badge {
+  position: absolute;
+  top: 6px;
+  left: 6px;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #000;
+  pointer-events: none;
+}
+.dsc-badge svg {
+  width: 14px;
+  height: 14px;
+  fill: currentColor;
+}
+
+/* moods & genres: coloured tiles, two rows that scroll sideways */
+.dsc-row.dsc-moods {
+  --card-w: 184px;
+  grid-template-rows: repeat(2, auto);
+  gap: 12px;
+}
+.dsc-grid.dsc-moods {
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 12px;
+  margin: 0;
+}
+.dsc-mood {
+  position: relative;
+  height: 92px;
+  overflow: hidden;
+  padding: 12px 14px;
+  border: 0;
+  border-radius: 10px;
+  background: var(--mood, #4a4a55);
+  /* darkened, so white text reads on the light colours (mint, sand) too */
+  background: linear-gradient(135deg, color-mix(in srgb, var(--mood, #4a4a55) 72%, #000), color-mix(in srgb, var(--mood, #4a4a55) 32%, #000));
+  color: #fff;
+  font-size: 16px;
+  font-weight: 800;
+  text-align: left;
+  vertical-align: top;
+  cursor: pointer;
+}
+.dsc-mood span {
+  position: relative;
+  z-index: 1;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+.dsc-mood::after {
+  content: "";
+  position: absolute;
+  right: -16px;
+  bottom: -16px;
+  width: 66px;
+  height: 66px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.16);
+  transform: rotate(25deg);
+}
+.dsc-mood:hover {
+  filter: brightness(1.1);
+}
+.dsc-mood:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+
+/* loading */
+.dsc-skeleton .dsc-art,
+.dsc-skeleton .dsc-card-title,
+.dsc-skeleton .dsc-card-sub,
+.dsc-skeleton-line {
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--bg-raised) 0%, var(--bg-hover) 50%, var(--bg-raised) 100%);
+  background-size: 200% 100%;
+  box-shadow: none;
+  animation: dsc-shimmer 1.4s ease-in-out infinite;
+}
+.dsc-skeleton .dsc-card-title {
+  width: 80%;
+  height: 14px;
+}
+.dsc-skeleton .dsc-card-sub {
+  width: 55%;
+  height: 12px;
+  margin-top: 8px;
+}
+.dsc-skeleton-line {
+  width: 220px;
+  max-width: 60vw;
+  height: 22px;
+}
+@keyframes dsc-shimmer {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+.dsc-loading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 24px 4px;
+}
+
+/* pages opened from Discover */
+.dsc-detail-bar {
+  margin: -8px 0 10px;
+}
+.dsc-hero {
+  display: flex;
+  align-items: flex-end;
+  gap: 24px;
+  margin: 0 0 24px;
+}
+.dsc-hero-art {
+  flex: none;
+  width: 200px;
+  aspect-ratio: 1;
+  overflow: hidden;
+  border-radius: 8px;
+  background: var(--bg-raised);
+  box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5);
+}
+.dsc-hero-art .art-fallback {
+  display: flex;
+  width: 100%;
+  height: 100%;
+  font-size: 56px;
+}
+.dsc-hero-text {
+  min-width: 0;
+}
+.dsc-hero-text p {
+  margin: 0;
+}
+.dsc-hero-text h1 {
+  margin: 4px 0 8px;
+  font-size: clamp(26px, 4vw, 44px);
+  line-height: 1.08;
+  letter-spacing: -0.02em;
+  overflow-wrap: anywhere;
+}
+.dsc-hero-actions {
+  flex-wrap: wrap;
+  margin-top: 16px;
+}
+.dsc-mood-hero {
+  margin: 0 0 26px;
+  padding: 30px 22px 22px;
+  border-radius: 12px;
+  background: linear-gradient(160deg, var(--mood, #3a3a44), transparent 92%);
+}
+.dsc-mood-hero p {
+  margin: 0;
+  opacity: 0.85;
+}
+.dsc-mood-hero h1 {
+  margin: 4px 0 0;
+  font-size: clamp(30px, 5vw, 54px);
+  letter-spacing: -0.02em;
+}
+.dsc-list-row .col-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* touch: no scrollbars or arrows (swipe instead), the card buttons always visible */
+@media (hover: none) {
+  .dsc-row {
+    scrollbar-width: none;
+  }
+  .dsc-row::-webkit-scrollbar {
+    display: none;
+  }
+  .dsc-arrow {
+    display: none;
+  }
+  .dsc-play {
+    width: 38px;
+    height: 38px;
+    opacity: 1;
+    transform: none;
+  }
+  .dsc-play svg {
+    width: 22px;
+    height: 22px;
+  }
+  .dsc-corner {
+    opacity: 1;
+  }
+  .dsc-card:hover {
+    background: none;
+  }
+}
+/* (the phone layout's breakpoint, as the mobile shell uses) */
+@media (max-width: 767px) {
+  .dsc-row {
+    --card-w: 142px;
+    gap: 10px;
+    margin: 0 -16px;
+    padding: 2px 16px 6px;
+    scroll-padding-inline: 16px;
+  }
+  .dsc-row.dsc-moods {
+    --card-w: 150px;
+  }
+  /* the art lines up with the shelf heading, as on a phone's Spotify */
+  .dsc-card {
+    padding: 0;
+  }
+  .dsc-grid {
+    grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+    gap: 18px 12px;
+    margin: 0;
+  }
+  .dsc-head .head-actions .btn span {
+    display: none;
+  }
+  .dsc-filters {
+    margin-top: 0;
+  }
+  .dsc-arrow {
+    display: none;
+  }
+  .view .dsc-shelf-titles h2 {
+    font-size: 19px;
+  }
+  .dsc-shelf {
+    margin-bottom: 22px;
+  }
+  .dsc-mood {
+    height: 78px;
+    font-size: 15px;
+  }
+  .dsc-hero {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 16px;
+  }
+  .dsc-hero-art {
+    width: min(220px, 62vw);
+    align-self: center;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dsc-skeleton .dsc-art,
+  .dsc-skeleton .dsc-card-title,
+  .dsc-skeleton .dsc-card-sub,
+  .dsc-skeleton-line {
+    animation: none;
+  }
+  .dsc-play,
+  .dsc-card {
+    transition: none;
+  }
+}
+/* ---- /discover ---- */
