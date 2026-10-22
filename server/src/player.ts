@@ -293,6 +293,11 @@ function isAround(userId: string, deviceId: string, now = Date.now()): boolean {
   return entry.streams > 0 || now - entry.leftAt < DEVICE_GRACE_MS;
 }
 
+/** An event stream open right now. */
+function isConnected(userId: string, deviceId: string): boolean {
+  return (presence.get(userId)?.get(deviceId)?.streams ?? 0) > 0;
+}
+
 function deviceJoined(userId: string, device: DeviceInfo): () => void {
   let devices = presence.get(userId);
   if (!devices) {
@@ -341,19 +346,39 @@ export function resetPresence(): void {
 /**
  * A device asked for playback (play, play a list, resume): it becomes the active device
  * unless another one is using it — Spotify's rule, where a phone opened next to a playing
- * laptop is a remote control for the laptop. "Using it" means: still connected (or within the
- * grace), and playing — or paused less than IDLE_TAKEOVER_MS ago. An unknown caller (an
- * older client, a script) never claims.
+ * laptop is a remote control for the laptop. "Using it" means: playing, and connected (or
+ * within the grace — a phone switching networks keeps the music); or paused less than
+ * IDLE_TAKEOVER_MS ago with its event stream open right now. A paused phone closes its stream
+ * when it goes to the background (iOS suspends it moments later, and a suspended page cannot
+ * start the music): play pressed elsewhere then plays there, instead of on a phone in a
+ * pocket that never hears it. An unknown caller (an older client, a script) never claims.
  */
 function claimFor(userId: string, caller: DeviceInfo | null, before: PlayerRow): void {
   if (!caller) return;
   const now = Date.now();
   const holder = before.active_device_id;
   if (holder && holder !== caller.id) {
-    const inUse = isAround(userId, holder, now) && (before.is_playing === 1 || now - before.anchor_at < IDLE_TAKEOVER_MS);
+    const inUse =
+      before.is_playing === 1
+        ? isAround(userId, holder, now)
+        : isConnected(userId, holder) && now - before.anchor_at < IDLE_TAKEOVER_MS;
     if (inUse) return;
   }
   write(userId, { active_device_id: caller.id, active_device_name: caller.name });
+}
+
+/**
+ * Whether a report about the audio (PUT /sync, PUT /finished) may move the player: it comes
+ * from the device that plays — or from one that does not say (an older client), or while no
+ * device plays (none named, or the one named is gone). Any other device has not heard yet
+ * that playback moved away from it (a phone waking up, a stream that dropped): its position
+ * would drag the clock about, its track change would skip what the active device plays, and
+ * its "playing" would take playback back. Its answer — the state, naming the device that does
+ * play — is what silences it.
+ */
+function fromActiveDevice(userId: string, snapshot: PlayerRow, caller: DeviceInfo | null): boolean {
+  const holder = snapshot.active_device_id;
+  return !caller || !holder || caller.id === holder || !isAround(userId, holder);
 }
 
 function fanOut(userId: string, frame: PlayerFrame): void {
@@ -669,13 +694,30 @@ export function toggle(userId: string, caller: DeviceInfo | null = null, positio
   return row(userId).is_playing === 1 ? pause(userId, { positionMs, caller }) : play(userId, {}, caller);
 }
 
+export interface TransferOptions {
+  /** also resume a paused player */
+  play?: boolean;
+  /**
+   * Where the caller's audio is, when the caller is the device that plays (as for a pause):
+   * the new device goes on from what was heard there, not from the clock that ran ahead of it.
+   */
+  positionMs?: number;
+  caller?: DeviceInfo | null;
+}
+
 /**
  * Move playback to a device ("Listen here", or picking one from the device list): it becomes
  * the active device and the others fall silent, from the same position — the clock does not
  * stop. `play` also resumes a paused player. The target must be the caller or a connected device.
  */
-export function transfer(userId: string, target: DeviceInfo, { play: resumeToo = false }: { play?: boolean } = {}): PlayerState {
+export function transfer(userId: string, target: DeviceInfo, { play: resumeToo = false, positionMs, caller = null }: TransferOptions = {}): PlayerState {
   return commit(userId, () => {
+    const snapshot = row(userId);
+    if (positionMs !== undefined && caller && snapshot.track_id && caller.id === snapshot.active_device_id && target.id !== caller.id) {
+      const duration = durationOf(snapshot);
+      const at = Math.max(0, Math.min(Math.trunc(positionMs), duration || Number.MAX_SAFE_INTEGER));
+      write(userId, { position_ms: at, anchor_at: Date.now() });
+    }
     write(userId, { active_device_id: target.id, active_device_name: target.name });
     if (resumeToo) resume(userId);
   });
@@ -724,11 +766,13 @@ export function next(userId: string, manual = true): PlayerState {
  *
  * Idempotent: a report about an item that is no longer current — the ticker, or another
  * client, already moved on — changes nothing. Reports while paused are ignored for the same
- * reason (the end was already applied, or someone paused meanwhile).
+ * reason (the end was already applied, or someone paused meanwhile), and so are reports from
+ * a device that is not the one playing (fromActiveDevice).
  */
-export function finished(userId: string, trackId: number, queueIndex: number): PlayerState {
+export function finished(userId: string, trackId: number, queueIndex: number, caller: DeviceInfo | null = null): PlayerState {
   return commit(userId, () => {
     const snapshot = row(userId);
+    if (!fromActiveDevice(userId, snapshot, caller)) return;
     if (snapshot.track_id !== trackId || snapshot.queue_index !== queueIndex || !snapshot.is_playing) return;
     // Same item but its clock is in the first half: repeat one (or repeat all on a one-item
     // queue) already restarted it, and this report is about the playthrough before. A
@@ -769,6 +813,8 @@ export function sync(userId: string, report: SyncReport, caller: DeviceInfo | nu
   return commit(userId, () => {
     const snapshot = row(userId);
     if (report.ifUpdatedAt !== undefined && snapshot.updated_at !== report.ifUpdatedAt) return;
+    // a device handing back what it played offline while another one played claims first (transfer)
+    if (!fromActiveDevice(userId, snapshot, caller)) return;
     if (snapshot.session_id !== report.sessionId) {
       fail(409, "session_changed", "the queue was replaced since this device loaded it");
     }

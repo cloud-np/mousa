@@ -300,13 +300,14 @@ class AudioEngine {
   }
 
   /**
-   * Whether this device is the one that plays `state`. The server names it (activeDevice); a
-   * state from a server that names none (an older one) plays everywhere, as it used to. Just
+   * Whether this device is the one that plays `state`: the server names it (activeDevice), and
+   * the local transport names this device for what it plays offline. A state that names none
+   * plays nowhere — it used to play everywhere (for servers from before devices), which is
+   * every device at once the moment such a state turns up (an old offline snapshot). Just
    * after "Listen here", until the server's answer arrives, this device plays.
    */
   isActiveHere(state: PlayerState | null = this.state): boolean {
     if (!state) return false;
-    if (state.activeDevice === undefined) return true;
     if (isThisDevice(state.activeDevice)) {
       this.claim = null;
       return true;
@@ -515,8 +516,8 @@ class AudioEngine {
       this.correctDrift();
       this.play();
     }
-    // an older server has no active device to move; a device already playing here has nothing to ask
-    if (state.activeDevice === undefined || (alreadyHere && state.isPlaying)) return;
+    // a device already playing here has nothing to ask
+    if (alreadyHere && state.isPlaying) return;
     if (!isReachable()) return;
     const epoch = this.epoch;
     void api

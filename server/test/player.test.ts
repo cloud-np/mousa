@@ -819,6 +819,72 @@ describe("the active device (one device plays, the others are remote controls)",
     expect(s.activeDevice?.id).toBe(phone.id);
   });
 
+  test("a paused device whose stream is closed (a phone gone to the background) loses playback to play pressed elsewhere", () => {
+    const user = newUser();
+    const [a] = tracks(1, 60_000);
+    const p = connect(user, phone);
+    player.play(user, { trackIds: [a!] }, phone);
+    player.pause(user, { caller: phone });
+    // connected and paused a moment ago: the laptop's play is a remote control's
+    expect(player.play(user, {}, laptop).activeDevice?.id).toBe(phone.id);
+    player.pause(user, { caller: laptop });
+    // the phone lets its stream go in the background: within the grace, but no longer listening
+    p.off();
+    const s = player.play(user, {}, laptop);
+    expect(s.activeDevice?.id).toBe(laptop.id);
+    expect(s.isPlaying).toBe(true);
+  });
+
+  test("reports from a device that is not the one playing are ignored while that one is around", () => {
+    const user = newUser();
+    const [a, b] = tracks(2, 60_000);
+    const l = connect(user, laptop);
+    const p = connect(user, phone);
+    try {
+      const s0 = player.play(user, { trackIds: [a!, b!] }, laptop);
+      elapse(user, 40_000);
+      // the phone played until a moment ago and has not heard that the laptop took over
+      const synced = player.sync(user, { sessionId: s0.sessionId, trackId: a!, queueIndex: 0, positionMs: 1000, isPlaying: true }, phone);
+      expect(synced.activeDevice?.id).toBe(laptop.id);
+      expect(synced.positionMs).toBeGreaterThan(30_000);
+      expect(synced.updatedAt).toBe(player.getState(user).updatedAt);
+      // nor does its "the track ended" skip what the laptop plays
+      const ended = player.finished(user, a!, 0, phone);
+      expect(ended.track?.id).toBe(a!);
+      // the laptop's own reports go through
+      expect(player.finished(user, a!, 0, laptop).track?.id).toBe(b!);
+      // a client that does not say which device it is (an older one) is taken at its word
+      expect(player.sync(user, { sessionId: s0.sessionId, trackId: b!, queueIndex: 1, positionMs: 2000, isPlaying: true }).positionMs).toBeLessThan(3000);
+    } finally {
+      l.off();
+      p.off();
+    }
+  });
+
+  test("transfer from the device that plays starts the new one where its audio was", () => {
+    const user = newUser();
+    const [a] = tracks(1, 60_000);
+    const l = connect(user, laptop);
+    const p = connect(user, phone);
+    try {
+      player.play(user, { trackIds: [a!] }, laptop);
+      elapse(user, 20_000);
+      // the clock ran ahead of the laptop's audio (buffering): the phone goes on from what was heard
+      const s = player.transfer(user, phone, { play: true, positionMs: 18_000, caller: laptop });
+      expect(s.activeDevice?.id).toBe(phone.id);
+      expect(s.isPlaying).toBe(true);
+      expect(s.positionMs).toBeGreaterThanOrEqual(18_000);
+      expect(s.positionMs).toBeLessThan(19_000);
+      // a remote's idea of the position is not taken
+      elapse(user, 5000);
+      const back = player.transfer(user, laptop, { positionMs: 1000, caller: laptop });
+      expect(back.positionMs).toBeGreaterThan(20_000);
+    } finally {
+      l.off();
+      p.off();
+    }
+  });
+
   test("device ids and names from the client are checked", () => {
     expect(player.cleanDevice("short", "x")).toBeNull();
     expect(player.cleanDevice("ok-device-id-1", "")).toEqual({ id: "ok-device-id-1", name: "Unknown device" });

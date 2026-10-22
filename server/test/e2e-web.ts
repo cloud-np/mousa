@@ -205,7 +205,7 @@ class Browser {
    * Open a page and return a session bound to it. `init` runs before the app's own code
    * on every load (to stub a browser API); `width` emulates a phone or tablet screen.
    */
-  async newPage(url: string, options: { init?: string; width?: number; height?: number; mobile?: boolean } = {}): Promise<Session> {
+  async newPage(url: string, options: { init?: string; width?: number; height?: number; mobile?: boolean; userAgent?: string } = {}): Promise<Session> {
     const { targetId } = await this.send("Target.createTarget", { url: "about:blank" });
     const { sessionId } = await this.send("Target.attachToTarget", { targetId, flatten: true });
     const session: Session = {
@@ -244,6 +244,7 @@ class Browser {
     });
 
     if (options.init) await session.send("Page.addScriptToEvaluateOnNewDocument", { source: options.init });
+    if (options.userAgent) await session.send("Emulation.setUserAgentOverride", { userAgent: options.userAgent });
     if (options.width) {
       await session.send("Emulation.setDeviceMetricsOverride", {
         width: options.width,
@@ -3081,13 +3082,49 @@ async function liveSync(browser: Browser, app: Page, tracks: FixtureTrack[]): Pr
  * "Listen here" moves the audio to the device it is pressed on and silences the other, the
  * other device's controls drive the one that plays, and the device list moves it back.
  */
+/**
+ * Before the phone's app loads: keep the Media Session's handlers where the test can call
+ * them (the lock screen's buttons), and let the test lose the answer to a request the server
+ * did get (a phone whose connection drops on the way back).
+ */
+const PHONE_INIT = `
+  window.__ms = {};
+  if (navigator.mediaSession) {
+    const realSet = navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);
+    navigator.mediaSession.setActionHandler = (action, handler) => {
+      window.__ms[action] = handler;
+      try { realSet(action, handler); } catch {}
+    };
+  }
+  window.__loseAnswer = null;
+  const realFetch = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input.url;
+    const lose = window.__loseAnswer && window.__loseAnswer.test(url);
+    const res = await realFetch(input, init);
+    if (lose) {
+      window.__loseAnswer = null;
+      throw new TypeError('Load failed (test: the answer was lost)');
+    }
+    return res;
+  };
+`;
+
+/** The second device is an Android phone in Chrome: it names itself "Android phone · Chrome". */
+const ANDROID_UA =
+  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36";
+
 async function connectDevices(app: Page, executable: string, tracks: FixtureTrack[]): Promise<void> {
   section("devices (one plays, the others are remote controls)");
   const profile = await mkdtemp(join(tmpdir(), "mousa-e2e-second-"));
   const other = new Browser();
   try {
     await other.launch(profile, executable);
-    const phone = new Page(other, await other.newPage(`${BASE}/`));
+    // the second device is a phone: its play button is the mini player's (and Now Playing's)
+    const phone = new Page(
+      other,
+      await other.newPage(`${BASE}/`, { width: 390, height: 844, mobile: true, init: PHONE_INIT, userAgent: ANDROID_UA }),
+    );
     if (LOGIN_REQUIRED) {
       const signedIn = await signInThroughPage(phone, E2E_EMAIL, E2E_PASSWORD);
       if (!check("a second device signs in to the same account", signedIn === true)) return;
@@ -3103,20 +3140,28 @@ async function connectDevices(app: Page, executable: string, tracks: FixtureTrac
     const phoneId = await deviceId(phone);
     check("each browser names itself as its own device", !!appId && !!phoneId && appId !== phoneId, `${appId} / ${phoneId}`);
 
-    // the laptop plays (a "listen here" of its own, as its play button would claim it)
-    await app.eval(`await fetch('/api/player/play', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Mousa-Device': ${JSON.stringify(appId)} }, body: JSON.stringify({ trackIds: ${JSON.stringify(tracks.map((t) => t.id))} }) });
-      await fetch('/api/player/transfer', { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Mousa-Device': ${JSON.stringify(appId)} }, body: '{"play":true}' });`);
+    // the laptop plays (a "listen here" of its own, as its play button would claim it), under
+    // the name its own stream gave the server
+    const listedName = (await app.api<any>("/api/player")).devices?.find((d: any) => d.id === appId)?.name ?? "Laptop";
+    const as = `{ 'Content-Type': 'application/json', 'X-Mousa-Device': ${JSON.stringify(appId)}, 'X-Mousa-Device-Name': ${JSON.stringify(encodeURIComponent(listedName))} }`;
+    await app.eval(`await fetch('/api/player/play', { method: 'PUT', headers: ${as}, body: JSON.stringify({ trackIds: ${JSON.stringify(tracks.map((t) => t.id))} }) });
+      await fetch('/api/player/transfer', { method: 'PUT', headers: ${as}, body: '{"play":true}' });`);
     const laptopPlays = await app.waitFor("!document.querySelector('audio').paused", 12_000, "the laptop to play").catch(() => false);
     check("the active device plays", laptopPlays === true);
     const phoneQuiet = await phone.waitFor("document.querySelector('audio').paused && !document.querySelector('audio').getAttribute('src')", 12_000, "the phone to stay silent").catch(() => false);
     check("…and the other device stays silent, with nothing loaded", phoneQuiet === true, JSON.stringify(await audioState(phone)));
+    // Spotify Connect's coloured bar: "Playing on <the laptop>" on the phone, nothing on the laptop
+    const laptopName = (await app.api<any>("/api/player")).activeDevice?.name ?? "";
     const strip = await phone
-      .waitFor("(() => { const b = document.querySelector('#playerbar .listen-here'); return b && !b.classList.contains('hidden') && /Playing on .+Listen here/.test(b.innerText); })()", 12_000, "the Playing on strip")
+      .waitFor(`(() => { const b = document.querySelector('#playerbar .connect-bar'); return !!b && !b.classList.contains('hidden') && b.offsetHeight > 0 && b.querySelector('.connect-name')?.textContent === ${JSON.stringify(laptopName)} && /Playing on/.test(b.innerText); })()`, 12_000, "the Playing on bar")
       .catch(() => false);
-    check("…which says where it plays: \"Playing on … · Listen here\"", strip === true);
+    check(`…which says where it plays: "Playing on ${laptopName}"`, strip === true, await phone.text("#playerbar .connect-bar"));
+    check("…and the device that plays shows no such bar", (await app.eval<boolean>("return document.querySelector('#playerbar .connect-bar').classList.contains('hidden')")) === true);
+
+    await remoteButtons(app, phone, appId);
 
     // Listen here on the phone: it plays, the laptop stops
-    await phone.click('#playerbar [data-action="listen-here"]');
+    await phone.click('#playerbar .connect-here');
     const phonePlays = await phone.waitFor("!document.querySelector('audio').paused", 12_000, "the phone to play").catch(() => false);
     check("Listen here plays on the device it is pressed on", phonePlays === true);
     const laptopStops = await app.waitFor("document.querySelector('audio').paused", 12_000, "the laptop to stop").catch(() => false);
@@ -3128,6 +3173,11 @@ async function connectDevices(app: Page, executable: string, tracks: FixtureTrac
     await Bun.sleep(3000);
     const settled = [await audioState(app), await audioState(phone)];
     check("a few seconds later still exactly one plays", settled[0]!.paused && !settled[1]!.paused, JSON.stringify(settled));
+    const phoneName = moved.activeDevice?.name ?? "";
+    const laptopBar = await app
+      .waitFor(`document.querySelector('#playerbar .connect-name')?.textContent === ${JSON.stringify(phoneName)} && !document.querySelector('#playerbar .connect-bar').classList.contains('hidden')`, 8_000, "the laptop's Playing on bar")
+      .catch(() => false);
+    check(`the laptop now says "Playing on ${phoneName}"`, laptopBar === true && phoneName === "Android phone · Chrome");
 
     // the laptop is a remote control now: its pause pauses the phone, its play resumes there
     await app.click('#playerbar [data-action="toggle"]');
@@ -3140,22 +3190,213 @@ async function connectDevices(app: Page, executable: string, tracks: FixtureTrac
     const phoneResumes = await phone.waitFor("!document.querySelector('audio').paused", 12_000, "the phone to resume").catch(() => false);
     check("play on the remote resumes on the device that plays", phoneResumes === true);
     check("…while the remote stays silent", (await audioState(app)).paused);
+    // the space bar on the remote laptop: the same pause and play, never the laptop's own audio
+    await app.eval("window.__laptopHeard = 0; document.querySelector('audio').addEventListener('playing', () => window.__laptopHeard++);");
+    await app.eval("document.activeElement?.blur?.()");
+    await app.key(" ");
+    check("space on the remote pauses the device that plays", (await phone.waitFor("document.querySelector('audio').paused", 12_000, "the phone to pause").catch(() => false)) === true);
+    await app.key(" ");
+    check("…and space again resumes it there", (await phone.waitFor("!document.querySelector('audio').paused", 12_000, "the phone to resume").catch(() => false)) === true);
+    await Bun.sleep(700);
+    const laptopQuiet = await app.eval<any>("const a = document.querySelector('audio'); return { paused: a.paused, src: !!a.getAttribute('src'), heard: window.__laptopHeard };");
+    check("…while the remote laptop stays silent", laptopQuiet.paused && !laptopQuiet.src && laptopQuiet.heard === 0, JSON.stringify(laptopQuiet));
 
-    // the device list moves it back
+    // the device list on the phone, which plays: "Listening on" this device, the laptop to pick
     await phone.click('#playerbar [data-action="devices"]');
     const listed = await phone.waitFor(`!!document.querySelector('#modal .device-row[data-device-id=${JSON.stringify(appId)}]')`, 8_000, "the device list").catch(() => false);
     check("the device list shows the other device", listed === true);
+    const picker = await phone.eval<any>(`const card = document.querySelector('#modal .devices-card');
+      const here = card.querySelector('.device-row.here');
+      return {
+        headings: [...card.querySelectorAll('.device-heading')].map((h) => h.textContent.trim()),
+        here: here?.querySelector('.device-name')?.textContent,
+        hereCurrent: here?.classList.contains('current'),
+        playing: !!here?.querySelector('.eq'),
+        other: card.querySelector('.device-row[data-device-id=${JSON.stringify(appId)}] .device-name')?.textContent,
+        icon: !!card.querySelector('.device-row[data-device-id=${JSON.stringify(appId)}] .device-icon svg'),
+      };`);
+    eqJson("…headed \"Listening on\" (this device plays) and \"Select a device\"", picker.headings, ["Listening on", "Select a device"]);
+    check("…with this device on top, marked as the one playing", picker.here === "This device" && picker.hereCurrent && picker.playing, JSON.stringify(picker));
+    check("…and the laptop under its own name, with a computer's icon", picker.other === laptopName && picker.icon, JSON.stringify(picker));
+    const leftAt = (await audioState(phone)).time * 1000;
     await phone.click(`#modal .device-row[data-device-id=${JSON.stringify(appId)}]`);
     const back = await app.waitFor("!document.querySelector('audio').paused", 12_000, "the laptop to play again").catch(() => false);
     check("picking a device moves playback there", back === true);
-    const phoneStops = await phone.waitFor("document.querySelector('audio').paused", 12_000, "the phone to stop").catch(() => false);
+    const phoneStops = await phone.waitFor("document.querySelector('audio').paused && !document.querySelector('audio').getAttribute('src')", 12_000, "the phone to stop").catch(() => false);
     check("…and the device it left falls silent", phoneStops === true);
+    const pickedUp = (await audioState(app)).time * 1000;
+    check("…going on from where the phone was (not from the start)", pickedUp > 1000 && Math.abs(pickedUp - leftAt) < 4000, `${Math.round(pickedUp)} vs ${Math.round(leftAt)}`);
+
+    // and the other way, from the laptop's own list: to the phone, then back to "This device"
+    await app.click('.pb-right [data-action="devices"]');
+    await app.waitFor(`!!document.querySelector('#modal .device-row[data-device-id=${JSON.stringify(phoneId)}]')`, 8_000, "the laptop's device list").catch(() => false);
+    await app.click(`#modal .device-row[data-device-id=${JSON.stringify(phoneId)}]`);
+    check("the laptop's list moves playback to the phone", (await phone.waitFor("!document.querySelector('audio').paused", 12_000, "the phone to play").catch(() => false)) === true);
+    check("…and the laptop falls silent", (await app.waitFor("document.querySelector('audio').paused && !document.querySelector('audio').getAttribute('src')", 12_000, "the laptop to stop").catch(() => false)) === true);
+    await app.click('.pb-right [data-action="devices"]');
+    await app.waitFor("!!document.querySelector('#modal .device-row.here')", 8_000, "the laptop's device list").catch(() => false);
+    const laptopHeadings = await app.eval<string[]>("return [...document.querySelectorAll('#modal .device-heading')].map((h) => h.textContent.trim())");
+    eqJson("…its list heads this device \"This device\" while the phone plays", laptopHeadings, ["This device", "Select a device"]);
+    await app.click("#modal .device-row.here");
+    check("picking \"This device\" plays it here", (await app.waitFor("!document.querySelector('audio').paused", 12_000, "the laptop to play").catch(() => false)) === true);
+    check("…and silences the phone", (await phone.waitFor("document.querySelector('audio').paused && !document.querySelector('audio').getAttribute('src')", 12_000, "the phone to stop").catch(() => false)) === true);
+
+    // The phone plays, pauses, and goes to the background (iOS suspends it moments later): it
+    // lets its stream go, so play pressed on the laptop plays on the laptop — not on a phone in
+    // a pocket that would never hear it.
+    await phone.click('#playerbar .connect-here');
+    await phone.waitFor("!document.querySelector('audio').paused", 12_000, "the phone to play").catch(() => false);
+    await phone.click('#playerbar [data-action="toggle"]');
+    await phone.waitFor("document.querySelector('audio').paused", 12_000, "the phone to pause").catch(() => false);
+    const setVisibility = (page: Page, state: "hidden" | "visible") =>
+      page.eval(`Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => ${JSON.stringify(state)} });
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => ${state === "hidden"} });
+        document.dispatchEvent(new Event('visibilitychange'));`);
+    await setVisibility(phone, "hidden");
+    const dropped = await app
+      .waitFor(`(async () => !(await (await fetch('/api/player')).json()).devices.some((d) => d.id === ${JSON.stringify(phoneId)}))()`, 8_000, "the phone to leave the device list")
+      .catch(() => false);
+    check("a paused phone in the background lets its stream go (it leaves the device list)", dropped === true);
+    await app.click('#playerbar [data-action="toggle"]');
+    check("…so play on the laptop plays there", (await app.waitFor("!document.querySelector('audio').paused", 12_000, "the laptop to play").catch(() => false)) === true);
+    eq("…and makes it the device that plays", (await app.api<any>("/api/player")).activeDevice?.id, appId);
+    await setVisibility(phone, "visible");
+    const caughtUp = await phone
+      .waitFor("document.querySelector('#playerbar .connect-name')?.textContent === " + JSON.stringify(laptopName) + " && !document.querySelector('#playerbar .connect-bar').classList.contains('hidden')", 12_000, "the phone to catch up")
+      .catch(() => false);
+    check("the phone, back in front, shows where it plays now", caughtUp === true, await phone.text("#playerbar .connect-bar"));
+    const phoneAfter = await audioState(phone);
+    check("…and stays silent", phoneAfter.paused && !phoneAfter.src, JSON.stringify(phoneAfter));
+
+    // a name of its own: the other devices show it
+    await app.click('.pb-right [data-action="devices"]');
+    await app.waitFor("!!document.querySelector('#modal .device-rename')", 8_000, "the rename button").catch(() => false);
+    await app.click("#modal .device-rename");
+    await app.waitFor("!!document.getElementById('device-name-input')", 5_000, "the name field").catch(() => false);
+    await app.type("#device-name-input", "Test Laptop");
+    await app.click('#modal [data-action="save-device-name"]');
+    const renamed = await phone
+      .waitFor("document.querySelector('#playerbar .connect-name')?.textContent === 'Test Laptop'", 12_000, "the phone to show the new name")
+      .catch(() => false);
+    check("renaming this device: the other devices show the new name", renamed === true, await phone.text("#playerbar .connect-bar"));
+    check("…and it is kept on this device", (await app.eval<string | null>("return localStorage.getItem('mousa.deviceName')")) === "Test Laptop");
+
+    // the list follows devices coming and going: the phone goes, its row goes
+    await app.waitFor(`!!document.querySelector('#modal .device-row[data-device-id=${JSON.stringify(phoneId)}]')`, 8_000, "the phone in the laptop's list").catch(() => false);
+    await other.close();
+    const gone = await app
+      .waitFor(`!document.querySelector('#modal .device-row[data-device-id=${JSON.stringify(phoneId)}]')`, 15_000, "the phone's row to go")
+      .catch(() => false);
+    check("the open device list drops a device that closes the app", gone === true);
+    await app.click("#modal .device-rename");
+    await app.waitFor("!!document.getElementById('device-name-input')", 5_000, "the name field").catch(() => false);
+    await app.type("#device-name-input", "");
+    await app.click('#modal [data-action="save-device-name"]');
+    await app.eval("document.querySelector('#modal [data-action=\"close-modal\"]')?.click()");
 
     await app.api("/api/player/pause", { method: "PUT" });
   } finally {
     await other.close();
     await rm(profile, { recursive: true, force: true });
   }
+}
+
+/**
+ * The phone is a remote control for the laptop, which plays. Every button on the phone that
+ * means "play" — the mini player, Now Playing, the lock screen (Media Session), next/previous
+ * — must drive the laptop and never start the phone's own audio: not for a moment, and not
+ * when the answer to the command is lost on the way back (a phone's flaky link).
+ */
+async function remoteButtons(app: Page, phone: Page, appId: string): Promise<void> {
+  // counts every start of the phone's audio from here on, however short
+  await phone.eval("window.__heard = 0; document.querySelector('audio').addEventListener('playing', () => window.__heard++);");
+  const laptopIs = (playing: boolean, label: string) =>
+    app.waitFor(`document.querySelector('audio').paused === ${!playing}`, 12_000, label).catch(() => false);
+  const phoneSilent = async (what: string) => {
+    // a moment for anything the press set off to land
+    await Bun.sleep(700);
+    const quiet = await phone.eval<{ paused: boolean; src: boolean; heard: number; active: string | null }>(
+      "const a = document.querySelector('audio'); return { paused: a.paused, src: !!a.getAttribute('src'), heard: window.__heard, active: null };",
+    );
+    const server = await phone.api<any>("/api/player");
+    check(`${what}: the phone stays silent, with nothing loaded`, quiet.paused && !quiet.src && quiet.heard === 0, JSON.stringify(quiet));
+    eq(`${what}: …and the laptop is still the device that plays`, server.activeDevice?.id, appId);
+  };
+
+  // the mini player's button
+  await phone.click('#playerbar [data-action="toggle"]');
+  check("the phone's mini player pauses the laptop", await laptopIs(false, "the laptop to pause"));
+  await phoneSilent("mini player pause");
+  await phone.click('#playerbar [data-action="toggle"]');
+  check("the phone's mini player resumes on the laptop", await laptopIs(true, "the laptop to resume"));
+  await phoneSilent("mini player play");
+
+  // Now Playing (the same bar, opened into the full-screen sheet)
+  await phone.click("#playerbar .pb-left");
+  await phone.waitFor("document.querySelector('#playerbar').classList.contains('np-expanded')", 5_000, "Now Playing").catch(() => false);
+  await phone.click('#playerbar [data-action="toggle"]');
+  check("Now Playing's pause pauses the laptop", await laptopIs(false, "the laptop to pause"));
+  await phone.click('#playerbar [data-action="toggle"]');
+  check("Now Playing's play resumes on the laptop", await laptopIs(true, "the laptop to resume"));
+  await phoneSilent("Now Playing play");
+  const before = (await app.api<any>("/api/player")).track?.id;
+  await phone.click('#playerbar [data-action="next"]');
+  const skipped = await app
+    .waitFor(`(async () => { const s = await (await fetch('/api/player')).json(); return s.track?.id !== ${JSON.stringify(before)} && !document.querySelector('audio').paused; })()`, 12_000, "the laptop to skip")
+    .catch(() => false);
+  check("Now Playing's next skips on the laptop", skipped === true);
+  await phoneSilent("Now Playing next");
+  await phone.click('#playerbar [data-action="np-close"]');
+
+  // the lock screen / headphones (Media Session) on the phone
+  await phone.eval("window.__ms.pause?.()");
+  check("the phone's lock-screen pause pauses the laptop", await laptopIs(false, "the laptop to pause"));
+  await phone.eval("window.__ms.play?.()");
+  check("the phone's lock-screen play resumes on the laptop", await laptopIs(true, "the laptop to resume"));
+  await phoneSilent("lock-screen play");
+
+  // A real phone holds the queue's tracks (offline-first downloads), so anything that makes it
+  // think the server is out of reach lets it play them itself. Wait until it holds this one.
+  const current = (await app.api<any>("/api/player")).track?.id;
+  const stored = await phone
+    .waitFor(
+      `(async () => {
+        const db = await new Promise((resolve, reject) => { const r = indexedDB.open('mousa'); r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error); });
+        const keys = await new Promise((resolve) => { const r = db.transaction('audio_meta').objectStore('audio_meta').getAllKeys(); r.onsuccess = () => resolve(r.result); r.onerror = () => resolve([]); });
+        db.close();
+        return keys.includes(${JSON.stringify(current)});
+      })()`,
+      30_000,
+      "the phone to download the current track",
+    )
+    .catch(() => false);
+  check("the phone holds the current track (offline-first download)", stored === true);
+  const offline = () => phone.eval<boolean>("return !!document.querySelector('#netbar:not(.hidden), .netbar:not(.hidden)')");
+
+  // the answer to "play" is lost on the way back: the server did resume the laptop, so the
+  // phone must not decide it is offline and start the music itself as well
+  await phone.click('#playerbar [data-action="toggle"]');
+  await laptopIs(false, "the laptop to pause");
+  await Bun.sleep(300);
+  await phone.eval("window.__loseAnswer = /\\/api\\/player\\/(toggle|play)/;");
+  await phone.click('#playerbar [data-action="toggle"]');
+  check("play with its answer lost still resumes on the laptop", await laptopIs(true, "the laptop to resume"));
+  await Bun.sleep(1500);
+  await phoneSilent("play with its answer lost");
+  check("…and the phone does not drop into offline mode", (await offline()) === false);
+  await phone.waitFor("!document.querySelector('#netbar:not(.hidden), .netbar:not(.hidden)')", 15_000, "the phone online again").catch(() => false);
+
+  // iOS fails whatever was in flight when the app went to the background ("Load failed") —
+  // here a poll of the downloads. Unlocking the phone and pressing play right after must
+  // still be a remote control's play.
+  await phone.click('#playerbar [data-action="toggle"]');
+  await laptopIs(false, "the laptop to pause");
+  await phone.eval("window.__heard = 0; window.__loseAnswer = /\\/api\\/downloads/;");
+  await phone.waitFor("window.__loseAnswer === null", 15_000, "a downloads poll to fail").catch(() => false);
+  await phone.click('#playerbar [data-action="toggle"]');
+  check("play right after a failed background request resumes on the laptop", await laptopIs(true, "the laptop to resume"));
+  await phoneSilent("play after a failed background request");
+  await phone.waitFor("!document.querySelector('#netbar:not(.hidden), .netbar:not(.hidden)')", 15_000, "the phone online again").catch(() => false);
 }
 
 // ---------------------------------------------------------------- console

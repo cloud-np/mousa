@@ -1,6 +1,6 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve, sep } from "node:path";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { log } from "./util.ts";
 
 const HOME = homedir();
@@ -28,6 +28,33 @@ export const SEARCH_CACHE_PATH = join(DATA_DIR, "search-cache.json");
 
 export const WEB_DIR = join(ROOT, "web");
 export const PUBLIC_DIR = join(WEB_DIR, "public");
+
+/**
+ * Which web client this server hands out: a hash of the client's sources, baked into the
+ * bundle (__MOUSA_BUILD__) and announced on the player's event stream. An installed app can
+ * stay open for days on the bundle it started with — iOS resumes it from memory — so one
+ * that hears another build reloads itself at the next quiet moment (main.ts). Taken once, at
+ * start: a server that re-bundles edited sources in development keeps announcing the same.
+ */
+export const BUILD_ID = (() => {
+  const hash = new Bun.CryptoHasher("sha256");
+  const walk = (dir: string) => {
+    let names: string[] = [];
+    try {
+      names = readdirSync(dir).sort();
+    } catch {
+      return;
+    }
+    for (const name of names) {
+      const path = join(dir, name);
+      if (statSync(path).isDirectory()) walk(path);
+      else if (/\.(ts|js|css|html)$/.test(name)) hash.update(`${path.slice(WEB_DIR.length)}\0`).update(readFileSync(path));
+    }
+  };
+  walk(join(WEB_DIR, "src"));
+  walk(PUBLIC_DIR);
+  return hash.digest("hex").slice(0, 12);
+})();
 export const BUNDLE_DIR = join(DATA_DIR, "bundle");
 
 export const HOST = process.env.MOUSA_HOST ?? "0.0.0.0";

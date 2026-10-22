@@ -9,6 +9,7 @@ import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import {
   AUTH_RATE_LIMIT,
+  BUILD_ID,
   BUNDLE_DIR,
   HOST,
   LIBRARY_DIRS,
@@ -69,7 +70,7 @@ async function webBundle(): Promise<string | null> {
           target: "browser",
           minify: false,
           sourcemap: "inline",
-          define: { __MOUSA_VERSION__: JSON.stringify(VERSION) },
+          define: { __MOUSA_VERSION__: JSON.stringify(VERSION), __MOUSA_BUILD__: JSON.stringify(BUILD_ID) },
         }),
         BUNDLE_TIMEOUT_MS,
       );

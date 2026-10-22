@@ -1,6 +1,6 @@
 /** The names devices give themselves for "Playing on …" and the device list (web/src/device.ts). */
 import { describe, expect, test } from "bun:test";
-import { describeDevice } from "../../web/src/device.ts";
+import { describeDevice, deviceKind } from "../../web/src/device.ts";
 
 const IPHONE_SAFARI =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
@@ -33,5 +33,21 @@ describe("describeDevice", () => {
 
   test("an installed app on a computer", () => {
     expect(describeDevice(LINUX_CHROME, true)).toBe("Linux · app");
+  });
+});
+
+describe("deviceKind (the device list's icons)", () => {
+  test("phones, tablets and computers, from the names devices give themselves", () => {
+    expect(deviceKind(describeDevice(IPHONE_SAFARI, true))).toBe("phone");
+    expect(deviceKind(describeDevice(ANDROID_CHROME, false))).toBe("phone");
+    expect(deviceKind(describeDevice(MAC_SAFARI, false, true))).toBe("tablet");
+    expect(deviceKind("Android tablet")).toBe("tablet");
+    expect(deviceKind(describeDevice(LINUX_CHROME, false))).toBe("computer");
+    expect(deviceKind(describeDevice(MAC_SAFARI, false))).toBe("computer");
+  });
+
+  test("a name of the user's own still says phone when it does", () => {
+    expect(deviceKind("Nikos's phone")).toBe("phone");
+    expect(deviceKind("Kitchen")).toBe("computer");
   });
 });

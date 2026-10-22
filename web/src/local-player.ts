@@ -309,9 +309,14 @@ async function pushSettings(local: PlayerState, result: PlayerState, alive: Aliv
 }
 
 async function handBack(local: PlayerState, server: PlayerState, alive: Alive): Promise<PlayerState> {
-  const plan = reconcilePlan({ dirty, local, server, leftSessionId: fromServer?.sessionId ?? null });
+  const elsewhere = !!server.activeDevice && !isThisDevice(server.activeDevice);
+  const plan = reconcilePlan({ dirty, local, server, leftSessionId: fromServer?.sessionId ?? null, elsewhere });
   if (plan === "adopt" || !local.track) return dirty ? pushSettings(local, server, alive) : server;
   let result: PlayerState;
+  alive();
+  // What this device played offline is what is heard now: it becomes the device that plays
+  // first (the server takes reports only from that one), and the others fall silent.
+  if (local.isPlaying && elsewhere) await api.transfer({});
   alive();
   if (plan === "pause") {
     // paused here on a queue of its own, while the server's clock ran on with nobody
@@ -379,6 +384,12 @@ function reconcile(): Promise<void> {
   })();
   reconciling = run;
   return run;
+}
+
+/** Resolves once a hand-back under way (if any) is over: local mode has ended, or failed to. */
+export async function localPlayerSettled(): Promise<void> {
+  if (getState().localMode && isReachable() && !reconciling) void reconcile();
+  await reconciling?.catch(() => undefined);
 }
 
 /**

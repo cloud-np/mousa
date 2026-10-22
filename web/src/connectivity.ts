@@ -7,6 +7,13 @@
  * requests: api.ts reports every network failure, timeout and 502–504 here, and every other
  * HTTP answer as a success. While unreachable, /api/health is probed with backoff (and at
  * once when the browser says it is back online or the app comes to the foreground).
+ *
+ * One failed request is not proof, though: iOS fails whatever was in flight when the app went
+ * to the background ("Load failed"), and a phone's link drops the odd answer. Taking that for
+ * "offline" sent the device into local mode, where a remote control's play button started
+ * the music on the phone as well as on the device that plays. So a failure is checked with a
+ * probe first, and only a failed probe (or the browser saying it is offline, or the proxy
+ * saying the server is down) makes the server unreachable.
  */
 
 type Listener = (reachable: boolean) => void;
@@ -52,8 +59,22 @@ function set(next: boolean): void {
   }
 }
 
-/** A request could not reach the server (network error, timeout, 502/503/504). */
+/**
+ * A request could not reach the server (network error, timeout), or its answer was lost on the
+ * way back — the two look the same. The browser saying it is offline is believed at once;
+ * otherwise /api/health decides (probeNow).
+ */
 export function reportNetworkFailure(): void {
+  if (!reachable) return;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) {
+    set(false);
+    return;
+  }
+  void probeNow();
+}
+
+/** The proxy answered 502–504: the server itself is down, no doubt about it. */
+export function reportServerDown(): void {
   set(false);
 }
 

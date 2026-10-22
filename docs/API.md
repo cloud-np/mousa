@@ -78,7 +78,7 @@ SearchResult {                // a YouTube result that is NOT a library track ye
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
-| GET | `/api/health` | – | `{"ok":true,"version":"1.0.0","musicDir":"...","ytdlp":true,"activeDownloads":2,"scan":ScanState}` — `scan.scanning` tells a client whether the library it just read is complete |
+| GET | `/api/health` | – | `{"ok":true,"version":"1.0.0","build":"3f2a…","musicDir":"...","ytdlp":true,"activeDownloads":2,"scan":ScanState}` — `scan.scanning` tells a client whether the library it just read is complete; `build` names the web client the server hands out (as the stream's `hello`) |
 | GET | `/api/tracks` | `?q=&sort=added\|title\|artist\|album\|plays\|duration&order=asc\|desc&limit=500&offset=0` | `{"tracks":[Track],"total":42}` — `missing` tracks are left out. `sort=album`: by album (then album artist), and inside an album by disc, then track number. `sort=artist` orders each artist's albums the same way. `limit` is 1..2000; a non-numeric `limit`/`offset` falls back to the default and fractions are truncated |
 | GET | `/api/artists` | – | `{"artists":[{"name":"...","trackCount":9,"albumCount":2}]}` (`missing` tracks not counted) |
 | GET | `/api/recent` | `?limit=20` | `{"tracks":[Track]}` — this account's play history, newest first, one entry per track, `missing` tracks left out |
@@ -475,15 +475,15 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/player` | – | `PlayerState` |
-| GET | `/api/player/events` | – (`?device=<id>&deviceName=<name>`: the device that opens it; see [Devices](#devices-one-plays)) | `text/event-stream`: `state` (a `PlayerState`) on open and on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, `devices` when a device opens or closes the player, and `ping` every 15s (see below) |
+| GET | `/api/player/events` | – (`?device=<id>&deviceName=<name>`: the device that opens it; see [Devices](#devices-one-plays)) | `text/event-stream`: `hello` (`{"build":"…"}`) and `state` (a `PlayerState`) on open, `state` on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, `devices` when a device opens or closes the player, and `ping` every 15s (see below) |
 | PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume) | `PlayerState` |
 | PUT | `/api/player/pause` | – or `{"positionMs":41250}`: where the caller's audio stopped, taken only from the device that plays | `PlayerState` |
 | PUT | `/api/player/toggle` | – or `{"positionMs":41250}` (as `pause`, when it pauses) | `PlayerState` |
-| PUT | `/api/player/transfer` | `{}` (to the calling device, "Listen here") or `{"deviceId":"…"}` (a connected device), optional `"play":true` to resume as well | `PlayerState` with the new `activeDevice`; `404 device_not_found` for a device that is not connected; `400` without a device |
+| PUT | `/api/player/transfer` | `{}` (to the calling device, "Listen here") or `{"deviceId":"…"}` (a connected device), optional `"play":true` to resume as well, optional `"positionMs"`: where the caller's audio is when it is the device that plays (the new device starts there) | `PlayerState` with the new `activeDevice`; `404 device_not_found` for a device that is not connected; `400` without a device |
 | PUT | `/api/player/seek` | `{"positionMs":42000}` | `PlayerState` |
 | PUT | `/api/player/next` | – | `PlayerState` — a skip: ignores `repeat=one` |
 | PUT | `/api/player/previous` | – | `PlayerState` |
-| PUT | `/api/player/finished` | `{"trackId":12,"queueIndex":3}` — the client's audio for that item ended on its own | `PlayerState` — natural-end rules (see below); a no-op when that item is no longer current |
+| PUT | `/api/player/finished` | `{"trackId":12,"queueIndex":3}` — the client's audio for that item ended on its own | `PlayerState` — natural-end rules (see below); a no-op when that item is no longer current, or when it comes from a device that is not the one playing |
 | PUT | `/api/player/sync` | `{"sessionId":"uuid","trackId":12,"queueIndex":3,"positionMs":41250,"isPlaying":true}` — where this device's audio actually is; optional `"ifUpdatedAt":<updatedAt>` applies it only while the server still holds that state (a plain position correction must not undo a command given meanwhile) | `PlayerState`; `409 session_changed` / `queue_changed` / `track_unavailable` (see below) |
 | PUT | `/api/player/volume` | `{"volume":0.65}` (0..1) | `PlayerState` |
 | PUT | `/api/player/mute` | `{"muted":true}` | `PlayerState` — `volume` is preserved, so unmuting returns to the previous level |
@@ -528,6 +528,9 @@ ClockFrame {                             // the `clock` event: the heartbeat, wi
 ```
 
 Events on `/api/player/events`:
+- `event: hello` carries `{"build":"…"}` once when the stream opens: the web client the server
+  hands out now. The web client reloads itself (at a quiet moment) when it runs another one — an
+  installed app can stay open on an old bundle for days.
 - `event: state` carries a full `PlayerState`: once when the stream opens, then on every change.
 - `event: clock` carries a `ClockFrame`: while playing, after 5s without any other frame. It only
   moves the clock of the state a client holds — apply it when its `updatedAt` and `trackId` match
@@ -553,14 +556,23 @@ never reports positions or track ends from them).
   `?device=&deviceName=` (EventSource sends no custom headers). The web client keeps a random id
   in `localStorage` and derives the name from the browser ("iPhone", "Linux · Chrome").
 - A play (`play` with or without tracks, `toggle` resuming) makes the caller the active device,
-  unless another device is using it: connected (or disconnected less than 60 s ago — a network
-  blip must not hand playback away) and playing, or paused less than 5 minutes ago. Then the
-  command plays on that device, as a remote control would. A caller that names no device never
-  claims.
+  unless another device is using it: playing, and connected (or disconnected less than 60 s ago — a
+  network blip must not hand playback away); or paused less than 5 minutes ago with its event
+  stream open right now. Then the command plays on that device, as a remote control would. A
+  caller that names no device never claims. (The web client on a phone closes its stream when it
+  goes to the background with nothing playing — iOS suspends it moments later — so play pressed
+  elsewhere then plays there.)
 - `PUT /api/player/transfer` moves playback ("Listen here", or a device picked from the list). The
-  clock does not stop: the new device picks up where playback is.
-- `PUT /api/player/sync` with `isPlaying: true` makes the reporting device the active one (a device
-  handing back what it played offline).
+  clock does not stop: the new device picks up where playback is — or, with `positionMs` from the
+  device that played, where its audio was.
+- `PUT /api/player/sync` and `PUT /api/player/finished` are taken only from the active device (or
+  from a caller that names no device, or while the active device is gone): any other device has not
+  heard yet that playback moved away from it, and its report would drag the clock about or skip what
+  the active device plays. The state it gets back names the device that plays. `sync` with
+  `isPlaying: true` while no device is the active one makes the reporter the active device; a device
+  handing back what it played offline while another one played transfers to itself first.
+- Remote controls send `play` and `pause`, not `toggle`: one that has not heard the latest state
+  yet must not turn a "play" into a pause of the device that plays.
 - `pause` / `toggle` accept the position the device that plays has reached: the server clock runs a
   little ahead of what is heard (it starts before the first bytes arrive), and pausing on the clock
   made every resume jump forward.

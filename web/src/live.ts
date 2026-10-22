@@ -5,16 +5,21 @@
  * the retry timer and the "tab became visible" handler both call connect(), so a single
  * server restart could leave several streams open, each applying every update twice.
  *
- * The server sends `state` (a full player state, on open and on every change), `clock` (the
- * position heartbeat without the queue), `devices` (who has the player open) and `ping`
- * (every 15 s, so silence means trouble). A
+ * The server sends `hello` (the current web client's build, on open), `state` (a full player
+ * state, on open and on every change), `clock` (the position heartbeat without the queue),
+ * `devices` (who has the player open) and `ping` (every 15 s, so silence means trouble). A
  * stream can die without an error event — a phone waking up, a proxy dropping an idle
  * connection, a NAT forgetting it — so a watchdog replaces one that has gone quiet. While
  * connectivity.ts says the server is out of reach no stream is held or retried; it opens again
- * when the server answers.
+ * when the server answers — and any frame that arrives is proof that it does.
+ *
+ * A phone or tablet that goes to the background while it is not playing lets its stream go
+ * (handlers.idle): iOS suspends the page moments later anyway, and a stream the server still
+ * believed open kept the device "in use" — play pressed on the laptop then went to a phone in
+ * a pocket. It opens again when the app comes back (or starts playing in the background).
  */
 import { playerEventsUrl, type ClockFrame, type DeviceInfo, type PlayerState } from "./api.ts";
-import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+import { isReachable, onReachabilityChange, probeNow, reportServerOk } from "./connectivity.ts";
 
 export interface LiveHandlers {
   /** A full player state. */
@@ -25,6 +30,10 @@ export interface LiveHandlers {
   devices?(devices: DeviceInfo[]): void;
   /** A stream opened after an earlier one was lost: frames may have been missed meanwhile. */
   reopened?(): void;
+  /** Whether the stream may go while the page is hidden (a handheld that is not playing). */
+  idle?(): boolean;
+  /** The web client the server hands out now (its build), said on every open. */
+  hello?(build: string): void;
 }
 
 /** How often the watchdog looks, and how long a stream may stay silent (pings come every 15 s). */
@@ -53,7 +62,10 @@ export function startLive(next: LiveHandlers): void {
     if (!source) connect();
   };
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState !== "visible") return;
+    if (document.visibilityState !== "visible") {
+      sleepIfIdle();
+      return;
+    }
     if (source && Date.now() - lastEventAt > SILENT_LIMIT_VISIBLE_MS) replace();
     else resume();
   });
@@ -74,8 +86,27 @@ export function startLive(next: LiveHandlers): void {
     }
   });
   setInterval(() => {
+    if (sleepIfIdle()) return;
     if (source && Date.now() - lastEventAt > SILENT_LIMIT_MS) replace();
   }, WATCHDOG_EVERY_MS);
+}
+
+/** Hidden and idle (handlers.idle): let the stream go. True when there is none now. */
+function sleepIfIdle(): boolean {
+  if (document.visibilityState === "visible" || !handlers.idle?.()) return false;
+  if (source || retryTimer) {
+    lost = true;
+    close();
+  }
+  return true;
+}
+
+/** Open the stream if there is none (playback started while the page was hidden). */
+export function wakeLive(): void {
+  if (!started || source || !isReachable()) return;
+  if (document.visibilityState !== "visible" && handlers.idle?.()) return;
+  retryDelay = 1000;
+  connect();
 }
 
 /**
@@ -106,8 +137,9 @@ function close(): void {
 
 function connect(): void {
   close();
-  // offline: nothing to connect to — the reachability listener opens the stream on regain
-  if (!isReachable()) {
+  // offline: nothing to connect to — the reachability listener opens the stream on regain;
+  // hidden and idle: coming back to the foreground does
+  if (!isReachable() || (document.visibilityState !== "visible" && handlers.idle?.())) {
     lost = true;
     return;
   }
@@ -116,7 +148,9 @@ function connect(): void {
   source = stream;
   lastEventAt = Date.now(); // the attempt itself: a stream that never opens is replaced too
   const alive = () => {
-    if (source === stream) lastEventAt = Date.now();
+    if (source !== stream) return;
+    lastEventAt = Date.now();
+    reportServerOk();
   };
   stream.addEventListener("state", (event) => {
     if (source !== stream) return; // a replaced stream's last frames
@@ -146,6 +180,16 @@ function connect(): void {
     try {
       const devices = JSON.parse((event as MessageEvent).data) as DeviceInfo[];
       if (Array.isArray(devices)) handlers.devices?.(devices);
+    } catch {
+      /* ignore malformed frame */
+    }
+  });
+  stream.addEventListener("hello", (event) => {
+    if (source !== stream) return;
+    alive();
+    try {
+      const build = (JSON.parse((event as MessageEvent).data) as { build?: unknown }).build;
+      if (typeof build === "string") handlers.hello?.(build);
     } catch {
       /* ignore malformed frame */
     }

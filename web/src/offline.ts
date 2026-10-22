@@ -1227,8 +1227,12 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
     // died (or went silent) while the page was in the background: no strike, resume later
     if (wasHidden()) return suspend();
     if (job.abortReason === "stalled") return recordFailure(track, `nothing received for ${STALL_TIMEOUT_MS / 1000} s`);
-    // the request never reached the server: connectivity.ts knows, and the loop waits for it
-    if (isNetworkError(err)) return "aborted";
+    // the request never reached the server: connectivity.ts finds out whether it is still
+    // there (a probe) — waited for here, or the loop would try again at once, and again
+    if (isNetworkError(err)) {
+      await probeNow();
+      return "aborted";
+    }
     // the connection dropped mid-file: worth asking whether the server is still there
     void probeNow();
     return recordFailure(track, (err as Error).message || String(err));

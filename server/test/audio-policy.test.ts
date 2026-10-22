@@ -570,4 +570,12 @@ describe("reconcilePlan", () => {
     ).toBe("adopt");
     expect(reconcilePlan({ dirty: true, local: player(3, 1, { sessionId: "session-old", isPlaying: false }), server })).toBe("adopt");
   });
+
+  test("paused here while another device plays (this one was its remote): that one plays on", () => {
+    const paused = player(3, 1, { sessionId: "session-a", isPlaying: false });
+    expect(reconcilePlan({ dirty: true, local: paused, server, elsewhere: true })).toBe("adopt");
+    expect(reconcilePlan({ dirty: true, local: player(3, 1, { sessionId: "local-abc", isPlaying: false }), server, elsewhere: true })).toBe("adopt");
+    // played here: what is heard now is this device's, handed back all the same
+    expect(reconcilePlan({ dirty: true, local: player(3, 2, { sessionId: "session-a" }), server, elsewhere: true })).toBe("sync");
+  });
 });

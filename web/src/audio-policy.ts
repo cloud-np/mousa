@@ -394,18 +394,21 @@ export function isLocalSession(sessionId: string | null | undefined): boolean {
  * plays the session this device left (`leftSessionId`: the server's session it last knew of
  * when it went its own way; unknown — or one of its own made up offline, restored from a
  * snapshot — counts as that) — a queue someone else started meanwhile is theirs to hear.
+ * Nor is a pause pushed when the server names another device as the one that plays
+ * (`elsewhere`): that one has someone listening to it, and this device was only its remote.
  */
 export function reconcilePlan(input: {
   dirty: boolean;
   local: PlayerState | null;
   server: PlayerState;
   leftSessionId?: string | null;
+  elsewhere?: boolean;
 }): "adopt" | "sync" | "replay" | "pause" {
   const { local, server } = input;
   if (!input.dirty || !local?.track) return "adopt";
   const sameSession = !isLocalSession(local.sessionId) && local.sessionId === server.sessionId;
   if (local.isPlaying) return sameSession ? "sync" : "replay";
-  if (!server.isPlaying) return "adopt";
+  if (!server.isPlaying || input.elsewhere) return "adopt";
   if (sameSession) return "sync";
   const left = input.leftSessionId ?? null;
   const leftKnown = left !== null && !isLocalSession(left);

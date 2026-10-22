@@ -1,5 +1,5 @@
 /** Typed wrapper around the mousa HTTP API. */
-import { reportNetworkFailure, reportServerOk } from "./connectivity.ts";
+import { reportNetworkFailure, reportServerDown, reportServerOk } from "./connectivity.ts";
 import { thisDevice } from "./device.ts";
 import type {
   DeviceInfo,
@@ -220,7 +220,7 @@ export async function fetchWithTimeout(input: string, init: RequestInit = {}, ti
     if (timer) clearTimeout(timer);
   }
   if (isGatewayFailure(res)) {
-    reportNetworkFailure();
+    reportServerDown();
     throw new NetworkError(`the server is unavailable (HTTP ${res.status})`, res.status);
   }
   reportServerOk();
@@ -437,7 +437,7 @@ export const api = {
    * Move playback to a device — this one when `deviceId` is left out ("Listen here"). It
    * becomes the one device that plays; the others fall silent. `play` also resumes.
    */
-  transfer: (payload: { deviceId?: string; play?: boolean } = {}) =>
+  transfer: (payload: { deviceId?: string; play?: boolean; positionMs?: number } = {}) =>
     request<PlayerState>("/api/player/transfer", { method: "PUT", body: JSON.stringify(payload) }),
   seek: (positionMs: number) => request<PlayerState>("/api/player/seek", { method: "PUT", body: JSON.stringify({ positionMs }) }),
   next: () => request<PlayerState>("/api/player/next", { method: "PUT" }),

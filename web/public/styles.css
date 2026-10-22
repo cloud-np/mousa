@@ -2328,8 +2328,14 @@ body[data-auth="gate"] .netbar {
 }
 
 /* ---------------------------------------------------------------- devices ("Connect to a device")
-   The devices dialog (ui.ts renderDevicesModal) and the strip that says another device plays. */
+   The devices dialog (ui.ts renderDevicesModal) and the bar that says another device plays. */
 
+.device-heading {
+  margin: 6px 0 0;
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 700;
+}
 .device-list {
   list-style: none;
   margin: 0;
@@ -2338,11 +2344,17 @@ body[data-auth="gate"] .netbar {
   flex-direction: column;
   gap: 2px;
 }
+.device-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
 .device-row {
   display: flex;
   align-items: center;
   gap: 14px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
   min-height: 56px;
   padding: 8px;
   border-radius: 8px;
@@ -2363,10 +2375,15 @@ body[data-auth="gate"] .netbar {
   color: var(--text-dim);
 }
 .device-icon svg,
-.device-check svg {
+.device-speaker svg,
+.device-rename svg {
   width: 22px;
   height: 22px;
   fill: currentColor;
+}
+.device-rename svg {
+  width: 18px;
+  height: 18px;
 }
 .device-text {
   display: flex;
@@ -2380,34 +2397,128 @@ body[data-auth="gate"] .netbar {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.device-check {
+.device-note {
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device-speaker {
   display: flex;
   flex: none;
   color: var(--accent);
 }
+.device-rename {
+  flex: none;
+  color: var(--text-dim);
+}
+.device-empty {
+  margin: 0;
+  padding: 4px 8px;
+}
+/* the device that plays: in the accent colour, with bars that move while it plays */
 .device-row.current .device-name,
+.device-row.current .device-note,
 .device-row.current .device-icon {
   color: var(--accent);
 }
 .device-row.current .device-icon {
   background: #0e2417;
 }
+.eq {
+  display: inline-flex;
+  flex: none;
+  align-items: flex-end;
+  gap: 2px;
+  width: 16px;
+  height: 14px;
+  margin-right: 4px;
+  color: var(--accent);
+}
+.eq span {
+  flex: 1;
+  height: 40%;
+  border-radius: 1px;
+  background: currentColor;
+  animation: eq-bounce 0.9s ease-in-out infinite alternate;
+}
+.eq span:nth-child(2) {
+  animation-delay: -0.45s;
+}
+.eq span:nth-child(3) {
+  animation-delay: -0.2s;
+}
+@keyframes eq-bounce {
+  from {
+    height: 20%;
+  }
+  to {
+    height: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .eq span {
+    height: 70%;
+    animation: none;
+  }
+}
 
-/* Another device plays: a green strip along the top of the player bar, not a floating pill. */
-.listen-here.elsewhere {
+/* Another device plays: Spotify Connect's coloured bar along the top of the player bar.
+   "Playing on <device>" opens the device list; "Listen here" moves playback to this one. */
+.connect-bar {
+  position: absolute;
   left: 0;
   right: 0;
   bottom: 100%;
-  transform: none;
+  display: flex;
+  align-items: center;
   justify-content: flex-end;
-  padding: 5px max(20px, var(--safe-right)) 5px max(20px, var(--safe-left));
-  border-radius: 0;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 max(12px, var(--safe-right)) 0 max(12px, var(--safe-left));
+  background: var(--accent);
+  color: #05230f;
   font-size: 13px;
-  box-shadow: none;
 }
-.listen-here.elsewhere svg {
+.connect-open,
+.connect-here {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 4px 8px;
+  border-radius: 4px;
+  color: inherit;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.connect-open:hover,
+.connect-here:hover {
+  background: rgba(0, 0, 0, 0.12);
+}
+.connect-icon {
+  display: flex;
+  flex: none;
+}
+.connect-icon svg {
   width: 16px;
   height: 16px;
+  fill: currentColor;
+}
+.connect-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.connect-name {
+  font-weight: 800;
+}
+.connect-here {
+  flex: none;
+  padding: 3px 12px;
+  border: 1px solid rgba(5, 35, 15, 0.45);
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
 }
 
 /* ---------------------------------------------------------------- mobile
@@ -2986,8 +3097,20 @@ body[data-auth="gate"] .netbar {
     height: 0;
   }
   /* "Playing on <device>" / "Tap to listen here": a strip attached under the mini player */
-  .playerbar .listen-here,
-  .playerbar .listen-here.elsewhere {
+  .playerbar .connect-bar {
+    position: static;
+    grid-area: strip;
+    justify-content: space-between;
+    gap: 4px;
+    min-height: 30px;
+    padding: 0 4px 0 2px;
+    font-size: 12.5px;
+  }
+  .playerbar .connect-here {
+    padding: 2px 10px;
+    font-size: 11.5px;
+  }
+  .playerbar .listen-here {
     position: static;
     grid-area: strip;
     transform: none;
@@ -3320,8 +3443,25 @@ body[data-auth="gate"] .netbar {
   .ios .np-expanded .pb-right input[type="range"].volume {
     display: none;
   }
-  .np-expanded .listen-here,
-  .np-expanded .listen-here.elsewhere {
+  /* Now Playing: the device that plays, under the controls, in the accent colour */
+  .np-expanded .connect-bar {
+    justify-content: space-between;
+    min-height: 40px;
+    padding: 0;
+    background: none;
+    color: var(--accent);
+    font-size: 13px;
+  }
+  .np-expanded .connect-open:hover,
+  .np-expanded .connect-here:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+  .np-expanded .connect-here {
+    padding: 6px 14px;
+    border-color: var(--accent);
+    font-size: 12.5px;
+  }
+  .np-expanded .listen-here {
     justify-self: center;
     justify-content: center;
     max-width: 100%;

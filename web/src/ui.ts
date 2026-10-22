@@ -8,11 +8,11 @@
  * everything on every update used to wipe a pasted CSV, close open <select>s and cut
  * slider drags short.
  */
-import type { DownloadJob, Playlist, RepeatMode, SearchResult } from "../../server/src/types.ts";
+import type { DeviceInfo, DownloadJob, Playlist, RepeatMode, SearchResult } from "../../server/src/types.ts";
 import { coverUrl, api, token, type PlayerState, type QueueItem, type Track } from "./api.ts";
 import { accountConfig, currentAccount, initials } from "./account.ts";
 import { audio, playOrderIndexOf, playOrderOf } from "./audio.ts";
-import { thisDevice } from "./device.ts";
+import { deviceKind, thisDevice } from "./device.ts";
 import { albumKey, getState, type AppState, type StateKey, type ViewName } from "./store.ts";
 import { jobWorking } from "./imports.ts";
 import { renderImportRegions, renderImportSkeleton } from "./import-view.ts";
@@ -96,6 +96,11 @@ const ICON_PATHS: Record<string, string> = {
   close: '<path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>',
   refresh: '<path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>',
   check: '<path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>',
+  // the device list ("Connect to a device"): what kind of device each one is
+  smartphone: '<path d="M17 1.01L7 1c-1.1 0-1.99.9-1.99 2v18c0 1.1.89 2 1.99 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/>',
+  tablet: '<path d="M21 4H3c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h18c1.1 0 1.99-.9 1.99-2L23 6c0-1.1-.9-2-2-2zm-2 14H5V6h14v12z"/>',
+  computer: '<path d="M20 18c1.1 0 1.99-.9 1.99-2L22 6c0-1.1-.9-2-2-2H4c-1.1 0-2 .9-2 2v10c0 1.1.9 2 2 2H0v2h24v-2h-4zM4 6h16v10H4V6z"/>',
+  edit: '<path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04c.39-.39.39-1.02 0-1.41l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"/>',
   home: '<path d="M10 20v-6h4v6h5v-8h3L12 3 2 12h3v8z"/>',
   library: '<path d="M20 2H8c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zm-2 5h-3v5.5c0 1.38-1.12 2.5-2.5 2.5S10 13.88 10 12.5s1.12-2.5 2.5-2.5c.57 0 1.08.19 1.5.51V5h4v2zM4 6H2v14c0 1.1.9 2 2 2h14v-2H4V6z"/>',
   settings: '<path d="M19.14,12.94c0.04-0.3,0.06-0.61,0.06-0.94c0-0.32-0.02-0.64-0.07-0.94l2.03-1.58c0.18-0.14,0.23-0.41,0.12-0.61 l-1.92-3.32c-0.12-0.22-0.37-0.29-0.59-0.22l-2.39,0.96c-0.5-0.38-1.03-0.7-1.62-0.94L14.4,2.81c-0.04-0.24-0.24-0.41-0.48-0.41 h-3.84c-0.24,0-0.43,0.17-0.47,0.41L9.25,5.35C8.66,5.59,8.12,5.92,7.63,6.29L5.24,5.33c-0.22-0.08-0.47,0-0.59,0.22L2.74,8.87 C2.62,9.08,2.66,9.34,2.86,9.48l2.03,1.58C4.84,11.36,4.8,11.69,4.8,12s0.02,0.64,0.07,0.94l-2.03,1.58 c-0.18,0.14-0.23,0.41-0.12,0.61l1.92,3.32c0.12,0.22,0.37,0.29,0.59,0.22l2.39-0.96c0.5,0.38,1.03,0.7,1.62,0.94l0.36,2.54 c0.05,0.24,0.24,0.41,0.48,0.41h3.84c0.24,0,0.44-0.17,0.47-0.41l0.36-2.54c0.59-0.24,1.13-0.56,1.62-0.94l2.39,0.96 c0.22,0.08,0.47,0,0.59-0.22l1.92-3.32c0.12-0.22,0.07-0.47-0.12-0.61L19.14,12.94z M12,15.6c-1.98,0-3.6-1.62-3.6-3.6 s1.62-3.6,3.6-3.6s3.6,1.62,3.6,3.6S13.98,15.6,12,15.6z"/>',
@@ -791,6 +796,14 @@ function sliderBusy(id: "seek" | "volume"): boolean {
 /** The fixed skeleton. Built once; everything inside is then updated in place. */
 function buildPlayerBar(bar: HTMLElement): void {
   bar.innerHTML = `
+    <!-- another device plays (Spotify Connect's coloured bar): opens the device list -->
+    <div class="connect-bar hidden">
+      <button class="connect-open" data-action="connect" title="Connect to a device">
+        <span class="connect-icon">${icon("volume")}</span>
+        <span class="connect-label">Playing on <span class="connect-name"></span></span>
+      </button>
+      <button class="connect-here" data-action="listen-here" title="Move playback to this device">Listen here</button>
+    </div>
     <button class="listen-here hidden" data-action="listen-here" title="Play on this device">
       ${icon("play")}<span class="listen-here-label">Tap to listen here</span>
     </button>
@@ -884,63 +897,112 @@ function renderPlayerBar(state: AppState): void {
 }
 
 /**
- * The strip above the controls. Another device plays: "Playing on <it> · Listen here" (moves
- * playback to this device). This device plays but the browser refused to autoplay: "Tap to
- * listen here" (starts it in the tap). Hidden otherwise.
+ * Where the music plays, on the player bar. Another device plays: the coloured "Playing on
+ * <it>" bar (Spotify Connect's) — tapping it opens the device list, "Listen here" moves
+ * playback to this device. This device plays but the browser refused to autoplay: the "Tap to
+ * listen here" pill (starts it in the tap). Neither otherwise.
  */
 function renderListenHere(bar: HTMLElement, state: AppState): void {
   const player = state.player;
   const elsewhere = !!player?.track && !!player.activeDevice && !audio.isActiveHere(player);
   // playing, but on no device yet (started by a script, or from before devices were tracked)
-  const unclaimed = !!player?.track && player.isPlaying && player.activeDevice === null;
+  const unclaimed = !!player?.track && player.isPlaying && !player.activeDevice;
   const blocked = !elsewhere && !!player?.isPlaying && (state.autoplayBlocked || unclaimed);
-  const button = bar.querySelector<HTMLElement>(".listen-here");
-  if (button) {
-    button.classList.toggle("hidden", !(elsewhere || blocked));
-    button.classList.toggle("elsewhere", elsewhere);
-    const label = button.querySelector(".listen-here-label");
-    const text = elsewhere ? `Playing on ${player?.activeDevice?.name ?? "another device"} · Listen here` : "Tap to listen here";
-    if (label && label.textContent !== text) label.textContent = text;
-    button.title = elsewhere ? "Move playback to this device" : "This browser needs a tap before it may play audio";
+  const connect = bar.querySelector<HTMLElement>(".connect-bar");
+  if (connect) {
+    connect.classList.toggle("hidden", !elsewhere);
+    const name = connect.querySelector(".connect-name");
+    const text = player?.activeDevice?.name ?? "another device";
+    if (name && name.textContent !== text) name.textContent = text;
+    setHtml(connect.querySelector(".connect-icon"), icon(elsewhere && player?.activeDevice ? deviceIcon(player.activeDevice.name) : "volume"));
   }
+  const button = bar.querySelector<HTMLElement>(".listen-here");
+  button?.classList.toggle("hidden", !blocked);
   bar.classList.toggle("blocked", blocked);
   bar.classList.toggle("remote", elsewhere);
-  bar.querySelector('[data-action="devices"]')?.classList.toggle("on", elsewhere);
+  bar.querySelector('.pb-right [data-action="devices"]')?.classList.toggle("on", elsewhere);
 }
 
+function deviceIcon(name: string): string {
+  const kind = deviceKind(name);
+  return kind === "phone" ? "smartphone" : kind;
+}
+
+/** Bars that bounce while the device they sit next to plays (a still speaker while paused). */
+function playingMark(playing: boolean): string {
+  return playing
+    ? `<span class="eq" aria-label="Playing"><span></span><span></span><span></span></span>`
+    : `<span class="device-speaker" aria-label="Paused">${icon("volume")}</span>`;
+}
+
+/** The device list is showing its rename field (a redraw must not throw away what is typed). */
+let renamingDevice = false;
+
 /**
- * "Connect to a device": the account's devices with the player open, the one that plays
- * marked. Picking one moves playback there (the others go silent).
+ * "Connect to a device", after Spotify's: this device at the top ("Listening on" when it is the
+ * one that plays), then "Select a device" — every other device with the player open. The one
+ * that plays is in the accent colour, with bars that move while it plays. Picking a device
+ * moves playback there, from where it is (main.ts "transfer-to"); this device's name can be
+ * changed here. Redrawn as devices come and go (refreshDevicesModal).
  */
-export function renderDevicesModal(): void {
+export function renderDevicesModal({ rename = false }: { rename?: boolean } = {}): void {
   const host = document.getElementById("modal");
   if (!host) return;
+  renamingDevice = rename;
   const state = getState();
   const player = state.player;
   const active = player?.activeDevice?.id ?? null;
+  const playing = !!player?.track && !!player.isPlaying;
   const others = state.devices.filter((device) => device.id !== thisDevice.id);
-  const row = (id: string, name: string, note: string) => {
-    const current = id === active;
-    return `<li>
-      <button class="device-row${current ? " current" : ""}" data-action="transfer-to" data-device-id="${esc(id)}"${current ? ' aria-current="true"' : ""}>
-        <span class="device-icon">${icon(current ? "volume" : "devices")}</span>
-        <span class="device-text"><span class="device-name">${esc(name)}</span><span class="small muted">${esc(note)}</span></span>
-        ${current ? `<span class="device-check">${icon("check")}</span>` : ""}
+  // the device that plays, when it has not shown up in the list (yet): it is listed all the same
+  if (player?.activeDevice && active !== thisDevice.id && !others.some((device) => device.id === active)) {
+    others.unshift(player.activeDevice);
+  }
+  const playingHere = active === thisDevice.id;
+  const status = (id: string) => (id !== active ? "" : !player?.track ? "Ready" : playing ? "Playing" : "Paused");
+  const row = (device: DeviceInfo, here: boolean) => {
+    const current = device.id === active;
+    const note = here ? [current ? status(device.id) : "", device.name].filter(Boolean).join(" · ") : status(device.id) || "Available";
+    return `<li class="device-item">
+      <button class="device-row${current ? " current" : ""}${here ? " here" : ""}" data-action="transfer-to" data-device-id="${esc(device.id)}"${current ? ' aria-current="true"' : ""}>
+        <span class="device-icon">${icon(deviceIcon(here ? thisDevice.name : device.name))}</span>
+        <span class="device-text"><span class="device-name">${esc(here ? "This device" : device.name)}</span><span class="device-note small">${esc(note)}</span></span>
+        ${current ? playingMark(playing) : ""}
       </button>
+      ${here ? `<button class="icon-btn device-rename" data-action="rename-device" title="Rename this device" aria-label="Rename this device">${icon("edit")}</button>` : ""}
     </li>`;
   };
-  const playingHere = active === thisDevice.id;
+  const renameForm = `
+      <div class="modal-new device-rename-form">
+        <input id="device-name-input" type="text" maxlength="40" value="${esc(thisDevice.name)}" aria-label="This device's name" autocomplete="off" />
+        <button class="btn primary" data-action="save-device-name">Save</button>
+      </div>`;
   host.classList.add("open");
   host.innerHTML = `
     <div class="modal-card devices-card" role="dialog" aria-label="Connect to a device">
       <h2>Connect to a device</h2>
-      <ul class="device-list">
-        ${row(thisDevice.id, thisDevice.name, playingHere ? "This device · playing" : "This device")}
-        ${others.map((device) => row(device.id, device.name, device.id === active ? "Playing" : "Available")).join("")}
-      </ul>
-      ${others.length === 0 ? `<p class="small muted">Open mousa on another phone or computer signed in to this account and it shows up here.</p>` : ""}
+      <h3 class="device-heading small upper">${playingHere ? "Listening on" : "This device"}</h3>
+      <ul class="device-list">${row(thisDevice, true)}</ul>
+      ${rename ? renameForm : ""}
+      <h3 class="device-heading small upper">Select a device</h3>
+      ${
+        others.length > 0
+          ? `<ul class="device-list">${others.map((device) => row(device, false)).join("")}</ul>`
+          : `<p class="small muted device-empty">No other devices. Open mousa on another phone or computer signed in to this account and it shows up here.</p>`
+      }
       <button class="btn ghost" data-action="close-modal">Close</button>
     </div>`;
+  if (rename) {
+    const input = document.getElementById("device-name-input") as HTMLInputElement | null;
+    input?.focus();
+    input?.select();
+  }
+}
+
+/** The device list, if it is open: drawn again for the devices and player now held. */
+function refreshDevicesModal(): void {
+  if (renamingDevice || !document.querySelector("#modal.open .devices-card")) return;
+  renderDevicesModal();
 }
 
 /** Paint the volume thumb's fill while it is being dragged (the state lags behind). */
@@ -1081,6 +1143,7 @@ export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
     lastTrackId = trackId;
   }
   if (has("player", "queueOpen", "autoplayBlocked")) renderPlayerBar(state);
+  if (has("player", "devices")) refreshDevicesModal();
   if (has("player", "offlineRev")) markPlayerCached(state);
   const queueDrawn = has("player", "queueOpen") ? renderQueue(state) : false;
   // "downloaded" / "not on this device" marks, in place like the current-track highlight:
@@ -1171,6 +1234,7 @@ export function renderNewPlaylistModal(): void {
 
 export function closeModal(): void {
   const host = document.getElementById("modal");
+  renamingDevice = false;
   if (!host) return;
   host.classList.remove("open");
   host.innerHTML = "";

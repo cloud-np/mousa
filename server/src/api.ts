@@ -3,7 +3,7 @@
  * complete surface documented in docs/API.md.
  */
 import { existsSync, statSync } from "node:fs";
-import { AUDIO_FORMAT, MUSIC_DIR, TOKEN, VERSION } from "./config.ts";
+import { AUDIO_FORMAT, BUILD_ID, MUSIC_DIR, TOKEN, VERSION } from "./config.ts";
 import { db } from "./db.ts";
 import {
   artists as listArtists,
@@ -199,6 +199,8 @@ on("GET", "/api/health", async () => {
   return json({
     ok: true,
     version: VERSION,
+    // the web client this server hands out (config.ts BUILD_ID)
+    build: BUILD_ID,
     musicDir: MUSIC_DIR,
     dbTracks: (db.query("SELECT COUNT(*) AS n FROM tracks").get() as { n: number }).n,
     ytdlp: version,
@@ -1164,8 +1166,10 @@ function callerDevice(req: Request): DeviceInfo | null {
 const SSE_PING_MS = 15_000;
 
 /**
- * The player's event stream: `state` with the full PlayerState on open and on every change,
- * `clock` (the position heartbeat, no queue) while playing, and `ping` to show it is alive.
+ * The player's event stream: `hello` (the current web client's build) and `state` with the
+ * full PlayerState on open, `state` on every change, `clock` (the position heartbeat, no
+ * queue) while playing, `devices` when a device opens or closes the player, and `ping` to show
+ * it is alive.
  */
 on("GET", "/api/player/events", ({ req, url, userId }) => {
   const encoder = new TextEncoder();
@@ -1207,6 +1211,8 @@ on("GET", "/api/player/events", ({ req, url, userId }) => {
       // EventSource sends no custom headers: the device names itself in the query
       const device = player.cleanDevice(url.searchParams.get("device"), url.searchParams.get("deviceName"));
       unsubscribe = player.subscribe(userId, send, device);
+      // which web client is current: an app still running an older one reloads (main.ts)
+      event("hello", { build: BUILD_ID });
       send({ kind: "state", state: player.getState(userId) });
       ping = setInterval(() => event("ping", { t: Date.now() }), SSE_PING_MS);
       if (req.signal.aborted) close();
@@ -1259,7 +1265,8 @@ on("PUT", "/api/player/toggle", async ({ req, userId }) =>
 
 /**
  * Move playback to a device: `deviceId` (one of the account's connected devices), or the
- * calling device when left out ("Listen here"). `play: true` also resumes a paused player.
+ * calling device when left out ("Listen here"). `play: true` also resumes a paused player;
+ * `positionMs`, from the device that plays, is where its audio is (the new device starts there).
  */
 on("PUT", "/api/player/transfer", async ({ req, userId }) => {
   const body = await readJson(req);
@@ -1273,7 +1280,14 @@ on("PUT", "/api/player/transfer", async ({ req, userId }) => {
     if (!target) fail(404, "device_not_found", "that device is not connected");
   }
   const resumeToo = body.play === undefined ? false : asBool(body.play, "play");
-  return json(player.transfer(userId, target, { play: resumeToo }));
+  let positionMs: number | undefined;
+  if (body.positionMs !== undefined && body.positionMs !== null) {
+    if (typeof body.positionMs !== "number" || !Number.isFinite(body.positionMs) || body.positionMs < 0) {
+      fail(400, "invalid_field", "positionMs must be a number of at least 0");
+    }
+    positionMs = body.positionMs;
+  }
+  return json(player.transfer(userId, target, { play: resumeToo, positionMs, caller }));
 });
 
 on("PUT", "/api/player/seek", async ({ req, userId }) => {
@@ -1291,7 +1305,7 @@ on("PUT", "/api/player/previous", ({ userId }) => json(player.previous(userId)))
  */
 on("PUT", "/api/player/finished", async ({ req, userId }) => {
   const body = await readJson(req);
-  return json(player.finished(userId, asInt(body.trackId, "trackId"), asInt(body.queueIndex, "queueIndex")));
+  return json(player.finished(userId, asInt(body.trackId, "trackId"), asInt(body.queueIndex, "queueIndex"), callerDevice(req)));
 });
 
 /** A JSON integer of at least `min`. Unlike asInt, a fraction or a numeric string is refused, not truncated. */

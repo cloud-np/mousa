@@ -36,7 +36,8 @@ import {
   type Account,
 } from "./account.ts";
 import { audio, type StateOrigin } from "./audio.ts";
-import { abandonLocalMode, localPlayer, noteApplied, playsLocally, startLocalPlayer } from "./local-player.ts";
+import { abandonLocalMode, localPlayer, localPlayerSettled, noteApplied, playsLocally, startLocalPlayer } from "./local-player.ts";
+import { handheld, isThisDevice, renameDevice } from "./device.ts";
 import {
   closeExtend,
   closeReview,
@@ -67,7 +68,7 @@ import {
 import { tickCountdowns } from "./import-view.ts";
 import { discoverTrack, enterDiscover, handleDiscoverAction, initDiscover } from "./discover.ts";
 import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "./connectivity.ts";
-import { reconnectLive, startLive } from "./live.ts";
+import { reconnectLive, startLive, wakeLive } from "./live.ts";
 import { localDb } from "./local-db.ts";
 import { installMediaSession, updateMediaSession } from "./media-session.ts";
 import { manifestPlaylist, prepareAround, requestSync, startOffline } from "./offline.ts";
@@ -132,7 +133,11 @@ subscribe((state, changed) => {
 });
 audio.setApply((state, origin) => applyPlayer(state, origin));
 audio.setBlockedListener((blocked) => setState({ autoplayBlocked: blocked }));
-audio.setPlaybackListener(() => updateMediaSession(getState().player, audio.position()));
+audio.setPlaybackListener(() => {
+  updateMediaSession(getState().player, audio.position());
+  // started in the background (the lock screen's play): it has to hear "pause" from elsewhere
+  if (!audio.el.paused) wakeLive();
+});
 startLocalPlayer((state, origin) => applyPlayer(state, origin));
 
 /** The track of the last server state applied; undefined until there was one. */
@@ -182,9 +187,19 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
  * A player call: to the server, applying its answer — or, while this device plays on its own
  * (local-player.ts), the local version. A call the network fails on the way (the server just
  * went out of reach) still happens, locally. True when the server's answer was applied.
+ *
+ * "The network failed" is checked before anything happens here: the server may well have
+ * carried the command out and only the answer got lost (a phone's link, iOS waking up). Done
+ * locally as well, a remote control's play started the music on the phone too — next to the
+ * device the server had just resumed. So the local version runs only once a probe says the
+ * server really is out of reach; otherwise the server's state is fetched and followed.
  */
-async function playerCall(server: () => Promise<PlayerState>, offline: () => void): Promise<boolean> {
-  if (playsLocally()) {
+async function playerCall(
+  server: () => Promise<PlayerState>,
+  offline: () => void,
+  { idempotent = false }: { idempotent?: boolean } = {},
+): Promise<boolean> {
+  if (playsLocally() && !(await backOnline())) {
     offline();
     return false;
   }
@@ -192,12 +207,38 @@ async function playerCall(server: () => Promise<PlayerState>, offline: () => voi
     applyPlayer(await server());
     return true;
   } catch (err) {
-    if (isNetworkError(err) && playsLocally()) {
+    if (!isNetworkError(err)) throw err;
+    if (!(await probeNow()) && playsLocally()) {
       offline();
       return false;
     }
-    throw err;
+    // reachable after all: a command that means the same the second time (play, pause) is
+    // simply sent again; for the others, whether it got there, the server's state says
+    if (idempotent) {
+      try {
+        applyPlayer(await server());
+        return true;
+      } catch (again) {
+        if (!isNetworkError(again)) throw again;
+      }
+    }
+    await catchUpPlayer();
+    return false;
   }
+}
+
+/**
+ * In local mode, before a command plays here: is the server answering again? Only asked when
+ * another device was the one playing as far as this one knows — a remote control playing by
+ * itself next to it is exactly what must not happen on a stale "offline" — and then the
+ * hand-back (local-player.ts) is waited for, so the command goes to the server after it.
+ */
+async function backOnline(): Promise<boolean> {
+  const player = getState().player;
+  if (!player?.activeDevice || isThisDevice(player.activeDevice)) return false;
+  if (!(await probeNow())) return false;
+  await localPlayerSettled();
+  return !playsLocally();
 }
 
 /** Run a player command and apply the state it answers with (offline: its local version). */
@@ -315,11 +356,46 @@ function startProgressLoop(): void {
 function trackPlayerBarHeight(): void {
   const bar = document.getElementById("playerbar");
   if (!bar) return;
-  const apply = () => document.documentElement.style.setProperty("--pb-h", `${bar.offsetHeight}px`);
+  // the "Playing on" bar sits on top of the player bar on wide screens (inside it on a phone):
+  // the page ends above it too. It comes and goes by its class, which resizes nothing observed.
+  const apply = () => {
+    const strip = bar.querySelector<HTMLElement>(".connect-bar");
+    const above = strip && getComputedStyle(strip).position === "absolute" ? strip.offsetHeight : 0;
+    document.documentElement.style.setProperty("--pb-h", `${bar.offsetHeight + above}px`);
+  };
   apply();
   if (typeof ResizeObserver === "function") new ResizeObserver(apply).observe(bar);
+  if (typeof MutationObserver === "function") {
+    new MutationObserver(apply).observe(bar, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
+  }
   window.addEventListener("resize", apply);
 }
+
+// ---------------------------------------------------------------- new versions
+
+declare const __MOUSA_BUILD__: string;
+/** The web client this page runs (the server bakes it into the bundle). */
+const OWN_BUILD = typeof __MOUSA_BUILD__ === "string" ? __MOUSA_BUILD__ : null;
+let updateWaiting = false;
+
+/**
+ * The server hands out another web client than this page runs: a new version was deployed
+ * while the app stayed open. An installed app on a phone can run the bundle it started with
+ * for days (iOS resumes it from memory instead of loading it again), so this one would keep
+ * the old app's ways — an app from before devices played whatever any device played. It
+ * reloads at the next quiet moment: coming back to the foreground with nothing playing here.
+ */
+function noteServerBuild(build: string): void {
+  if (!OWN_BUILD || build === OWN_BUILD || updateWaiting) return;
+  updateWaiting = true;
+  console.info("[mousa] a new version of the app is out: it loads the next time the app comes back while nothing plays here");
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (!updateWaiting || document.visibilityState !== "visible") return;
+  if (!audio.el.paused || getState().localMode || document.querySelector("#modal.open")) return;
+  window.location.reload();
+});
 
 // ---------------------------------------------------------------- account changes
 
@@ -441,17 +517,22 @@ async function pickPlaylistForTrack(trackIds: number[]): Promise<void> {
  * a locked iPhone change track.
  */
 const mediaCommands = {
+  /**
+   * Play — the play button, space, the lock screen. Always "play", never "toggle": a remote
+   * control that has not heard the latest state yet (just woken up) must not pause the device
+   * that plays instead. Which device plays is the server's call (it resumes on the active one).
+   */
   play: () => {
     audio.prime();
     // the element may claim to play while a request hangs: load it again, inside the gesture
     audio.kick();
-    command("play", () => api.play(), localPlayer.play);
+    void guard("play", () => playerCall(() => api.play(), localPlayer.play, { idempotent: true }));
   },
   pause: () => {
     // stop the sound at once — that is what the button promised — then tell the server
     audio.pauseElement();
     const heard = audio.heardPositionIfPlayer();
-    void guard("pause", () => playerCall(() => api.pause(heard), localPlayer.pause)).then((done) => {
+    void guard("pause", () => playerCall(() => api.pause(heard), localPlayer.pause, { idempotent: true })).then((done) => {
       // refused by the server (offline it pauses locally instead): back to what it holds
       if (done === null) audio.sync(getState().player);
     });
@@ -748,14 +829,11 @@ document.addEventListener("click", (event) => {
     // offline, each of these acts on this device (local-player.ts) — queue edits and shuffle
     // need the server and say so
     case "toggle":
-      if (getState().player?.isPlaying) {
-        // stop the sound at once, then tell the server where it stopped (mediaCommands.pause)
-        event.stopPropagation();
-        event.preventDefault();
-        mediaCommands.pause();
-      } else {
-        stopAnd(() => playerCall(() => api.toggle(), localPlayer.toggle));
-      }
+      event.stopPropagation();
+      event.preventDefault();
+      // pause: the sound stops at once, then the server hears where (mediaCommands.pause)
+      if (getState().player?.isPlaying) mediaCommands.pause();
+      else mediaCommands.play();
       break;
     case "listen-here":
       // play on THIS device, from where playback is: the audio starts inside the tap (iOS),
@@ -764,9 +842,26 @@ document.addEventListener("click", (event) => {
       audio.listenHere();
       break;
     case "devices":
+    case "connect":
       event.preventDefault();
       renderDevicesModal();
       break;
+    case "rename-device":
+      event.preventDefault();
+      renderDevicesModal({ rename: true });
+      break;
+    case "save-device-name": {
+      event.preventDefault();
+      const input = document.getElementById("device-name-input") as HTMLInputElement | null;
+      renameDevice(input?.value ?? "");
+      renderDevicesModal();
+      // the server lists devices by the name their stream gave: a new stream, under the new name
+      reconnectLive();
+      if (isThisDevice(getState().player?.activeDevice) && isReachable()) {
+        stopAnd(() => playerCall(() => api.transfer({}), () => undefined));
+      }
+      break;
+    }
     case "transfer-to": {
       event.preventDefault();
       const deviceId = target.dataset.deviceId ?? "";
@@ -777,7 +872,9 @@ document.addEventListener("click", (event) => {
         break;
       }
       if (deviceId === getState().player?.activeDevice?.id) break;
-      stopAnd(() => playerCall(() => api.transfer({ deviceId }), localPlayer.needsServer));
+      // it starts there, from where this device's audio is if it was the one playing
+      const positionMs = audio.heardPositionIfPlayer();
+      stopAnd(() => playerCall(() => api.transfer({ deviceId, play: true, positionMs }), localPlayer.needsServer));
       break;
     }
     case "next":
@@ -1358,7 +1455,9 @@ document.addEventListener("keydown", (event) => {
     // Enter in a one-line import field does what its button does
     if (event.key === "Enter" && !event.isComposing) {
       const button =
-        target.id === "import-url"
+        target.id === "device-name-input"
+          ? document.querySelector('[data-action="save-device-name"]')
+          : target.id === "import-url"
           ? document.querySelector('[data-action="import-start-url"]')
           : target.id === "import-name"
             ? document.querySelector('[data-action="import-start-text"]')
@@ -1393,7 +1492,7 @@ document.addEventListener("keydown", (event) => {
       audio.prime();
       // playing: the sound stops at once, then the server hears where (as the pause button)
       if (getState().player?.isPlaying) mediaCommands.pause();
-      else command("toggle", () => api.toggle(), localPlayer.toggle);
+      else mediaCommands.play();
       break;
     case "ArrowRight":
       event.preventDefault();
@@ -1780,6 +1879,9 @@ void (async () => {
     state: applyPlayer,
     clock: applyClock,
     devices: (devices) => setState({ devices }),
+    // a phone that is not playing lets its stream go in the background (see live.ts)
+    idle: () => handheld && audio.el.paused,
+    hello: noteServerBuild,
     // frames were missed while the stream was down: the whole state, once — and whatever
     // other devices changed meanwhile
     reopened: () => {

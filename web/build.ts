@@ -9,7 +9,7 @@
  */
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { BUNDLE_DIR, VERSION, WEB_DIR } from "../server/src/config.ts";
+import { BUILD_ID, BUNDLE_DIR, VERSION, WEB_DIR } from "../server/src/config.ts";
 
 const ENTRY = join(WEB_DIR, "src", "main.ts");
 
@@ -18,7 +18,7 @@ const build = await Bun.build({
   target: "browser",
   minify: true,
   sourcemap: "none",
-  define: { __MOUSA_VERSION__: JSON.stringify(VERSION) },
+  define: { __MOUSA_VERSION__: JSON.stringify(VERSION), __MOUSA_BUILD__: JSON.stringify(BUILD_ID) },
 });
 
 if (!build.success) {
