@@ -168,10 +168,11 @@ function toggle(): void {
   else play();
 }
 
-function step(direction: 1 | -1): void {
+/** Next / previous on this device; `skip`: back to the previous song even well into this one (a swipe). */
+function step(direction: 1 | -1, skip = false): void {
   const state = held();
   if (!state) return;
-  const target = localStep(state, direction, audio.position(state), isPlayable);
+  const target = localStep(state, direction, audio.position(state), isPlayable, { skip });
   if (target.kind === "item") {
     startItem(state, target.item, target.orderIndex);
   } else if (target.kind === "restart") {
@@ -256,7 +257,7 @@ export const localPlayer = {
   pause,
   toggle,
   next: () => step(1),
-  previous: () => step(-1),
+  previous: (skip = false) => step(-1, skip),
   seek,
   jumpTo,
   cycleRepeat,
@@ -280,12 +281,16 @@ type Alive = () => void;
 
 /** The device's queue as a fresh server queue: PUT /play in queue order, then the position. */
 async function replay(local: PlayerState, server: PlayerState, alive: Alive): Promise<PlayerState> {
-  alive();
-  if (local.shuffle !== server.shuffle) await api.shuffle(local.shuffle);
   const items = [...local.queue].sort((a, b) => a.index - b.index);
   const startIndex = Math.max(0, items.findIndex((item) => item.index === local.queueIndex));
   alive();
-  let next = await api.play({ trackIds: items.map((item) => item.track.id), context: local.context, startIndex });
+  // the shuffle mode set offline goes in the same call (it used to be a round trip of its own)
+  let next = await api.play({
+    trackIds: items.map((item) => item.track.id),
+    context: local.context,
+    startIndex,
+    ...(local.shuffle !== server.shuffle ? { shuffle: local.shuffle } : {}),
+  });
   const positionMs = Math.round(audio.position(local));
   alive();
   if (positionMs > 1000 && next.track?.id === local.track?.id) next = await api.seek(positionMs);

@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { DATA_DIR, MUSIC_DIR } from "../src/config.ts";
 import {
   formatDuration,
+  gzipJson,
   normalize,
   parseDurationText,
   sanitizeFilename,
@@ -290,5 +291,45 @@ describe("match scoring", () => {
   test("an unrelated track does not clear the threshold", () => {
     const scored = scoreCandidate(ref, candidate({ title: "Blinding Lights", artist: "The Weeknd", channel: "The Weeknd - Topic" }));
     expect(scored.confidence).toBeLessThan(MATCH_THRESHOLD);
+  });
+});
+
+describe("gzipJson (JSON answers compressed for clients that take it)", () => {
+  const big = { queue: Array.from({ length: 500 }, (_, i) => ({ index: i, track: { id: i, title: `Song ${i}`, artist: "Someone" } })) };
+  const answer = () => new Response(JSON.stringify(big), { status: 200, headers: { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" } });
+  const ask = (encoding: string | null, method = "GET") =>
+    new Request("http://x/api/player", { method, headers: encoding === null ? {} : { "Accept-Encoding": encoding } });
+
+  test("a big answer is gzipped, and decodes to the same JSON", async () => {
+    const res = await gzipJson(ask("gzip, deflate, br"), answer());
+    expect(res.headers.get("Content-Encoding")).toBe("gzip");
+    expect(res.headers.get("Vary")).toContain("Accept-Encoding");
+    expect(res.headers.get("Cache-Control")).toBe("no-store");
+    const raw = new Uint8Array(await res.arrayBuffer());
+    expect(raw.byteLength).toBeLessThan(JSON.stringify(big).length / 4);
+    expect(JSON.parse(new TextDecoder().decode(Bun.gunzipSync(raw)))).toEqual(big);
+  });
+
+  test("left alone without Accept-Encoding: gzip, for small answers, and for anything not JSON", async () => {
+    expect((await gzipJson(ask(null), answer())).headers.get("Content-Encoding")).toBeNull();
+    expect((await gzipJson(ask("br"), answer())).headers.get("Content-Encoding")).toBeNull();
+    const small = await gzipJson(ask("gzip"), new Response('{"ok":true}', { headers: { "Content-Type": "application/json" } }));
+    expect(small.headers.get("Content-Encoding")).toBeNull();
+    expect(await small.json()).toEqual({ ok: true });
+    const audio = new Response(new Uint8Array(20_000), { headers: { "Content-Type": "audio/mp4" } });
+    expect(await gzipJson(ask("gzip"), audio)).toBe(audio);
+    const events = new Response("event: ping\n\n", { headers: { "Content-Type": "text/event-stream" } });
+    expect(await gzipJson(ask("gzip"), events)).toBe(events);
+  });
+
+  test("the status and the other headers come through", async () => {
+    const refused = new Response(JSON.stringify({ error: { code: "queue_full", message: "x".repeat(10_000) } }), {
+      status: 400,
+      headers: { "Content-Type": "application/json", "X-Extra": "1" },
+    });
+    const res = await gzipJson(ask("gzip"), refused);
+    expect(res.status).toBe(400);
+    expect(res.headers.get("X-Extra")).toBe("1");
+    expect(res.headers.get("Content-Encoding")).toBe("gzip");
   });
 });

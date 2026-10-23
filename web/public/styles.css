@@ -88,6 +88,10 @@ select:focus {
 .hidden {
   display: none !important;
 }
+/* the attribute too, whatever display a class gives the element (filtered rows, menu items) */
+[hidden] {
+  display: none !important;
+}
 .pad {
   padding: 14px 4px;
 }
@@ -594,6 +598,16 @@ h2 {
 .queue-row {
   grid-template-columns: 40px minmax(0, 1fr) auto;
 }
+/* Rows off screen are neither laid out nor painted until they come near the viewport. A
+   playlist of 2,000 songs was laid out whole on every change to the page's size — the first
+   tap on a device that takes playback over hides the "Playing on" strip, which is one — and
+   that held a phone's main thread for most of a second, with the tap's audio waiting behind it.
+   "auto" keeps a row's real height once it has been drawn; the number is a first guess. */
+.track-list > .track-row,
+.queue-list > .queue-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 58px;
+}
 
 .track-row:hover,
 .result-row:hover,
@@ -608,6 +622,18 @@ h2 {
 }
 .track-row.drop-target {
   box-shadow: inset 0 2px 0 var(--accent);
+}
+/* the row (card, playlist) whose context menu is open stays lit while it is */
+.track-row.menu-open,
+.result-row.menu-open,
+.queue-row.menu-open,
+.card.menu-open,
+.playlist-link.menu-open,
+.icon-btn.menu-open {
+  background: var(--bg-hover);
+}
+.icon-btn.menu-open {
+  color: var(--text);
 }
 .col-index {
   color: var(--text-dim);
@@ -956,6 +982,193 @@ input[type="range"]::-moz-range-thumb {
 .queue-list.dim {
   opacity: 0.55;
 }
+.queue-note {
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+}
+/* rows that drag (queue-drag.ts) select no text on the way */
+.queue-row {
+  -webkit-user-select: none;
+  user-select: none;
+}
+.queue-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+/* upcoming songs move by their grip (any pointer) or, with a mouse, by the whole row */
+.queue-grip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  color: var(--text-dim);
+  cursor: grab;
+  touch-action: none;
+  opacity: 0;
+}
+.queue-grip svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+.queue-row.upcoming:hover .queue-grip {
+  opacity: 1;
+}
+.queue-row.dragging {
+  opacity: 0.4;
+}
+.queue-row.drop-before {
+  box-shadow: inset 0 2px 0 var(--accent);
+}
+.queue-row.drop-after {
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
+body.queue-dragging,
+body.queue-dragging * {
+  cursor: grabbing !important;
+  user-select: none;
+}
+.queue-add .search-bar {
+  margin: 2px 2px 8px;
+}
+.queue-add .queue-list {
+  margin-bottom: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.queue-empty {
+  padding: 36px 16px;
+  text-align: center;
+}
+.queue-empty h3 {
+  margin: 0 0 6px;
+  font-size: 16px;
+}
+
+/* the search inside a playlist */
+.playlist-search {
+  max-width: 420px;
+}
+.playlist-filter-count {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---------------------------------------------------------------- context menus (menu.ts) */
+
+.ctx-menu {
+  position: fixed;
+  z-index: 60;
+  min-width: 210px;
+  max-width: min(340px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 4px;
+  background: #232329;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  box-shadow: 0 16px 24px rgba(0, 0, 0, 0.45), 0 6px 8px rgba(0, 0, 0, 0.3);
+  outline: none;
+  animation: ctx-in 0.09s ease-out;
+}
+@keyframes ctx-in {
+  from {
+    opacity: 0;
+  }
+}
+.ctx-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 4px;
+  text-align: left;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.ctx-item svg {
+  width: 16px;
+  height: 16px;
+  fill: var(--text-dim);
+  flex: none;
+}
+.ctx-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ctx-item:hover,
+.ctx-item:focus,
+.ctx-item.open {
+  background: #313139;
+  outline: none;
+}
+.ctx-item:hover svg,
+.ctx-item:focus svg,
+.ctx-item.open svg {
+  fill: var(--text);
+}
+.ctx-item.danger,
+.ctx-item.danger svg {
+  color: var(--danger);
+  fill: var(--danger);
+}
+.ctx-chevron {
+  display: inline-flex;
+  margin-right: -4px;
+}
+.ctx-chevron svg {
+  width: 18px;
+  height: 18px;
+}
+.ctx-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: rgba(255, 255, 255, 0.09);
+}
+.ctx-find {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 2px 4px;
+  padding: 0 10px;
+  min-height: 34px;
+  border-radius: 4px;
+  background: var(--bg-soft);
+}
+.ctx-find svg {
+  width: 15px;
+  height: 15px;
+  fill: var(--text-dim);
+  flex: none;
+}
+.ctx-find input {
+  flex: 1;
+  min-width: 0;
+  padding: 6px 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+  font-size: 14px;
+}
+.ctx-scroll {
+  max-height: 300px;
+  overflow-y: auto;
+}
+.ctx-none {
+  margin: 8px 10px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .ctx-menu {
+    animation: none;
+  }
+}
 
 /* ---------------------------------------------------------------- modal & toasts */
 
@@ -1271,6 +1484,10 @@ input[type="range"]::-moz-range-thumb {
 @media (hover: none) {
   .icon-btn.danger-only {
     opacity: 0.75;
+  }
+  .row-more,
+  .queue-grip {
+    opacity: 1;
   }
 }
 
@@ -2530,9 +2747,20 @@ body[data-auth="gate"] .netbar {
 .topbar,
 .tabbar,
 .np-head,
-.row-more,
 .lib-shortcuts {
   display: none;
+}
+
+/* the row's "⋯" (its context menu) comes up with the row's hover, as Spotify's does */
+.row-more {
+  width: 28px;
+  height: 28px;
+  opacity: 0;
+}
+.track-row:hover .row-more,
+.track-row.menu-open .row-more,
+.row-more:focus-visible {
+  opacity: 1;
 }
 
 /* iOS zooms the page in on a focused field under 16px; touch screens of any width get 16px */
@@ -2835,6 +3063,7 @@ body[data-auth="gate"] .netbar {
     width: 44px;
     height: 44px;
     margin-right: -8px;
+    opacity: 1;
   }
   .row-more svg {
     width: 22px;
@@ -2984,6 +3213,11 @@ body[data-auth="gate"] .netbar {
   .playlist-head .head-actions .btn {
     padding: 7px 12px;
     font-size: 13.5px;
+  }
+  /* Rename and Delete are in the "⋯" sheet: Play, Shuffle and it fit one row */
+  .playlist-head [data-action="rename-playlist"],
+  .playlist-head [data-action="delete-playlist"] {
+    display: none;
   }
 
   /* ---- the mini player, docked above the tabs */
@@ -3264,6 +3498,15 @@ body[data-auth="gate"] .netbar {
     width: 30px;
     height: 30px;
   }
+  .np-more {
+    width: 44px;
+    height: 44px;
+    color: var(--text);
+  }
+  .np-more svg {
+    width: 24px;
+    height: 24px;
+  }
   .np-label {
     text-align: center;
     font-size: 11px;
@@ -3512,9 +3755,17 @@ body[data-auth="gate"] .netbar {
     height: 48px;
     border-radius: 4px;
   }
-  .queue-row .icon-btn.tiny {
+  .queue-row .icon-btn.tiny,
+  .queue-grip {
     width: 44px;
     height: 44px;
+  }
+  .queue-grip {
+    opacity: 1;
+  }
+  .queue-grip svg {
+    width: 22px;
+    height: 22px;
   }
 
   /* ---- dialogs are bottom sheets */
@@ -4189,3 +4440,51 @@ body[data-auth="gate"] .netbar {
   }
 }
 /* ---- /discover ---- */
+
+/* ---- phone player: swipe across the song to change track (mobile.ts) ---- */
+@media (max-width: 767px) {
+  /* the browser keeps neither direction: a sideways drag changes track, an upward one opens the sheet */
+  .playerbar > .pb-left,
+  .np-expanded > .pb-left > .art,
+  .np-expanded > .pb-left > .pb-meta {
+    touch-action: none;
+  }
+  /* while a swipe runs, copies move in a box over the song and the real elements wait hidden */
+  .playerbar.swiping:not(.np-expanded) > .pb-left > *,
+  .playerbar.swiping.np-expanded > .pb-left > .art,
+  .playerbar.swiping.np-expanded > .pb-left > .pb-meta {
+    visibility: hidden;
+  }
+  .pb-stage {
+    position: absolute;
+    grid-area: auto;
+    z-index: 2;
+    pointer-events: none;
+  }
+  .pb-stage.clip {
+    overflow: hidden;
+  }
+  .pb-stage > * {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    will-change: transform;
+  }
+  .pb-stage > .pb-meta {
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+  }
+  .playerbar .pb-stage > .art {
+    height: 100%;
+    aspect-ratio: auto;
+  }
+  .np-expanded .pb-stage > .art {
+    border-radius: 8px;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55);
+    font-size: 64px;
+  }
+}

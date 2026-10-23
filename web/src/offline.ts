@@ -30,7 +30,7 @@ import { api, authHeaders, coverUrl, fetchWithTimeout, isNetworkError } from "./
 import type { PlayerState, SyncManifest, Track } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb, type AudioMeta } from "./local-db.ts";
-import { playOrderIndexOf, playOrderOf, upcomingTrackIds } from "./play-order.ts";
+import { pickAdjacent, playOrderIndexOf, playOrderOf, upcomingTrackIds } from "./play-order.ts";
 
 export interface OfflineSettings {
   /** download in the background at all (default true) */
@@ -324,8 +324,19 @@ let manifestFetchedAt = 0;
 let player: PlayerState | null = null;
 /** prepareAround() has been called: until then the queue is unknown, so nothing is marked unwanted. */
 let playerKnown = false;
-/** Current track + the next UPCOMING: the tracks that keep an object URL. */
+/** Current track + the next UPCOMING (and the one before): the tracks that keep an object URL. */
 let windowIds = new Set<number>();
+/**
+ * Tracks a press is likely to start next, outside the queue (warmTracks: the open list's first
+ * song, its shuffle pick, the row under a finger): they keep an object URL too, so the tap that
+ * starts one finds its source ready in the same task.
+ */
+let warmIds = new Set<number>();
+
+/** Whether a track's object URL is kept open (the window, or warmed for a press). */
+function keptOpen(trackId: number): boolean {
+  return windowIds.has(trackId) || warmIds.has(trackId);
+}
 let planSignature = "";
 
 function emptyPlan(): WantedPlan {
@@ -577,7 +588,7 @@ async function loadStored(): Promise<void> {
   }
   storedLoaded = true;
   // object URLs prepareAround() asked for before the list was in
-  for (const id of windowIds) if (stored.has(id) && !objectUrls.has(id)) void ensureObjectUrl(id);
+  for (const id of [...windowIds, ...warmIds]) if (stored.has(id) && !objectUrls.has(id)) void ensureObjectUrl(id);
   storedChanged();
   replan();
   void pruneCovers();
@@ -859,7 +870,7 @@ async function createObjectUrl(trackId: number): Promise<string | null> {
     const typed = blob.type === mime ? blob : new Blob([blob], { type: mime });
     const url = URL.createObjectURL(typed);
     objectUrls.set(trackId, url);
-    if (!windowIds.has(trackId)) scheduleRevoke(trackId);
+    if (!keptOpen(trackId)) scheduleRevoke(trackId);
     return url;
   } catch (err) {
     console.warn(`[mousa] could not open the stored copy of track ${trackId}:`, (err as Error).message);
@@ -877,7 +888,7 @@ function scheduleRevoke(trackId: number): void {
     trackId,
     setTimeout(() => {
       revokeTimers.delete(trackId);
-      if (windowIds.has(trackId) || currentTrackId() === trackId) return;
+      if (keptOpen(trackId) || currentTrackId() === trackId) return;
       const url = objectUrls.get(trackId);
       if (!url) return;
       objectUrls.delete(trackId);
@@ -931,9 +942,12 @@ export function prepareAround(state: PlayerState | null): void {
       next.add(id);
       storedAhead++;
     }
+    // …and the one before it that is stored: "previous" (a swipe back) swaps in this task too
+    const before = pickAdjacent(state, (item) => stored.has(item.track.id), { step: -1 });
+    if (before) next.add(before.item.track.id);
   }
   windowIds = next;
-  for (const id of objectUrls.keys()) if (!windowIds.has(id)) scheduleRevoke(id);
+  for (const id of objectUrls.keys()) if (!keptOpen(id)) scheduleRevoke(id);
   for (const id of windowIds) {
     const timer = revokeTimers.get(id);
     if (timer) clearTimeout(timer);
@@ -947,6 +961,29 @@ export function prepareAround(state: PlayerState | null): void {
   if (signature === planSignature) return;
   planSignature = signature;
   replan();
+}
+
+/**
+ * Open the stored copies of tracks a press is likely to start (at most a handful): the open
+ * list's first song and its shuffle pick when the list is shown, the row under a finger on
+ * pointerdown — a ~100 ms head start on the tap. Opening a copy reads IndexedDB, which takes a
+ * few milliseconds; a warmed one is ready, so the tap swaps the source in its own task. Each
+ * call replaces the last one's set (pass `add` to keep it); a track no longer warm or in the
+ * window is let go after the usual delay.
+ */
+export function warmTracks(ids: readonly number[], { add = false }: { add?: boolean } = {}): void {
+  const next = new Set(add ? warmIds : []);
+  for (const id of ids) if (stored.has(id) || !storedLoaded) next.add(id);
+  // a bound: a finger moving down a list must not open every copy it passes over
+  const kept = [...next].slice(-8);
+  warmIds = new Set(kept);
+  for (const id of objectUrls.keys()) if (!keptOpen(id)) scheduleRevoke(id);
+  for (const id of warmIds) {
+    const timer = revokeTimers.get(id);
+    if (timer) clearTimeout(timer);
+    revokeTimers.delete(id);
+    if (!objectUrls.has(id) && (!storedLoaded || stored.has(id))) void ensureObjectUrl(id);
+  }
 }
 
 // ---------------------------------------------------------------- downloader
@@ -1216,7 +1253,7 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
     failures.delete(track.id);
     // a replaced file: the old URL serves whoever still plays it, the window gets the new one
     if (previous && previous.version !== meta.version) dropObjectUrl(track.id, false);
-    if (windowIds.has(track.id)) void ensureObjectUrl(track.id);
+    if (keptOpen(track.id)) void ensureObjectUrl(track.id);
     storedChanged();
     void refreshEstimate();
     // not awaited: the next download need not wait on a picture (and this one's bytes can go)

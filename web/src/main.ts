@@ -1,10 +1,13 @@
 /**
  * Client bootstrap: wiring, keyboard shortcuts, live sync.
  *
- * Every command goes to the server (PUT /api/player/*) rather than mutating local
- * state, so the browser, other tabs and the car all observe the same truth. With the
- * server out of reach the same commands drive the local transport (local-player.ts),
- * which hands playback back to the server when it answers again.
+ * Every command goes to the server (PUT /api/player/*), so the browser, other tabs and the
+ * car all observe the same truth. On the device that plays, the ones that make (or stop)
+ * sound — a list started, next, previous, play, pause — also act at once, inside the press
+ * (startPlayback, stepTrack, mediaCommands): the server's answer then confirms what is
+ * already heard instead of being waited for. With the server out of reach the same commands
+ * drive the local transport (local-player.ts), which hands playback back to the server when
+ * it answers again.
  */
 import {
   api,
@@ -35,9 +38,10 @@ import {
   signUpWithEmail,
   type Account,
 } from "./account.ts";
-import { audio, type StateOrigin } from "./audio.ts";
+import { audio, isPlayable, type StateOrigin } from "./audio.ts";
+import { buildLocalQueue, isLocalSession, localStep, shuffleStart, withCurrentItem } from "./audio-policy.ts";
 import { abandonLocalMode, localPlayer, localPlayerSettled, noteApplied, playsLocally, startLocalPlayer } from "./local-player.ts";
-import { handheld, isThisDevice, renameDevice } from "./device.ts";
+import { handheld, isThisDevice, renameDevice, thisDevice } from "./device.ts";
 import {
   closeExtend,
   closeReview,
@@ -71,9 +75,11 @@ import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "
 import { reconnectLive, startLive, wakeLive } from "./live.ts";
 import { localDb } from "./local-db.ts";
 import { installMediaSession, updateMediaSession } from "./media-session.ts";
-import { manifestPlaylist, prepareAround, requestSync, startOffline } from "./offline.ts";
+import { isCached, manifestPlaylist, prepareAround, requestSync, startOffline, warmTracks } from "./offline.ts";
 import { registerServiceWorker } from "./pwa.ts";
-import { installMobile } from "./mobile.ts";
+import { installMobile, onTrackSwipe } from "./mobile.ts";
+import { installMenus } from "./menu.ts";
+import { installQueueDrag } from "./queue-drag.ts";
 import {
   bootstrap,
   compareAlbumOrder,
@@ -118,8 +124,16 @@ onServerTokenRejected(() => renderTokenModal("rejected"));
 // ---------------------------------------------------------------- rendering
 
 subscribe(render);
-// the phone layout: tab bar, top bar, Now Playing sheet, track action sheets
+// the phone layout: tab bar, top bar, Now Playing sheet, long presses
 installMobile();
+// right-click (and "⋯") menus on songs, playlists and search results; action sheets on a phone
+installMenus();
+// a swipe across the playing song: the next / previous buttons' path, inside the touch (iOS);
+// back is always the previous song, never a restart — that song is what slid into view
+onTrackSwipe((step) => {
+  audio.prime();
+  stepTrack(step, { skip: true });
+});
 
 /** Entering the Import view reads the jobs at once; leaving it lets the poll slow down. */
 let shownView = getState().view;
@@ -164,11 +178,13 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
   }
   if (origin === "server" && audio.isStale(state)) return;
   setState(state.devices ? { player: state, devices: state.devices } : { player: state });
-  rememberPlayer(state);
+  // the engine first: a new track's source is swapped before anything else here costs time
+  // (the snapshot below copies the whole queue, which takes a phone a while for a long one)
   audio.sync(state);
   noteApplied(origin);
   // the engine moved on by itself meanwhile (this track is not on the device) and applied that
   if (getState().player !== state) return;
+  rememberPlayer(state);
   prepareAround(state);
   updateMediaSession(state, audio.position(state));
   if (origin !== "server") return;
@@ -181,6 +197,23 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
   const previousTrackId = serverTrackId === undefined ? (held?.track?.id ?? null) : serverTrackId;
   serverTrackId = trackId;
   if (trackId !== null && trackId !== previousTrackId && isReachable()) void guard("recent", refreshRecent);
+}
+
+/** How a player call goes about it (playerCall). */
+interface CallOptions {
+  /** a command that means the same the second time (play, pause): sent again when its answer got lost */
+  idempotent?: boolean;
+  /**
+   * The request, already on its way: sent inside the tap, before this device acted on it
+   * (audio.playNow / resumeHere / pauseHere), so the command and the music start together.
+   */
+  sent?: Promise<PlayerState>;
+  /**
+   * This device acted on the command already, and it failed: refused by the server (`lost`
+   * false), or lost on the way with the server reachable (`lost` true). Undo what is needed —
+   * the server's state is then fetched and followed, unless this answers "handled".
+   */
+  onFailed?: (lost: boolean) => "handled" | void;
 }
 
 /**
@@ -197,17 +230,23 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
 async function playerCall(
   server: () => Promise<PlayerState>,
   offline: () => void,
-  { idempotent = false }: { idempotent?: boolean } = {},
+  { idempotent = false, sent, onFailed }: CallOptions = {},
 ): Promise<boolean> {
-  if (playsLocally() && !(await backOnline())) {
+  if (!sent && playsLocally() && !(await backOnline())) {
     offline();
     return false;
   }
   try {
-    applyPlayer(await server());
+    applyPlayer(await (sent ?? server()));
     return true;
   } catch (err) {
-    if (!isNetworkError(err)) throw err;
+    if (!isNetworkError(err)) {
+      if (onFailed) {
+        onFailed(false);
+        void catchUpPlayer();
+      }
+      throw err;
+    }
     if (!(await probeNow()) && playsLocally()) {
       offline();
       return false;
@@ -219,9 +258,16 @@ async function playerCall(
         applyPlayer(await server());
         return true;
       } catch (again) {
-        if (!isNetworkError(again)) throw again;
+        if (!isNetworkError(again)) {
+          if (onFailed) {
+            onFailed(false);
+            void catchUpPlayer();
+          }
+          throw again;
+        }
       }
     }
+    if (onFailed?.(true) === "handled") return false;
     await catchUpPlayer();
     return false;
   }
@@ -297,6 +343,9 @@ function catchUpPlayer(): Promise<void> {
  */
 function applyClock(frame: ClockFrame): void {
   const held = getState().player;
+  // sent before a press here that the server has not answered yet (a song started at once, a
+  // pause): the past, not a missed frame — the answer is on its way
+  if (held && frame.updatedAt <= held.updatedAt && audio.isStale({ ...frame, track: frame.trackId === null ? null : { id: frame.trackId } })) return;
   if (held && held.updatedAt === frame.updatedAt && (held.track?.id ?? null) === frame.trackId) {
     applyPlayer({
       ...held,
@@ -352,23 +401,45 @@ function startProgressLoop(): void {
 /**
  * The player bar's height changes with the layout (a second row on phones, the iOS home
  * indicator inset), and the page, the queue drawer and the toasts sit above it.
+ *
+ * Sizes come from ResizeObservers, which report them after layout — reading offsetHeight from
+ * a MutationObserver instead forced a layout of the whole page on every change to the bar,
+ * and the clock under the seek bar changes every frame: with a long playlist on screen that
+ * was most of a phone's main thread, and a tap's audio waited behind it.
  */
 function trackPlayerBarHeight(): void {
   const bar = document.getElementById("playerbar");
   if (!bar) return;
   // the "Playing on" bar sits on top of the player bar on wide screens (inside it on a phone):
-  // the page ends above it too. It comes and goes by its class, which resizes nothing observed.
+  // the page ends above it too. It comes and goes by a class (display: none), which resizes it
+  // — so it is observed itself, as the bar is.
   const apply = () => {
     const strip = bar.querySelector<HTMLElement>(".connect-bar");
     const above = strip && getComputedStyle(strip).position === "absolute" ? strip.offsetHeight : 0;
     document.documentElement.style.setProperty("--pb-h", `${bar.offsetHeight + above}px`);
   };
   apply();
-  if (typeof ResizeObserver === "function") new ResizeObserver(apply).observe(bar);
-  if (typeof MutationObserver === "function") {
-    new MutationObserver(apply).observe(bar, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"] });
-  }
   window.addEventListener("resize", apply);
+  if (typeof ResizeObserver !== "function") return;
+  // inside the observer's callback layout is fresh: these reads cost nothing
+  const sizes = new ResizeObserver(apply);
+  sizes.observe(bar);
+  let strip: Element | null = null;
+  const followStrip = () => {
+    const current = bar.querySelector(".connect-bar");
+    if (current === strip) return;
+    if (strip) sizes.unobserve(strip);
+    strip = current;
+    if (strip) sizes.observe(strip);
+  };
+  followStrip();
+  // the strip is part of the bar's markup: only a redrawn bar brings a new one (text changes,
+  // like the clock's, add no elements and are passed over without a look)
+  if (typeof MutationObserver === "function") {
+    new MutationObserver((records) => {
+      if (records.some((record) => [...record.addedNodes].some((node) => node.nodeType === Node.ELEMENT_NODE))) followStrip();
+    }).observe(bar, { subtree: true, childList: true });
+  }
 }
 
 // ---------------------------------------------------------------- new versions
@@ -459,11 +530,6 @@ function findTrack(id: number): Track | undefined {
 const MISSING_MESSAGE = "That file is missing right now — it stays listed and plays again once it is back";
 const READ_ONLY_MESSAGE = "That track belongs to the external library — it can be played here, not deleted";
 
-/** Missing files cannot play, so they never go into a queue. */
-function playableIds(tracks: Track[]): number[] {
-  return tracks.filter((t) => !t.missing).map((t) => t.id);
-}
-
 /** The list the current view shows, as the queue a row click should start. */
 function viewQueue(): { tracks: Track[]; context: string } {
   const state = getState();
@@ -475,25 +541,228 @@ function viewQueue(): { tracks: Track[]; context: string } {
   return { tracks: state.library, context: "library" };
 }
 
+// ---------------------------------------------------------------- starting playback
+
+/**
+ * What a press starts: a list, where in it, how. Every way of starting music goes through
+ * startPlayback with one — a row, a card, a playlist's Play and Shuffle, an artist, Discover,
+ * a jump in the queue.
+ */
+interface StartRequest {
+  /** the list, in list order, missing files left out (playableTracks) */
+  tracks: Track[];
+  /** where in `tracks` to start; null: the top — or, shuffling, a random song (takeShuffleStart) */
+  startIndex: number | null;
+  context: string | null;
+  /** set the shuffle mode in the same call (the Shuffle button turns it on) */
+  shuffle?: boolean;
+  /** the tracks are already in play order (the queue drawer's jump): shuffle leaves them so */
+  keepOrder?: boolean;
+  /** with the server out of reach: what the local transport does instead */
+  offline: () => void;
+}
+
+/** Missing files cannot play, so they never go into a queue. */
+function playableTracks(tracks: readonly Track[]): Track[] {
+  return tracks.filter((t) => !t.missing);
+}
+
+/**
+ * The random song a shuffled start of this list begins with, picked ahead of the press (a
+ * view shown, a finger down — see warmStarts) so its copy can be opened by then; picked now
+ * if not. Used once: the next press shuffles again.
+ */
+let shufflePicks = new Map<string, number>();
+
+function listKey(tracks: readonly Track[], context: string | null): string {
+  return `${context ?? ""}|${tracks.length}|${tracks[0]?.id ?? ""}|${tracks.at(-1)?.id ?? ""}`;
+}
+
+function peekShuffleStart(tracks: readonly Track[], context: string | null): number {
+  const key = listKey(tracks, context);
+  const known = shufflePicks.get(key);
+  if (known !== undefined && known < tracks.length) return known;
+  // a song this device holds starts with no network at all: any song will do for a shuffle
+  const pick = shuffleStart(tracks, (track) => isCached(track.id), Math.random);
+  // one list's pick at a time is all a press can use (the open view's)
+  shufflePicks = new Map([[key, pick]]);
+  return pick;
+}
+
+function takeShuffleStart(tracks: readonly Track[], context: string | null): number {
+  const pick = peekShuffleStart(tracks, context);
+  shufflePicks.delete(listKey(tracks, context));
+  return pick;
+}
+
+/**
+ * Start a list — the one way every "play this" starts music. Inside the tap, before anything
+ * waits on the network:
+ *
+ * 1. The command goes out (PUT /play: the ids, where to start, the shuffle mode — one call).
+ *    The start is decided here, a shuffled one too, so the server starts the same song.
+ * 2. If this device is the one that will play (audio.wouldPlayHere — claimFor's rule), the
+ *    song starts here at once (audio.playNow): from the device's copy when it has one, else
+ *    the stream. The state built here shows in the player bar and on the lock screen in the
+ *    same frame, and the server's answer (naming the same song) changes nothing that is heard.
+ *    If another device plays, this one is a remote control and stays silent until the answer,
+ *    as before.
+ *
+ * What used to stand between the tap and the music: the playlist fetched again, a separate PUT
+ * /shuffle, then PUT /play, and its answer — the whole queue, a megabyte for a long playlist —
+ * before the audio element was even given a source.
+ *
+ * The song a list starts on is always one that can play: missing files are left out of the
+ * list, and one whose file turns out to be gone is skipped once the server has answered (the
+ * engine waits for that answer, then moves on — see audio.ts advanceLocally). With the server
+ * out of reach the local transport plays what the device holds, and says so if that is nothing.
+ */
+async function startPlayback(request: StartRequest): Promise<boolean> {
+  const { tracks, context, keepOrder = false } = request;
+  if (tracks.length === 0) {
+    toast("Nothing to play", "error");
+    return false;
+  }
+  const held = getState().player;
+  const shuffle = request.shuffle ?? held?.shuffle ?? false;
+  const startIndex = Math.max(
+    0,
+    Math.min(tracks.length - 1, request.startIndex ?? (shuffle && !keepOrder ? takeShuffleStart(tracks, context) : 0)),
+  );
+  const payload = {
+    trackIds: tracks.map((track) => track.id),
+    context,
+    startIndex,
+    ...(request.shuffle !== undefined ? { shuffle: request.shuffle } : {}),
+    ...(keepOrder ? { keepOrder: true } : {}),
+  };
+  const send = () => api.play(payload);
+  // offline (or a remote control): as before — the local transport, or the server's answer
+  if (playsLocally() || !audio.wouldPlayHere(held)) return playerCall(send, request.offline);
+  // on the wire first, then the audio: both start in this task
+  const sent = send();
+  const next = buildLocalQueue({
+    base: held,
+    tracks,
+    startTrackId: null,
+    startIndex,
+    context,
+    shuffle,
+    keepOrder,
+    sessionId: `local-${Math.random().toString(36).slice(2, 10)}`,
+    now: Date.now(),
+    random: Math.random,
+  });
+  if (!next) return playerCall(send, request.offline, { idempotent: true, sent });
+  audio.playNow({ ...next, activeDevice: { id: thisDevice.id, name: thisDevice.name }, devices: held?.devices }, { start: true });
+  // refused, or never got there: the music started here is the server's to decide again
+  return playerCall(send, request.offline, { idempotent: true, sent, onFailed: () => audio.dropPending() });
+}
+
+/**
+ * Next / previous — the player bar, the arrow keys, the lock screen and CarPlay, a swipe on the
+ * phone's mini player. On the device that plays, the song it lands on is known here (the queue
+ * and its play order are: localStep, pickAdjacent) and starts inside the press, with the
+ * command on its way alongside; the server's answer naming it changes nothing that is heard. A
+ * press on top of one not answered yet chains (audio.playNow). On a remote control, and where
+ * the queue is not the server's yet (a list just started here), it is the server's call, as
+ * before — and offline the local transport's.
+ *
+ * `skip` (a swipe back): the previous song even well into this one. Without it, previous
+ * restarts a song more than a few seconds in — decided here, by what is heard, and sent as
+ * exactly that (a seek to 0, or PUT /previous with skip): the server's own rule reads its
+ * clock, which runs a little ahead of the audio, and the two could choose differently.
+ */
+function stepTrack(direction: 1 | -1, { skip = false }: { skip?: boolean } = {}): void {
+  const label = direction === 1 ? "next" : "previous";
+  const offline = direction === 1 ? () => localPlayer.next() : () => localPlayer.previous(skip);
+  const plain = direction === 1 ? () => api.next() : () => api.previous(skip);
+  const held = getState().player;
+  if (playsLocally() || !held?.track || !audio.isActiveHere(held) || audio.hasPendingStart || isLocalSession(held.sessionId)) {
+    void guard(label, () => playerCall(plain, offline));
+    return;
+  }
+  const target = localStep(held, direction, audio.position(held), isPlayable, { skip });
+  if (target.kind === "restart") {
+    mediaCommands.seekTo(0);
+    return;
+  }
+  if (target.kind === "none") {
+    // the end of the queue (repeat off): what the server does there (hold at the end) is its call
+    void guard(label, () => playerCall(plain, offline));
+    return;
+  }
+  // exactly the song this device went to: previous with skip never restarts instead
+  const exact = direction === 1 ? () => api.next() : () => api.previous(true);
+  const sent = exact();
+  audio.playNow(withCurrentItem(held, target.item, target.orderIndex, Date.now(), true));
+  void guard(label, () =>
+    playerCall(exact, offline, {
+      sent,
+      onFailed: (lost) => {
+        // lost on the way: the server is asked where it is, and told where this device went
+        if (lost) {
+          audio.recheckPending();
+          return "handled";
+        }
+        // refused: back to what the server holds
+        audio.dropPending();
+      },
+    }),
+  );
+}
+
+/**
+ * Get ahead of the press: the songs the open list's buttons would start (its first, and the
+ * random one Shuffle would — picked now), and with them their stored copies opened, so the tap
+ * swaps the source in its own task. Runs when a list is shown; a finger coming down on a row or
+ * a button adds that song (pointerdown, ~100 ms before the click).
+ */
+function warmStarts(): void {
+  const { tracks, context } = viewQueue();
+  const playable = playableTracks(tracks);
+  if (playable.length === 0) return;
+  const first = playable[0] as Track;
+  const pick = playable[peekShuffleStart(playable, context)] as Track;
+  warmTracks([first.id, pick.id]);
+}
+
+/** A row: the list its view shows, from that song (a song the list does not hold plays alone). */
 async function playFromRow(trackId: number): Promise<void> {
-  if (findTrack(trackId)?.missing) {
+  const track = findTrack(trackId);
+  if (track?.missing) {
     toast(MISSING_MESSAGE, "error");
     return;
   }
   const { tracks, context } = viewQueue();
-  const ids = playableIds(tracks);
-  const index = ids.indexOf(trackId);
+  const playable = playableTracks(tracks);
+  const index = playable.findIndex((t) => t.id === trackId);
   // offline: a queue of what this device holds from the same list (local-player.ts)
   const offline = () => {
-    const track = findTrack(trackId);
     if (index === -1) localPlayer.playTracks(track ? [track] : [], trackId, null);
     else localPlayer.playTracks(tracks, trackId, context);
   };
   if (index === -1) {
+    await playOne(trackId);
+    return;
+  }
+  await startPlayback({ tracks: playable, startIndex: index, context, offline });
+}
+
+/** One song on its own (a card, a Discover pick). */
+async function playOne(trackId: number): Promise<void> {
+  const track = findTrack(trackId);
+  if (track?.missing) {
+    toast(MISSING_MESSAGE, "error");
+    return;
+  }
+  const offline = () => localPlayer.playTracks(track ? [track] : [], trackId, null);
+  // a song this device has not seen listed anywhere: the server knows it
+  if (!track) {
     await playerCall(() => api.play({ trackId }), offline);
     return;
   }
-  await playerCall(() => api.play({ trackIds: ids, context, startIndex: index }), offline);
+  await startPlayback({ tracks: [track], startIndex: 0, context: null, offline });
 }
 
 /** A playlist's tracks without the server: the open one, else as the offline manifest last saw it. */
@@ -520,26 +789,40 @@ const mediaCommands = {
   /**
    * Play — the play button, space, the lock screen. Always "play", never "toggle": a remote
    * control that has not heard the latest state yet (just woken up) must not pause the device
-   * that plays instead. Which device plays is the server's call (it resumes on the active one).
+   * that plays instead. Which device plays is the server's call (it resumes on the active one)
+   * — and when that will be this device, the music goes on at once, inside the press
+   * (audio.resumeHere), and the server's answer confirms it.
    */
   play: () => {
     audio.prime();
     // the element may claim to play while a request hangs: load it again, inside the gesture
     audio.kick();
-    void guard("play", () => playerCall(() => api.play(), localPlayer.play, { idempotent: true }));
+    // on the wire first; then, where this device plays, the music (its state is written to the
+    // offline snapshot on the way, which takes a phone a moment with a long queue)
+    const sent = playsLocally() ? undefined : api.play();
+    const resumed = sent !== undefined && audio.resumeHere();
+    void guard("play", () =>
+      playerCall(() => api.play(), localPlayer.play, { idempotent: true, sent, onFailed: resumed ? () => audio.dropPending() : undefined }),
+    );
   },
   pause: () => {
-    // stop the sound at once — that is what the button promised — then tell the server
-    audio.pauseElement();
+    // where this device's audio is, if it plays: the server pauses there, not on its clock
     const heard = audio.heardPositionIfPlayer();
-    void guard("pause", () => playerCall(() => api.pause(heard), localPlayer.pause, { idempotent: true })).then((done) => {
+    // stop the sound at once — that is what the button promised — then tell the server, and
+    // show it paused (the play button then means play, however soon it is pressed again)
+    audio.pauseElement();
+    const sent = playsLocally() ? undefined : api.pause(heard);
+    if (sent) audio.pauseHere();
+    void guard("pause", () =>
+      playerCall(() => api.pause(heard), localPlayer.pause, { idempotent: true, sent, onFailed: sent ? () => audio.dropPending() : undefined }),
+    ).then((done) => {
       // refused by the server (offline it pauses locally instead): back to what it holds
       if (done === null) audio.sync(getState().player);
     });
   },
   stop: () => mediaCommands.pause(),
-  next: () => command("next", () => api.next(), localPlayer.next),
-  previous: () => command("previous", () => api.previous(), localPlayer.previous),
+  next: () => stepTrack(1),
+  previous: () => stepTrack(-1),
   seekTo: (positionMs: number) => {
     const player = getState().player;
     if (!player?.track) return;
@@ -558,26 +841,21 @@ installMediaSession(mediaCommands);
 // The Discover page plays and searches through the same paths as every other view.
 initDiscover({
   playTracks: async (tracks, startId, context) => {
-    const ids = playableIds(tracks);
-    if (ids.length === 0) {
-      toast("Nothing to play", "error");
-      return;
-    }
-    const startIndex = startId === null ? 0 : Math.max(0, ids.indexOf(startId));
-    await playerCall(
-      () => api.play({ trackIds: ids, context, startIndex }),
-      () => localPlayer.playTracks(tracks, startId, context),
-    );
+    const playable = playableTracks(tracks);
+    const startIndex = startId === null ? null : Math.max(0, playable.findIndex((track) => track.id === startId));
+    await startPlayback({ tracks: playable, startIndex, context, offline: () => localPlayer.playTracks(tracks, startId, context) });
   },
   playIds: async (ids, context) => {
+    // a YouTube list's songs that are in the library: as a list when this device knows them all
+    const tracks = ids.map((id) => findTrack(id));
+    if (tracks.length > 0 && tracks.every((track): track is Track => track !== undefined)) {
+      await startPlayback({ tracks: playableTracks(tracks), startIndex: null, context, offline: localPlayer.needsServer });
+      return;
+    }
     await playerCall(() => api.play({ trackIds: ids, context }), localPlayer.needsServer);
   },
   playTrack: async (trackId) => {
-    const track = findTrack(trackId);
-    await playerCall(
-      () => api.play({ trackId }),
-      () => localPlayer.playTracks(track ? [track] : [], trackId, null),
-    );
+    await playOne(trackId);
   },
   search: async (query) => {
     setState({ view: "search", searchQuery: query, searchSuggestions: [], searchResults: [] });
@@ -591,6 +869,9 @@ initDiscover({
 const ACTION_LABELS: Record<string, string> = {
   "queue-next": "Play next",
   "queue-add": "Add to queue",
+  "queue-next-playlist": "Play next",
+  "queue-add-playlist": "Add to queue",
+  "clear-queue": "Clear queue",
   "delete-track": "Delete",
 };
 
@@ -648,17 +929,7 @@ document.addEventListener("click", (event) => {
       break;
 
     case "play-track":
-      stopAnd(async () => {
-        const track = findTrack(id as number);
-        if (track?.missing) {
-          toast(MISSING_MESSAGE, "error");
-          return;
-        }
-        await playerCall(
-          () => api.play({ trackId: id as number }),
-          () => localPlayer.playTracks(track ? [track] : [], id as number, null),
-        );
-      });
+      stopAnd(() => playOne(id as number));
       break;
 
     case "play-from-row":
@@ -676,9 +947,7 @@ document.addEventListener("click", (event) => {
           return;
         }
         if (tracks.length === 0) tracks = (await api.tracks({ q: artist, limit: 1000 })).tracks.filter((t) => t.artist === artist);
-        const ids = playableIds(tracks);
-        if (ids.length === 0) return;
-        await playerCall(() => api.play({ trackIds: ids, context: `artist:${artist}` }), offline);
+        await startPlayback({ tracks: playableTracks(tracks), startIndex: null, context: `artist:${artist}`, offline });
       });
       break;
     }
@@ -688,13 +957,11 @@ document.addEventListener("click", (event) => {
       const source = target.dataset.source;
       const shouldShuffle = action === "shuffle-play";
       stopAnd(async () => {
-        let ids: number[] = [];
-        let context = "library";
         const fromPlaylist = source === "playlist" && id !== undefined;
         // Home's "Play all" is the whole library; the Library view's is what it shows
         const state = getState();
         const listed = state.view === "home" ? state.home.tracks : state.library;
-        if (fromPlaylist) context = `playlist:${id}`;
+        const context = fromPlaylist ? `playlist:${id}` : "library";
         // offline: the stored tracks of the same list, shuffled on the device if asked
         const offline = () =>
           localPlayer.playTracks(
@@ -703,28 +970,35 @@ document.addEventListener("click", (event) => {
             context,
             shouldShuffle || (getState().player?.shuffle ?? false),
           );
-        if (playsLocally()) {
-          offline();
-          return;
+        // the open playlist's tracks are on screen already: no round trip to fetch them again
+        // (the button is on its page); any other playlist is asked for
+        const shown = state.currentPlaylist;
+        const open = shown && shown.playlist.id === id ? shown.tracks : null;
+        let tracks = fromPlaylist ? open : listed;
+        if (tracks === null) {
+          if (playsLocally()) {
+            offline();
+            return;
+          }
+          tracks = (await api.playlist(id as number)).tracks;
         }
-        if (fromPlaylist) {
-          const data = await api.playlist(id as number);
-          ids = playableIds(data.tracks);
-        } else {
-          ids = playableIds(listed);
-        }
-        if (ids.length === 0) {
-          toast("Nothing to play", "error");
-          return;
-        }
-        if (shouldShuffle && getState().player?.shuffle !== true) await api.shuffle(true);
-        await playerCall(() => api.play({ trackIds: ids, context }), offline);
+        // with shuffle on (or turned on here) the start is a random song, picked here — ahead
+        // of the press (warmStarts) — so it can start at once; otherwise the first song
+        await startPlayback({
+          tracks: playableTracks(tracks),
+          startIndex: null,
+          context,
+          ...(shouldShuffle ? { shuffle: true } : {}),
+          offline,
+        });
       });
       break;
     }
 
     case "queue-next":
-      stopAnd(() => playerCall(() => api.queueAdd(id as number, true), localPlayer.needsServer));
+      stopAnd(async () => {
+        if (await playerCall(() => api.queueAdd(id as number, true), localPlayer.needsServer)) toast("Plays next", "ok");
+      });
       break;
 
     case "queue-add":
@@ -734,6 +1008,31 @@ document.addEventListener("click", (event) => {
         }
       });
       break;
+
+    // a whole playlist into the queue (its context menu): the songs that can play, in its order
+    case "queue-next-playlist":
+    case "queue-add-playlist": {
+      const next = action === "queue-next-playlist";
+      stopAnd(async () => {
+        const open = getState().currentPlaylist;
+        const listed =
+          open && open.playlist.id === id
+            ? open.tracks
+            : isReachable()
+              ? (await api.playlist(id as number)).tracks
+              : storedPlaylistTracks(id as number);
+        const ids = playableTracks(listed).map((track) => track.id);
+        if (ids.length === 0) {
+          toast("Nothing in that playlist can play right now", "error");
+          return;
+        }
+        if (await playerCall(() => api.queueAdd(ids, next), localPlayer.needsServer)) {
+          const songs = `${ids.length} song${ids.length === 1 ? "" : "s"}`;
+          toast(next ? `${songs} play next` : `Added ${songs} to the queue`, "ok");
+        }
+      });
+      break;
+    }
 
     case "pick-suggestion": {
       const value = target.dataset.value ?? "";
@@ -878,10 +1177,14 @@ document.addEventListener("click", (event) => {
       break;
     }
     case "next":
-      stopAnd(() => playerCall(() => api.next(), localPlayer.next));
+      event.stopPropagation();
+      event.preventDefault();
+      stepTrack(1);
       break;
     case "previous":
-      stopAnd(() => playerCall(() => api.previous(), localPlayer.previous));
+      event.stopPropagation();
+      event.preventDefault();
+      stepTrack(-1);
       break;
     case "toggle-shuffle":
       stopAnd(() =>
@@ -904,7 +1207,8 @@ document.addEventListener("click", (event) => {
       setState({ queueOpen: !getState().queueOpen });
       break;
     case "clear-queue":
-      stopAnd(() => playerCall(() => api.queueClear(), localPlayer.needsServer));
+      // everything but the song that plays (which plays on); stopped, everything
+      stopAnd(() => playerCall(() => api.queueClear(true), localPlayer.needsServer));
       break;
     case "jump-queue": {
       const index = Number(target.dataset.index);
@@ -921,10 +1225,17 @@ document.addEventListener("click", (event) => {
           toast(MISSING_MESSAGE, "error");
           return;
         }
-        // rebuild the queue from this point so the skipped tracks are not replayed (offline:
-        // only move to it — rebuilding the queue needs the server)
-        const rest = ordered.slice(from).filter((item) => !item.track.missing).map((item) => item.track.id);
-        await playerCall(() => api.play({ trackIds: rest, context: player.context ?? null }), () => localPlayer.jumpTo(index));
+        // rebuild the queue from this point so the skipped tracks are not replayed, in the order
+        // they were coming in (keepOrder: shuffle on, the server must not deal them again) —
+        // offline: only move to it, rebuilding the queue needs the server
+        const rest = ordered.slice(from).filter((item) => !item.track.missing).map((item) => item.track);
+        await startPlayback({
+          tracks: rest,
+          startIndex: 0,
+          context: player.context ?? null,
+          keepOrder: true,
+          offline: () => localPlayer.jumpTo(index),
+        });
       });
       break;
     }
@@ -932,9 +1243,11 @@ document.addEventListener("click", (event) => {
       stopAnd(() => playerCall(() => api.queueRemove(Number(target.dataset.index)), localPlayer.needsServer));
       break;
 
+    // from the playlist's page or its context menu (any playlist)
     case "rename-playlist":
       stopAnd(async () => {
-        const current = getState().currentPlaylist?.playlist;
+        const state = getState();
+        const current = state.playlists.find((p) => p.id === id) ?? (state.currentPlaylist?.playlist.id === id ? state.currentPlaylist?.playlist : undefined);
         if (!current) return;
         const name = window.prompt("Playlist name", current.name);
         if (!name) return;
@@ -948,7 +1261,9 @@ document.addEventListener("click", (event) => {
         if (!window.confirm("Delete this playlist? The downloaded files stay in your library.")) return;
         await api.deletePlaylist(id as number);
         await refreshPlaylists();
-        setState({ view: "home", currentPlaylist: null });
+        // the open playlist went: Home instead (another one, deleted from a menu, leaves the view be)
+        const state = getState();
+        if (state.view === "playlist" && state.currentPlaylist?.playlist.id === id) setState({ view: "home", currentPlaylist: null });
       });
       break;
 
@@ -1092,6 +1407,11 @@ document.addEventListener("click", (event) => {
 
     case "create-playlist-prompt":
       renderNewPlaylistModal();
+      break;
+
+    // a context menu's "Add to playlist › New playlist": a new one with the song in it
+    case "new-playlist-with":
+      renderNewPlaylistModal((target.dataset.tracks ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0));
       break;
 
     case "create-playlist":
@@ -1247,6 +1567,33 @@ document.addEventListener("click", (event) => {
   }
 });
 
+// A finger (or the mouse) coming down on something that plays a song: its stored copy is
+// opened now, ~100 ms before the click, so the tap swaps the source in its own task. The
+// buttons of the open list were got ready when it was shown (warmStarts).
+document.addEventListener(
+  "pointerdown",
+  (event) => {
+    const target = (event.target as HTMLElement | null)?.closest?.("[data-action]") as HTMLElement | null;
+    if (!target) return;
+    const action = target.dataset.action;
+    const trackId =
+      action === "play-from-row" || action === "play-track" || action === "dsc-play"
+        ? Number(target.dataset.id)
+        : action === "jump-queue"
+          ? Number(target.dataset.track)
+          : NaN;
+    if (Number.isFinite(trackId)) warmTracks([trackId], { add: true });
+  },
+  { capture: true, passive: true },
+);
+
+// a list shown (a playlist opened, Home or the Library refreshed, a song downloaded): get its
+// Play and Shuffle buttons' songs ready
+subscribe((state, changed) => {
+  if (!["playlist", "home", "library"].includes(state.view) || document.body.dataset.auth !== "app") return;
+  if ((["view", "currentPlaylist", "home", "library", "offlineRev"] as const).some((key) => changed.has(key))) warmStarts();
+});
+
 // Clicking the dimmed area around a modal (but not the card itself) dismisses it.
 document.getElementById("modal")?.addEventListener("click", (event) => {
   if (event.target === event.currentTarget) closeModal();
@@ -1307,6 +1654,14 @@ document.addEventListener("input", (event) => {
     window.clearTimeout(filterTimer);
     filterTimer = window.setTimeout(() => void guard("filter", refreshLibrary), 300);
   }
+  if (target.id === "playlist-filter") setState({ playlistFilter: (target as HTMLInputElement).value });
+  if (target.id === "queue-add-input") {
+    const query = (target as HTMLInputElement).value;
+    const held = getState().queueSearch;
+    setState({ queueSearch: { query, results: query.trim() ? held.results : [], loading: held.loading } });
+    window.clearTimeout(queueSearchTimer);
+    if (query.trim()) queueSearchTimer = window.setTimeout(() => void runQueueSearch(query), 250);
+  }
   if (target.id === "search-input") {
     const value = (target as HTMLInputElement).value;
     setState({ searchQuery: value });
@@ -1349,6 +1704,28 @@ document.addEventListener("input", (event) => {
 let searchTimer = 0;
 let filterTimer = 0;
 let suggestTimer = 0;
+let queueSearchTimer = 0;
+let queueSearchSeq = 0;
+
+/**
+ * The queue drawer's "Add songs" field: the library's songs that match what is typed. Only the
+ * newest search writes its answer, and only while its words are still the ones in the field.
+ */
+async function runQueueSearch(query: string): Promise<void> {
+  if (!isReachable()) return;
+  const seq = ++queueSearchSeq;
+  const held = () => getState().queueSearch;
+  setState({ queueSearch: { ...held(), loading: true } });
+  try {
+    const { tracks } = await api.tracks({ q: query.trim(), limit: 12 });
+    if (seq === queueSearchSeq && held().query.trim() === query.trim()) setState({ queueSearch: { ...held(), results: tracks } });
+  } catch (err) {
+    // offline: the drawer says adding needs the server
+    if (!isNetworkError(err)) toast(`Search failed: ${(err as Error).message}`, "error");
+  } finally {
+    if (seq === queueSearchSeq) setState({ queueSearch: { ...held(), loading: false } });
+  }
+}
 
 async function runSearch(query: string): Promise<void> {
   setState({ searchLoading: true });
@@ -1434,6 +1811,13 @@ document.addEventListener("keydown", (event) => {
 
   // Escape first: it has to close a dialog even while one of its fields has focus
   if (event.key === "Escape") {
+    // the playlist's search, the queue's "Add songs": emptied first, a second Escape closes
+    if (target instanceof HTMLInputElement && (target.id === "playlist-filter" || target.id === "queue-add-input") && target.value) {
+      event.preventDefault();
+      target.value = "";
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+      return;
+    }
     closeModal();
     if (getState().queueOpen) setState({ queueOpen: false });
     if (getState().searchSuggestions.length > 0) setState({ searchSuggestions: [] });
@@ -1497,12 +1881,12 @@ document.addEventListener("keydown", (event) => {
     case "ArrowRight":
       event.preventDefault();
       audio.prime();
-      command("next", () => api.next(), localPlayer.next);
+      stepTrack(1);
       break;
     case "ArrowLeft":
       event.preventDefault();
       audio.prime();
-      command("previous", () => api.previous(), localPlayer.previous);
+      stepTrack(-1);
       break;
     case "ArrowUp":
     case "ArrowDown": {
@@ -1614,6 +1998,9 @@ document.addEventListener("drop", (event) => {
     await openPlaylist(playlistId);
   });
 });
+
+// the queue drawer's upcoming songs: dragged to another place among themselves
+installQueueDrag((index, before, trackId) => guard("Move", () => playerCall(() => api.queueMove(index, before, trackId), localPlayer.needsServer)));
 
 // ---------------------------------------------------------------- boot
 

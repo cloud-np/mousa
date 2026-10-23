@@ -29,7 +29,7 @@ import { startDownloader } from "./downloads.ts";
 import { startImportWorker } from "./imports.ts";
 import { startTicker } from "./player.ts";
 import { ytDlpVersion } from "./ytdlp.ts";
-import { log } from "./util.ts";
+import { gzipJson, log } from "./util.ts";
 
 const INDEX_HTML = join(WEB_DIR, "index.html");
 const ENTRY_TS = join(WEB_DIR, "src", "main.ts");
@@ -200,7 +200,8 @@ const server = Bun.serve({
     }
 
     if (url.pathname.startsWith("/api/")) {
-      return handleApi(req, url);
+      // a long queue's state is a megabyte of JSON: gzipped when the client takes it (util.ts)
+      return gzipJson(req, await handleApi(req, url));
     }
 
     if (req.method !== "GET" && req.method !== "HEAD") {

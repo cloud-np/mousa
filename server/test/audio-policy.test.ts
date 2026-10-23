@@ -16,6 +16,7 @@ import {
   driftAction,
   errorAction,
   FRESH_START_MS,
+  IDLE_TAKEOVER_MS,
   isFreshStart,
   isLocalSession,
   isMuted,
@@ -25,9 +26,11 @@ import {
   metadataSeekTarget,
   OWN_REPORT_ECHO_MS,
   playbackMoved,
+  predictPlaysHere,
   reconcilePlan,
   settingsToPush,
   shuffledOrder,
+  shuffleStart,
   stallAction,
   withCurrentItem,
   withPosition,
@@ -462,6 +465,11 @@ describe("localStep", () => {
     expect(localStep(player(4, 0), -1, 1000, playable).kind).toBe("restart");
   });
 
+  test("a swipe back (skip) goes to the previous song however far in, and restarts only the first", () => {
+    expect(localStep(player(4, 2), -1, 10_000, playable, { skip: true })).toMatchObject({ kind: "item", orderIndex: 0 });
+    expect(localStep(player(4, 0), -1, 10_000, playable, { skip: true }).kind).toBe("restart");
+  });
+
   test("next follows the shuffle order", () => {
     const state = player(4, 0, { shuffle: true, playOrder: [0, 3, 2, 1], playOrderIndex: 0 });
     // order after item 0: 3 (track 4, not stored), 2 (track 3, stored)
@@ -515,6 +523,29 @@ describe("buildLocalQueue", () => {
     expect(state?.playOrderIndex).toBe(0);
     expect([...(state?.playOrder ?? [])].sort()).toEqual([0, 1, 2, 3]);
     expect(state?.updatedAt).toBe(0);
+  });
+
+  test("startIndex wins over startTrackId (a list may hold a song twice)", () => {
+    const twice = [track(10), track(11), track(10), track(12)];
+    const state = buildLocalQueue({ base: null, tracks: twice, startTrackId: 10, startIndex: 2, context: null, shuffle: false, sessionId: "local-z", now: 1, random: Math.random });
+    expect(state?.queueIndex).toBe(2);
+    expect(state?.playOrderIndex).toBe(2);
+    // out of range: back to startTrackId
+    expect(buildLocalQueue({ base: null, tracks: twice, startTrackId: 11, startIndex: 9, context: null, shuffle: false, sessionId: "local-z", now: 1, random: Math.random })?.queueIndex).toBe(1);
+  });
+
+  test("shuffled with startIndex: that song first — what the server deals for the same request", () => {
+    const state = buildLocalQueue({ base: null, tracks, startTrackId: null, startIndex: 3, context: null, shuffle: true, sessionId: "local-s", now: 1, random: () => 0.3 });
+    expect(state?.track?.id).toBe(13);
+    expect(state?.playOrder?.[0]).toBe(3);
+    expect([...(state?.playOrder ?? [])].sort()).toEqual([0, 1, 2, 3]);
+  });
+
+  test("keepOrder: shuffle on, but the list is already in play order (the queue drawer's jump)", () => {
+    const state = buildLocalQueue({ base: player(1, 0, { shuffle: true }), tracks, startTrackId: null, startIndex: 0, context: null, shuffle: true, keepOrder: true, sessionId: "local-k", now: 1, random: () => 0.9 });
+    expect(state?.shuffle).toBe(true);
+    expect(state?.playOrder).toEqual([0, 1, 2, 3]);
+    expect(state?.playOrderIndex).toBe(0);
   });
 
   test("nothing to play is null", () => {
@@ -577,5 +608,44 @@ describe("reconcilePlan", () => {
     expect(reconcilePlan({ dirty: true, local: player(3, 1, { sessionId: "local-abc", isPlaying: false }), server, elsewhere: true })).toBe("adopt");
     // played here: what is heard now is this device's, handed back all the same
     expect(reconcilePlan({ dirty: true, local: player(3, 2, { sessionId: "session-a" }), server, elsewhere: true })).toBe("sync");
+  });
+});
+
+describe("predictPlaysHere (the server's claimFor rule, from a device)", () => {
+  const base = { thisDeviceId: "me", isPlaying: false, holderConnected: true, pausedForMs: 0 };
+
+  test("no device holds playback, or this one does: it plays here", () => {
+    expect(predictPlaysHere({ ...base, holderId: null })).toBe(true);
+    expect(predictPlaysHere({ ...base, holderId: "me", isPlaying: true })).toBe(true);
+  });
+
+  test("another device that plays keeps it — even out of the device list (its grace cannot be seen)", () => {
+    expect(predictPlaysHere({ ...base, holderId: "phone", isPlaying: true })).toBe(false);
+    expect(predictPlaysHere({ ...base, holderId: "phone", isPlaying: true, holderConnected: false })).toBe(false);
+  });
+
+  test("a paused one keeps it only while connected and paused for less than the takeover time", () => {
+    expect(predictPlaysHere({ ...base, holderId: "phone", pausedForMs: 60_000 })).toBe(false);
+    expect(predictPlaysHere({ ...base, holderId: "phone", holderConnected: false, pausedForMs: 1000 })).toBe(true);
+    // a margin over the server's own limit: clocks may disagree by a few seconds
+    expect(predictPlaysHere({ ...base, holderId: "phone", pausedForMs: IDLE_TAKEOVER_MS + 5_000 })).toBe(false);
+    expect(predictPlaysHere({ ...base, holderId: "phone", pausedForMs: IDLE_TAKEOVER_MS + 60_000 })).toBe(true);
+  });
+});
+
+describe("shuffleStart", () => {
+  const tracks = [track(1), track(2), track(3), track(4), track(5)];
+
+  test("a song the device holds, when it holds any", () => {
+    const held = new Set([2, 5]);
+    for (const r of [0, 0.3, 0.6, 0.99]) {
+      expect(held.has((tracks[shuffleStart(tracks, (t) => held.has(t.id), () => r)] as Track).id)).toBe(true);
+    }
+  });
+
+  test("any song otherwise, and -1 for nothing", () => {
+    expect(shuffleStart(tracks, () => false, () => 0.99)).toBe(4);
+    expect(shuffleStart(tracks, () => false, () => 0)).toBe(0);
+    expect(shuffleStart([], () => true, () => 0.5)).toBe(-1);
   });
 });

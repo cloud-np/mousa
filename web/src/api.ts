@@ -426,8 +426,21 @@ export const api = {
   spotifyDisconnect: () => request<{ connected: boolean }>("/api/spotify/link", { method: "DELETE" }),
 
   player: () => request<PlayerState>("/api/player"),
-  play: (payload: { trackId?: number; trackIds?: number[]; context?: string | null; startIndex?: number } = {}) =>
-    request<PlayerState>("/api/player/play", { method: "PUT", body: JSON.stringify(payload) }),
+  /**
+   * Start a list (or one track), or resume with no payload. `startIndex` left out under
+   * shuffle starts on a random track; `shuffle` sets the mode in the same call; `keepOrder`
+   * says `trackIds` are already in play order, so shuffle does not reorder them.
+   */
+  play: (
+    payload: {
+      trackId?: number;
+      trackIds?: number[];
+      context?: string | null;
+      startIndex?: number;
+      shuffle?: boolean;
+      keepOrder?: boolean;
+    } = {},
+  ) => request<PlayerState>("/api/player/play", { method: "PUT", body: JSON.stringify(payload) }),
   /** `positionMs`: where this device's audio is, when it is the one playing (see audio.heardPositionIfPlayer). */
   pause: (positionMs?: number) =>
     request<PlayerState>("/api/player/pause", { method: "PUT", body: positionMs === undefined ? undefined : JSON.stringify({ positionMs }) }),
@@ -449,16 +462,27 @@ export const api = {
    */
   finished: (trackId: number, queueIndex: number) =>
     request<PlayerState>("/api/player/finished", { method: "PUT", body: JSON.stringify({ trackId, queueIndex }) }),
-  previous: () => request<PlayerState>("/api/player/previous", { method: "PUT" }),
+  /** `skip`: to the previous song even past its first seconds (a swipe), not a restart. */
+  previous: (skip = false) =>
+    request<PlayerState>("/api/player/previous", { method: "PUT", body: skip ? JSON.stringify({ skip }) : undefined }),
   volume: (volume: number) => request<PlayerState>("/api/player/volume", { method: "PUT", body: JSON.stringify({ volume }) }),
   /** Mute is its own flag, not volume = 0, so unmuting restores the previous level. */
   setMuted: (muted: boolean) => request<PlayerState>("/api/player/mute", { method: "PUT", body: JSON.stringify({ muted }) }),
   shuffle: (enabled: boolean) => request<PlayerState>("/api/player/shuffle", { method: "PUT", body: JSON.stringify({ enabled }) }),
   repeat: (mode: "off" | "all" | "one") => request<PlayerState>("/api/player/repeat", { method: "PUT", body: JSON.stringify({ mode }) }),
-  queueAdd: (trackId: number, next = false) =>
-    request<PlayerState>("/api/player/queue", { method: "POST", body: JSON.stringify({ trackId, next }) }),
+  /** one track, or several in that order (a playlist added to the queue) */
+  queueAdd: (tracks: number | number[], next = false) =>
+    request<PlayerState>("/api/player/queue", {
+      method: "POST",
+      body: JSON.stringify(typeof tracks === "number" ? { trackId: tracks, next } : { trackIds: tracks, next }),
+    }),
   queueRemove: (index: number) => request<PlayerState>(`/api/player/queue/${index}`, { method: "DELETE" }),
-  queueClear: () => request<PlayerState>("/api/player/queue/clear", { method: "POST" }),
+  /** `keepCurrent`: the song that plays stays, as the only entry (the drawer's Clear); else everything stops */
+  queueClear: (keepCurrent = false) =>
+    request<PlayerState>("/api/player/queue/clear", { method: "POST", body: JSON.stringify({ keepCurrent }) }),
+  /** an upcoming entry in front of another (`before`, both QueueItem.index; null: to the end), in play order */
+  queueMove: (index: number, before: number | null, trackId: number) =>
+    request<PlayerState>("/api/player/queue/move", { method: "POST", body: JSON.stringify({ index, before, trackId }) }),
   /**
    * Tell the server where this device's audio actually is: which queue item, how far in,
    * playing or not. Used to re-anchor the server clock to the audible device (it fell behind

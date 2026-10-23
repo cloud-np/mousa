@@ -269,6 +269,33 @@ export function json(data: unknown, init: ResponseInit = {}): Response {
   return new Response(JSON.stringify(data), { ...init, headers });
 }
 
+/** JSON answers at least this big are gzipped for a client that takes it (smaller ones gain nothing worth the work). */
+const GZIP_MIN_BYTES = 8 * 1024;
+
+/**
+ * Gzip a JSON answer when the client accepts it. Every player answer carries the whole queue —
+ * about 600 bytes a track, so a 2,000-song playlist is over a megabyte on every play, pause and
+ * skip — and on a phone's link that transfer was most of the wait after a tap. JSON of tracks
+ * shrinks about tenfold, at a millisecond or two per megabyte. Nothing in front of mousa does
+ * it (nginx compresses text/html alone by default), and a proxy leaves an encoded answer as it is.
+ *
+ * Only whole JSON answers: audio is compressed already and takes Range requests, and the
+ * event stream has to reach the client event by event.
+ */
+export async function gzipJson(req: Request, res: Response): Promise<Response> {
+  if (req.method === "HEAD" || !res.body || res.headers.has("Content-Encoding")) return res;
+  if (!(res.headers.get("Content-Type") ?? "").startsWith("application/json")) return res;
+  if (!/\bgzip\b/i.test(req.headers.get("Accept-Encoding") ?? "")) return res;
+  const body = new Uint8Array(await res.arrayBuffer());
+  const headers = new Headers(res.headers);
+  headers.append("Vary", "Accept-Encoding");
+  const init = { status: res.status, statusText: res.statusText, headers };
+  if (body.byteLength < GZIP_MIN_BYTES) return new Response(body, init);
+  headers.set("Content-Encoding", "gzip");
+  headers.delete("Content-Length");
+  return new Response(Bun.gzipSync(body, { level: 4 }), init);
+}
+
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
     super(message);

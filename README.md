@@ -30,16 +30,17 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | --- | --- |
 | Music controls | Play/pause, next/previous, seek. One device plays, the others are remote controls (Listen here / device picker moves it). Every transport action is a server call, so all clients agree — except with the server out of reach, when the device drives playback itself and hands it back on reconnect (see [Offline](#offline-downloads-on-each-device)). |
 | Volume adjustment | App-level volume lives in the shared player state; every client applies it and changing it on one moves the others. |
-| Playlist creation | Create, rename, delete, add/remove tracks, drag to reorder. |
-| Random play | Shuffle builds a stable permutation per session (seeded by session id), so going back doesn't re-shuffle. |
-| Queue | Server-side ordered queue with "play next" insertion, "add to queue" (append), jump-to-item, remove, clear. |
+| Playlist creation | Create, rename, delete, add/remove tracks, drag to reorder. A search field on each playlist narrows it to the songs whose title, artist or album has every word typed (case and accents ignored); a row still plays the whole playlist from that song. |
+| Random play | Shuffle deals a fresh random order each time it is turned on (and for every new list), starting on a random song; the order is stored, so going back doesn't re-shuffle. |
+| Queue | Server-side ordered queue, shown in the queue drawer (the player bar's queue button or <kbd>q</kbd>; on a phone, from Now Playing): what plays now, what is next and what has played. "Play next" and "Add to queue" for a song or a whole playlist, drag an upcoming song to another place, remove, jump to one, **Clear queue** (everything but the song that plays, which plays on), and a field that finds songs in the library to add. |
+| Context menus | Right-click a song — a row, a card, an entry in the queue, the player bar's song — a playlist or a search result for Spotify's options: play next, add to queue, add to playlist (with a "Find a playlist" field and "New playlist"), remove from the playlist or the queue, play the artist, delete; for a playlist play, shuffle, play next, add to queue, rename, delete. The ⋯ buttons open the same menu, and on a phone a long press or ⋯ opens it as a sheet. Shift + right-click (and any text field or link) keeps the browser's own menu. |
 | Copy a Spotify list | Paste a playlist/album/track link → fuzzy match each track on YouTube → download. Also accepts Exportify CSV/JSON. Whole playlists (thousands of tracks) and Liked Songs import as a background job, 100 tracks at a time — see [Whole playlists](#whole-playlists). |
 | Search (YouTube Music) | Real YouTube Music search via its InnerTube API (≈0.6 s), songs + videos, with a yt-dlp fallback. Typeahead suggestions come from YouTube Music's own suggestion endpoint. |
 | Recently played | Per-account play history, newest first, shown on Home. Replaying a track moves it to the front instead of adding a duplicate. |
 | Discover | A Spotify-style page of shelves that scroll sideways: *Jump back in*, *Your top artists*, *Your playlists*, *Forgotten favourites* and a daily *Rediscover* from your own library (works offline), plus *Because you listened to …* radios, YouTube Music's home feed, new releases, charts and moods & genres. YouTube picks download (or download and play) with one tap; an album or playlist downloads whole, into a new playlist if you like. If YouTube Music is unreachable its shelves just stay away. |
 | Lidarr library | Lidarr's root folder is scanned **read-only** alongside mousa's own downloads; a Lidarr webhook triggers a rescan after every import, upgrade or rename. |
 | Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. |
-| Phone and car | Installable PWA over HTTPS. The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
+| Phone and car | Installable PWA over HTTPS with a Spotify-style phone layout: swipe across the song (mini player or the Now Playing cover) to change track, and back closes Now Playing (it is `#now-playing` in the URL), the queue or a dialog instead of leaving the app. The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
 | Offline | Each device downloads the account's playlists (and the next songs in the queue first) in the background and plays them from its own storage — no request, no gap between tracks. With the server unreachable the app still opens and plays what is downloaded, skipping the rest. |
 
 ## Requirements
@@ -830,20 +831,24 @@ bun run e2e                       # browser end-to-end test of the web client (s
 
 `bun run e2e` is the odd one out: it drives a real Chromium over the Chrome DevTools
 Protocol (raw CDP on Bun's built-in WebSocket, so no extra npm dependencies) against a
-running server, and asserts on the app itself — real clicks, real key events, real SSE
-frames, real `window.confirm` dialogs. It starts on the sign-in page — nothing of the app
-on screen, no requests beyond `/api/me` and `/api/health`, no Google button, no *Create
-account* (sign-up closed), a phone-width check, a wrong-password message — then signs in as `E2E_EMAIL` /
-`E2E_PASSWORD` (default `test@mousa.local` / `1234`, from `bun run seed:test`) and covers
-boot, every view, live YouTube Music search and its typeahead, the player bar (transport,
-seek, volume, mute, shuffle, repeat), the queue drawer, keyboard shortcuts, playlist
-create/rename/drag-reorder/delete, the Spotify import screen, device tokens, signing out
-back to the sign-in page, and two tabs staying in sync. Against a server run with
-`MOUSA_REQUIRE_LOGIN=0` it checks the guest flow instead. Chromium (or Chrome/Brave) must be
-on `PATH` — override with `CHROME=…`, watch it with `HEADED=1`, or point it elsewhere with
-`BASE=http://host:8787`. It cleans up the playlists it creates and never downloads
-anything, so it is safe to run against your own instance. A scratch server for it wants
-`MOUSA_AUTH_RATE_LIMIT=0`: the suite signs in more often than Better Auth's 3 attempts per 10 s.
+running server, and checks what only a browser can — the client wired to the server, with
+real clicks, key events, touch swipes and SSE frames. It is a smoke test, about 80 checks in
+roughly 10 s: the sign-in page (nothing of the app before an account signs in, a wrong
+password's message), every view drawing, the service worker, a library row playing and
+being heard, a playlist created, filled, opened and deleted, the player bar, the queue
+drawer, keyboard shortcuts, a second device as a remote control (*Playing on*, *Listen
+here*, the device list), the phone layout (Now Playing, back, `#now-playing`, swipes) and
+signing out. The rules behind those flows — the player and shuffle, accounts and sign-up,
+imports, downloads, the client's playback policy — belong to `bun test`, not here.
+`E2E_ONLY=player,mobile` runs some sections (`signin boot library player queue keyboard
+devices mobile signout`). Chromium (or Chrome/Brave) must be on `PATH` — override with
+`CHROME=…`, watch it with `HEADED=1`, or point it elsewhere with `BASE=http://host:8787`.
+It signs in as `E2E_EMAIL` / `E2E_PASSWORD` (default `test@mousa.local` / `1234`, from
+`bun run seed:test`), or runs as a guest against `MOUSA_REQUIRE_LOGIN=0`. It cleans up the
+playlist it creates and never downloads anything, so it is safe to run against your own
+instance, but it does take over that account's player while it runs. A scratch server for it
+wants `MOUSA_AUTH_RATE_LIMIT=0`: the suite signs in more often than Better Auth's 3 attempts
+per 10 s.
 
 `bun test` runs in guest mode (`server/test/setup.ts` sets `MOUSA_REQUIRE_LOGIN=0` unless you
 set it), except `login.test.ts`, which re-runs itself in child processes with sign-in required:

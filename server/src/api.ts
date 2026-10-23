@@ -1242,6 +1242,8 @@ on("PUT", "/api/player/play", async ({ req, userId }) => {
   if (body.trackId !== undefined && body.trackId !== null) options.trackId = asInt(body.trackId, "trackId");
   if (body.context !== undefined) options.context = body.context === null ? null : asString(body.context, "context");
   if (body.startIndex !== undefined && body.startIndex !== null) options.startIndex = asInt(body.startIndex, "startIndex");
+  if (body.keepOrder !== undefined) options.keepOrder = asBool(body.keepOrder, "keepOrder");
+  if (body.shuffle !== undefined && body.shuffle !== null) options.shuffle = asBool(body.shuffle, "shuffle");
   return json(player.play(userId, options, callerDevice(req)));
 });
 
@@ -1296,7 +1298,11 @@ on("PUT", "/api/player/seek", async ({ req, userId }) => {
 });
 
 on("PUT", "/api/player/next", ({ userId }) => json(player.next(userId, true)));
-on("PUT", "/api/player/previous", ({ userId }) => json(player.previous(userId)));
+/** `skip`: to the previous song even past its first seconds (see player.previous). */
+on("PUT", "/api/player/previous", async ({ req, userId }) => {
+  const body = await readJson(req);
+  return json(player.previous(userId, { skip: body.skip === undefined ? false : asBool(body.skip, "skip") }));
+});
 
 /**
  * A client's audio reached the end of the current track. Unlike `next` this follows the
@@ -1374,12 +1380,33 @@ on("PUT", "/api/player/repeat", async ({ req, userId }) => {
 
 on("POST", "/api/player/queue", async ({ req, userId }) => {
   const body = await readJson(req);
+  const next = body.next === undefined ? false : asBool(body.next, "next");
+  // several at once (a playlist added to the queue), in that order; or the one `trackId`
+  if (body.trackIds !== undefined) {
+    if (!Array.isArray(body.trackIds)) fail(400, "invalid_body", "trackIds must be an array");
+    const trackIds = (body.trackIds as unknown[]).map((v) => asInt(v, "trackIds[]"));
+    return json(player.queueAdd(userId, trackIds, next));
+  }
   const trackId = asInt(body.trackId, "trackId");
   if (!getTrack(trackId)) fail(404, "not_found", "track not found");
-  return json(player.queueAdd(userId, trackId, body.next === undefined ? false : asBool(body.next, "next")));
+  return json(player.queueAdd(userId, trackId, next));
 });
 
-on("POST", "/api/player/queue/clear", ({ userId }) => json(player.queueClear(userId)));
+on("POST", "/api/player/queue/clear", async ({ req, userId }) => {
+  const body = await readJson(req);
+  return json(player.queueClear(userId, { keepCurrent: body.keepCurrent === undefined ? false : asBool(body.keepCurrent, "keepCurrent") }));
+});
+
+on("POST", "/api/player/queue/move", async ({ req, userId }) => {
+  const body = await readJson(req);
+  return json(
+    player.queueMove(userId, {
+      index: integerField(body.index, "index", 0),
+      before: body.before === undefined || body.before === null ? null : integerField(body.before, "before", 0),
+      trackId: body.trackId === undefined ? undefined : asInt(body.trackId, "trackId"),
+    }),
+  );
+});
 
 on("DELETE", "/api/player/queue/:index", ({ params, userId }) => {
   // Number() takes "0.5" and "-1"; only a plain slot number may reach the queue

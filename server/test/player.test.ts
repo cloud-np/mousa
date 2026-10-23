@@ -328,6 +328,111 @@ describe("shuffle order survives queue edits", () => {
   });
 });
 
+describe("shuffle", () => {
+  /** How often the next song in the order is a list neighbour of the one before it. */
+  function neighbourRate(order: number[]): number {
+    let neighbours = 0;
+    for (let k = 1; k < order.length; k++) if (Math.abs(order[k]! - order[k - 1]!) === 1) neighbours++;
+    return neighbours / (order.length - 1);
+  }
+
+  test("the order is mixed, not runs of neighbours", () => {
+    const ids = tracks(60);
+    // a uniform shuffle of 60 puts a neighbour next about 3% of the time; the hash-sorted
+    // order this replaced did it about half the time
+    let total = 0;
+    for (let run = 0; run < 10; run++) {
+      const user = newUser();
+      player.setShuffle(user, true);
+      total += neighbourRate(player.play(user, { trackIds: ids, startIndex: 0 }).playOrder);
+    }
+    expect(total / 10).toBeLessThan(0.12);
+  });
+
+  test("turning shuffle on again deals a new order", () => {
+    const user = newUser();
+    const ids = tracks(30);
+    player.play(user, { trackIds: ids });
+    const first = player.setShuffle(user, true).playOrder;
+    player.setShuffle(user, false);
+    const second = player.setShuffle(user, true).playOrder;
+    expect(second[0]).toBe(first[0]!); // the current song stays first
+    expect(second).not.toEqual(first);
+  });
+
+  test("under shuffle a list without a start index starts on a random song", () => {
+    const ids = tracks(20);
+    const starts = new Set<number>();
+    for (let run = 0; run < 12; run++) {
+      const user = newUser();
+      player.setShuffle(user, true);
+      const s = player.play(user, { trackIds: ids });
+      expect(s.playOrder[0]).toBe(s.queueIndex);
+      starts.add(s.queueIndex);
+    }
+    // all twelve on the same song is a 1 in 20^11 chance
+    expect(starts.size).toBeGreaterThan(1);
+  });
+
+  test("shuffle in the play call: on, with the chosen start first, in one change", () => {
+    const user = newUser();
+    const ids = tracks(8);
+    const feed = record(user);
+    const s = player.play(user, { trackIds: ids, startIndex: 5, shuffle: true });
+    feed.off();
+    expect(s.shuffle).toBe(true);
+    expect(s.queueIndex).toBe(5);
+    expect(s.playOrder[0]).toBe(5);
+    expect([...s.playOrder].sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(feed.states().length).toBe(1);
+    // and off again, with a resume: the order is the queue's own
+    player.pause(user);
+    const off = player.play(user, { shuffle: false });
+    expect(off.shuffle).toBe(false);
+    expect(off.isPlaying).toBe(true);
+    expect(off.playOrder).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+  });
+
+  test("keepOrder: a list already in play order is not reshuffled", async () => {
+    const ids = tracks(6);
+    expect((await api("PUT", "/api/player/shuffle", { enabled: true })).status).toBe(200);
+    const reordered = [ids[4]!, ids[1]!, ids[5]!, ids[0]!];
+    const { status, data } = await api("PUT", "/api/player/play", { trackIds: reordered, keepOrder: true, startIndex: 0 });
+    expect(status).toBe(200);
+    expect(data.shuffle).toBe(true);
+    expect(data.track.id).toBe(ids[4]);
+    expect(data.playOrder).toEqual([0, 1, 2, 3]);
+  });
+});
+
+describe("previous", () => {
+  test("the button restarts a song past its first seconds; skip goes to the previous one", async () => {
+    const user = newUser();
+    const ids = tracks(3, 60_000);
+    player.play(user, { trackIds: ids, startIndex: 1 });
+    elapse(user, 10_000);
+    const restarted = player.previous(user);
+    expect(restarted.track?.id).toBe(ids[1]);
+    expect(restarted.positionMs).toBeLessThan(1000);
+    elapse(user, 10_000);
+    const skipped = player.previous(user, { skip: true });
+    expect(skipped.track?.id).toBe(ids[0]);
+  });
+
+  test("over HTTP: no body is the button, { skip: true } the swipe", async () => {
+    const ids = tracks(3, 60_000);
+    await api("PUT", "/api/player/shuffle", { enabled: false });
+    const started = (await api("PUT", "/api/player/play", { trackIds: ids, startIndex: 1 })).data as PlayerState;
+    const pastStart = () =>
+      db.query("UPDATE player_states SET anchor_at = anchor_at - 10000 WHERE session_id = ?").run(started.sessionId);
+    pastStart();
+    expect((await api("PUT", "/api/player/previous")).data.track.id).toBe(ids[1]);
+    pastStart();
+    expect((await api("PUT", "/api/player/previous", { skip: true })).data.track.id).toBe(ids[0]);
+    expect((await api("PUT", "/api/player/previous", { skip: "yes" })).status).toBe(400);
+  });
+});
+
 describe("activation and removal", () => {
   test("playing only unknown or missing tracks unloads the old track", () => {
     const user = newUser();
@@ -388,6 +493,161 @@ describe("activation and removal", () => {
       expect((await api("DELETE", `/api/player/queue/${bad}`)).status).toBe(400);
     }
     expect((await api("DELETE", "/api/player/queue/0")).status).toBe(200);
+  });
+});
+
+describe("queue editing (the queue drawer and the context menus)", () => {
+  const titles = (s: PlayerState) => s.playOrder.map((i) => s.queue.find((q) => q.index === i)!.track.id);
+
+  test("several tracks at once: play next lines them up after the current one, in order", () => {
+    const user = newUser();
+    const [a, b, c] = tracks(3);
+    const [x, y] = tracks(2);
+    player.play(user, { trackIds: [a!, b!, c!] });
+    const s = player.queueAdd(user, [x!, y!], true);
+    expect(s.queue.map((q) => q.track.id)).toEqual([a!, x!, y!, b!, c!]);
+    expect(s.track?.id).toBe(a!);
+    expect(player.next(user).track?.id).toBe(x!);
+    expect(player.next(user).track?.id).toBe(y!);
+  });
+
+  test("several tracks at once under shuffle: next in the play order, or after everything", () => {
+    const user = newUser();
+    const ids = tracks(5);
+    const [x, y, z] = tracks(3);
+    player.setShuffle(user, true);
+    const start = player.play(user, { trackIds: ids });
+    const before = titles(start);
+    const next = player.queueAdd(user, [x!, y!], true);
+    expect(titles(next)).toEqual([before[0]!, x!, y!, ...before.slice(1)]);
+    const appended = player.queueAdd(user, [z!], false);
+    expect(titles(appended)).toEqual([before[0]!, x!, y!, ...before.slice(1), z!]);
+    expect(appended.track?.id).toBe(start.track!.id);
+  });
+
+  test("unknown ids are passed over; none known is a 404; past the cap is queue_full", async () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    player.play(user, { trackIds: [a!] });
+    expect(player.queueAdd(user, [999_999, b!], false).queue.map((q) => q.track.id)).toEqual([a!, b!]);
+    expect(() => player.queueAdd(user, [999_998], false)).toThrow();
+    const over = Array.from({ length: player.MAX_QUEUE }, () => a!);
+    expect(() => player.queueAdd(user, over, false)).toThrow();
+    expect(player.getState(user).queue).toHaveLength(2);
+    // over HTTP: trackIds must be an array of numbers
+    expect((await api("POST", "/api/player/queue", { trackIds: "1,2" })).status).toBe(400);
+    expect((await api("POST", "/api/player/queue", { trackIds: [999_997] })).status).toBe(404);
+    expect((await api("POST", "/api/player/queue", { trackIds: [a!, b!], next: true })).status).toBe(200);
+  });
+
+  test("an empty queue gets the added tracks loaded, paused", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    const s = player.queueAdd(user, [a!, b!], false);
+    expect(s.track?.id).toBe(a!);
+    expect(s.isPlaying).toBe(false);
+    expect(s.queue).toHaveLength(2);
+  });
+
+  test("clear keeping the current song: it plays on, where it was, as the only entry", () => {
+    const user = newUser();
+    const ids = tracks(4, 60_000);
+    player.setShuffle(user, true);
+    const start = player.play(user, { trackIds: ids, startIndex: 2 });
+    elapse(user, 10_000);
+    const cleared = player.queueClear(user, { keepCurrent: true });
+    expect(cleared.queue.map((q) => q.track.id)).toEqual([start.track!.id]);
+    expect(cleared.queueIndex).toBe(0);
+    expect(cleared.playOrder).toEqual([0]);
+    expect(cleared.isPlaying).toBe(true);
+    expect(cleared.positionMs).toBeGreaterThan(9000);
+    // what comes after it is what gets added next
+    const [x] = tracks(1);
+    player.queueAdd(user, x!, false);
+    expect(player.next(user).track?.id).toBe(x!);
+  });
+
+  test("clear keeping the current song with nothing loaded empties it; plain clear stops", async () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    player.play(user, { trackIds: [a!, b!], startIndex: 1 });
+    player.queueRemove(user, 1); // the last one: stopped, the queue kept
+    expect(player.queueClear(user, { keepCurrent: true }).queue).toHaveLength(0);
+    player.play(user, { trackIds: [a!, b!] });
+    const all = player.queueClear(user);
+    expect(all.queue).toHaveLength(0);
+    expect(all.track).toBeNull();
+    // over HTTP: no body is the old clear-everything; keepCurrent must be a boolean
+    expect((await api("POST", "/api/player/queue/clear", { keepCurrent: "yes" })).status).toBe(400);
+    expect((await api("POST", "/api/player/queue/clear")).status).toBe(200);
+  });
+
+  test("move: an upcoming entry goes in front of another, or to the end; the song plays on", () => {
+    const user = newUser();
+    const [a, b, c, d, e] = tracks(5, 60_000);
+    player.play(user, { trackIds: [a!, b!, c!, d!, e!], startIndex: 1 });
+    elapse(user, 5000);
+    const s = player.queueMove(user, { index: 4, before: 2, trackId: e! });
+    expect(s.queue.map((q) => q.track.id)).toEqual([a!, b!, e!, c!, d!]);
+    expect(s.track?.id).toBe(b!);
+    expect(s.queueIndex).toBe(1);
+    expect(s.positionMs).toBeGreaterThan(4000);
+    const end = player.queueMove(user, { index: 2, before: null });
+    expect(end.queue.map((q) => q.track.id)).toEqual([a!, b!, c!, d!, e!]);
+    expect(player.next(user).track?.id).toBe(c!);
+  });
+
+  test("move under shuffle changes the play order, not the list", () => {
+    const user = newUser();
+    const ids = tracks(6);
+    player.setShuffle(user, true);
+    const start = player.play(user, { trackIds: ids });
+    const order = start.playOrder;
+    const last = order[5]!;
+    const s = player.queueMove(user, { index: last, before: order[1]! });
+    expect(s.playOrder).toEqual([order[0]!, last, ...order.slice(1, 5)]);
+    expect(s.queue.map((q) => q.track.id)).toEqual(start.queue.map((q) => q.track.id));
+    expect(player.next(user).queueIndex).toBe(last);
+  });
+
+  test("move refuses the current and played entries, and a queue that changed meanwhile", () => {
+    const user = newUser();
+    const [a, b, c, d] = tracks(4);
+    player.play(user, { trackIds: [a!, b!, c!, d!], startIndex: 1 });
+    expect(() => player.queueMove(user, { index: 1, before: null })).toThrow(); // the current one
+    expect(() => player.queueMove(user, { index: 0, before: null })).toThrow(); // played
+    expect(() => player.queueMove(user, { index: 3, before: 0 })).toThrow(); // in front of played
+    expect(() => player.queueMove(user, { index: 3, before: 1 })).toThrow(); // in front of the current one
+    expect(() => player.queueMove(user, { index: 3, before: 2, trackId: a! })).toThrow(); // not that track
+    expect(() => player.queueMove(user, { index: 9, before: null })).toThrow();
+    expect(player.getState(user).queue.map((q) => q.track.id)).toEqual([a!, b!, c!, d!]);
+    // in front of itself, or of the one after it: nothing changes
+    const same = player.getState(user).updatedAt;
+    expect(player.queueMove(user, { index: 2, before: 3 }).updatedAt).toBe(same);
+  });
+
+  test("move with nothing loaded: in front of where play starts, it plays first", () => {
+    const user = newUser();
+    const [a, b, c] = tracks(3);
+    player.play(user, { trackIds: [a!, b!, c!], startIndex: 2 });
+    // the last one removed: stopped, the queue kept, play starts at the top of [a, b]
+    const stopped = player.queueRemove(user, 2);
+    expect(stopped.track).toBeNull();
+    const moved = player.queueMove(user, { index: 1, before: 0 });
+    expect(moved.queue.map((q) => q.track.id)).toEqual([b!, a!]);
+    expect(player.play(user).track?.id).toBe(b!);
+  });
+
+  test("POST /queue/move validates its fields", async () => {
+    const ids = tracks(3);
+    await api("PUT", "/api/player/shuffle", { enabled: false });
+    await api("PUT", "/api/player/play", { trackIds: ids, startIndex: 0 });
+    expect((await api("POST", "/api/player/queue/move", { index: "2", before: 1 })).status).toBe(400);
+    expect((await api("POST", "/api/player/queue/move", { index: 2, before: -1 })).status).toBe(400);
+    expect((await api("POST", "/api/player/queue/move", { index: 2, before: 1, trackId: ids[0] })).status).toBe(409);
+    const { status, data } = await api("POST", "/api/player/queue/move", { index: 2, before: 1, trackId: ids[2] });
+    expect(status).toBe(200);
+    expect((data as PlayerState).queue.map((q) => q.track.id)).toEqual([ids[0]!, ids[2]!, ids[1]!]);
   });
 });
 

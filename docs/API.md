@@ -476,22 +476,23 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | --- | --- | --- | --- |
 | GET | `/api/player` | – | `PlayerState` |
 | GET | `/api/player/events` | – (`?device=<id>&deviceName=<name>`: the device that opens it; see [Devices](#devices-one-plays)) | `text/event-stream`: `hello` (`{"build":"…"}`) and `state` (a `PlayerState`) on open, `state` on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, `devices` when a device opens or closes the player, and `ping` every 15s (see below) |
-| PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume) | `PlayerState` |
+| PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume); optional `"shuffle":true\|false` sets the shuffle mode in the same change, optional `"keepOrder":true` says `trackIds` are already in play order (shuffle keeps them so) | `PlayerState` |
 | PUT | `/api/player/pause` | – or `{"positionMs":41250}`: where the caller's audio stopped, taken only from the device that plays | `PlayerState` |
 | PUT | `/api/player/toggle` | – or `{"positionMs":41250}` (as `pause`, when it pauses) | `PlayerState` |
 | PUT | `/api/player/transfer` | `{}` (to the calling device, "Listen here") or `{"deviceId":"…"}` (a connected device), optional `"play":true` to resume as well, optional `"positionMs"`: where the caller's audio is when it is the device that plays (the new device starts there) | `PlayerState` with the new `activeDevice`; `404 device_not_found` for a device that is not connected; `400` without a device |
 | PUT | `/api/player/seek` | `{"positionMs":42000}` | `PlayerState` |
 | PUT | `/api/player/next` | – | `PlayerState` — a skip: ignores `repeat=one` |
-| PUT | `/api/player/previous` | – | `PlayerState` |
+| PUT | `/api/player/previous` | – (restarts the current item past its first 3s) or `{"skip":true}` (always the previous item: a swipe) | `PlayerState` |
 | PUT | `/api/player/finished` | `{"trackId":12,"queueIndex":3}` — the client's audio for that item ended on its own | `PlayerState` — natural-end rules (see below); a no-op when that item is no longer current, or when it comes from a device that is not the one playing |
 | PUT | `/api/player/sync` | `{"sessionId":"uuid","trackId":12,"queueIndex":3,"positionMs":41250,"isPlaying":true}` — where this device's audio actually is; optional `"ifUpdatedAt":<updatedAt>` applies it only while the server still holds that state (a plain position correction must not undo a command given meanwhile) | `PlayerState`; `409 session_changed` / `queue_changed` / `track_unavailable` (see below) |
 | PUT | `/api/player/volume` | `{"volume":0.65}` (0..1) | `PlayerState` |
 | PUT | `/api/player/mute` | `{"muted":true}` | `PlayerState` — `volume` is preserved, so unmuting returns to the previous level |
 | PUT | `/api/player/shuffle` | `{"enabled":true}` | `PlayerState` |
 | PUT | `/api/player/repeat` | `{"mode":"off\|all\|one"}` | `PlayerState` |
-| POST | `/api/player/queue` | `{"trackId":12,"next":true}` (next=false → append) | `PlayerState`; `400 queue_full` at 10 000 entries |
+| POST | `/api/player/queue` | `{"trackId":12,"next":true}` (next=false → append), or `{"trackIds":[12,13],"next":true}` for several in that order (a playlist added to the queue; ids the library does not know are passed over) | `PlayerState`; `404 not_found` when no id is known; `400 queue_full` past 10 000 entries (nothing is added) |
 | DELETE | `/api/player/queue/{index}` | – (`index` is a non-negative integer, else `400 invalid_field`; out of range is a no-op) | `PlayerState` |
-| POST | `/api/player/queue/clear` | – | `PlayerState` |
+| POST | `/api/player/queue/clear` | – empties the queue and stops; `{"keepCurrent":true}` keeps the loaded track as the only entry, playing on where it is (the queue drawer's *Clear*) | `PlayerState` |
+| POST | `/api/player/queue/move` | `{"index":5,"before":2,"trackId":12}` — moves the entry at queue index 5 in front of the entry at index 2 in the **play order** (`"before":null`: after everything). Only upcoming entries move, and only among each other; `trackId` (optional) is the track the caller sees at `index` | `PlayerState` — under shuffle `playOrder` changes and `queue` stays, otherwise `queue` is reordered; the current item never moves. `400 invalid_field` for the current or a played entry; `409 queue_changed` when an index is gone or `trackId` no longer matches |
 
 ```jsonc
 PlayerState {
@@ -581,10 +582,11 @@ Behaviour the implementation must follow:
 - The queue is server-side and ordered; `queueIndex` points at the current item. `track` is
   `null` (and `isPlaying` false) when nothing can play — the queue stays, and `queueIndex` then
   points at the top of the play order, which is where `play {}` starts.
-- `shuffle=true` plays the queue in a shuffled order derived from `sessionId + index` (stable for
-  a given session, not re-shuffled per transition), headed by the item current when it was built,
-  and `next`/`previous` walk that order. It is rebuilt only by turning shuffle on and by a new
-  `play` with `trackIds`; queue edits keep it in step: "play next" goes right after the current
+- `shuffle=true` plays the queue in a shuffled order (a Fisher–Yates permutation, stored, so it
+  is not re-shuffled per transition), headed by the item current when it was built, and
+  `next`/`previous` walk that order. It is dealt afresh each time shuffle is turned on and by a
+  new `play` with `trackIds` — which, under shuffle and without `startIndex`, starts on a random
+  item; with `keepOrder` the order is the `trackIds`' own. Queue edits keep it in step: "play next" goes right after the current
   item, an append goes to the end, and a removal leaves the rest of the order as it was.
   `playOrder` lists only indices present in `queue`, and "Up Next" is
   `playOrder.slice(playOrderIndex + 1)`.

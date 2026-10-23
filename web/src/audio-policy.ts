@@ -305,14 +305,18 @@ export function settingsToPush(input: { local: Settings; before: Settings | null
   };
 }
 
-/** What "next" / "previous" lands on locally: an item, a restart of this one, or nothing. */
+/**
+ * What "next" / "previous" lands on locally: an item, a restart of this one, or nothing.
+ * `skip` (a swipe back) always goes to the previous item, however far into this one.
+ */
 export function localStep(
   state: PlayerState,
   step: 1 | -1,
   positionMs: number,
   playable: (item: QueueItem) => boolean,
+  { skip = false }: { skip?: boolean } = {},
 ): { kind: "item"; item: QueueItem; orderIndex: number } | { kind: "restart" } | { kind: "none" } {
-  if (step === -1 && state.track && positionMs > RESTART_THRESHOLD_MS) return { kind: "restart" };
+  if (step === -1 && !skip && state.track && positionMs > RESTART_THRESHOLD_MS) return { kind: "restart" };
   const pick = pickAdjacent(state, playable, { step });
   if (pick) return { kind: "item", item: pick.item, orderIndex: pick.orderIndex };
   return step === -1 && state.track ? { kind: "restart" } : { kind: "none" };
@@ -330,27 +334,44 @@ export function shuffledOrder(n: number, start: number, random: () => number): n
 }
 
 /**
- * A queue built on the device (offline "play from here"): the tracks in list order, the
- * chosen one current, in a session of its own so the server never mistakes it for its queue.
- * Volume, mute and repeat carry over from the state held; `updatedAt` too, so applyPlayer
- * takes it. Null when there is nothing to play.
+ * A queue built on the device: the tracks in list order, the chosen one current, in a session
+ * of its own so the server never mistakes it for its queue. Offline that is the queue ("play
+ * from here"); online it is what a list started here plays until the server's answer replaces
+ * it (main.ts startPlayback). Volume, mute and repeat carry over from the state held;
+ * `updatedAt` too, so applyPlayer takes it. Null when there is nothing to play.
+ *
+ * The start is `startIndex` when given (a list may hold a track twice), else `startTrackId`,
+ * else the top — or anywhere when shuffling. `keepOrder`: the tracks are already in play order
+ * (the queue drawer's jump), so shuffle leaves them as they are, as the server does.
  */
 export function buildLocalQueue(input: {
   base: PlayerState | null;
   tracks: Track[];
   startTrackId: number | null;
+  startIndex?: number;
   context: string | null;
   shuffle: boolean;
+  keepOrder?: boolean;
   sessionId: string;
   now: number;
   random: () => number;
 }): PlayerState | null {
   const { base, tracks } = input;
   if (tracks.length === 0) return null;
-  let start = input.startTrackId === null ? -1 : tracks.findIndex((t) => t.id === input.startTrackId);
+  let start =
+    input.startIndex !== undefined && input.startIndex >= 0 && input.startIndex < tracks.length
+      ? input.startIndex
+      : input.startTrackId === null
+        ? -1
+        : tracks.findIndex((t) => t.id === input.startTrackId);
   if (start < 0) start = input.shuffle ? Math.floor(input.random() * tracks.length) : 0;
   const queue = tracks.map((track, index) => ({ index, track }));
-  const playOrder = input.shuffle ? shuffledOrder(tracks.length, start, input.random) : queue.map((item) => item.index);
+  const playOrder =
+    input.shuffle && !input.keepOrder
+      ? shuffledOrder(tracks.length, start, input.random)
+      : input.shuffle
+        ? [start, ...queue.map((item) => item.index).filter((index) => index !== start)]
+        : queue.map((item) => item.index);
   const track = tracks[start] as Track;
   return {
     track,
@@ -372,9 +393,59 @@ export function buildLocalQueue(input: {
   };
 }
 
-/** Sessions the device made up offline: the server has never seen them. */
+/** Sessions the device made up (offline, or a list started here the server has not answered yet): the server has never seen them. */
 export function isLocalSession(sessionId: string | null | undefined): boolean {
   return typeof sessionId === "string" && sessionId.startsWith("local-");
+}
+
+/**
+ * As the server's IDLE_TAKEOVER_MS (player.ts): a paused device keeps playback this long. The
+ * prediction below adds a margin for clocks that disagree by a few seconds.
+ */
+export const IDLE_TAKEOVER_MS = 5 * 60_000;
+const IDLE_TAKEOVER_SLACK_MS = 30_000;
+
+/**
+ * Whether play pressed on this device will make the sound here — the server's claimFor rule,
+ * as far as a device can tell it — so the audio can start inside the tap instead of a round
+ * trip later. A device takes playback over unless another one is using it: playing (and
+ * connected, or gone less than a minute — a phone switching networks), or paused less than
+ * IDLE_TAKEOVER_MS ago with its stream open.
+ *
+ * Where it cannot be told from here it says no, and the device waits for the server as before:
+ * another device holding a playing state although it is not in the device list may still be
+ * within its grace (the list cannot say for how long it has been gone). Saying yes wrongly
+ * would play a moment of music here before the server's answer silences it.
+ */
+export function predictPlaysHere(input: {
+  /** the device the state names as the one that plays (null: none) */
+  holderId: string | null;
+  thisDeviceId: string;
+  isPlaying: boolean;
+  /** the holder is in the account's connected-device list */
+  holderConnected: boolean;
+  /** how long the state has been paused (now − positionUpdatedAt) */
+  pausedForMs: number;
+}): boolean {
+  if (input.holderId === null || input.holderId === input.thisDeviceId) return true;
+  if (input.isPlaying) return false;
+  if (!input.holderConnected) return true;
+  return input.pausedForMs > IDLE_TAKEOVER_MS + IDLE_TAKEOVER_SLACK_MS;
+}
+
+/**
+ * Where a shuffled start of `tracks` begins: a random one — among those `instant` accepts (the
+ * device holds the file, so it starts with no network at all) when there are any, since any
+ * song is as good as another to start a shuffle with. -1 for an empty list.
+ */
+export function shuffleStart(tracks: readonly Track[], instant: (track: Track) => boolean, random: () => number): number {
+  if (tracks.length === 0) return -1;
+  const ready: number[] = [];
+  tracks.forEach((track, index) => {
+    if (instant(track)) ready.push(index);
+  });
+  if (ready.length > 0) return ready[Math.floor(random() * ready.length)] as number;
+  return Math.floor(random() * tracks.length);
 }
 
 /**

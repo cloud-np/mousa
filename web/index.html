@@ -57,6 +57,8 @@
     <!-- the sign-in page, shown instead of everything above while sign-in is required -->
     <section id="gate" class="gate" aria-label="Sign in"></section>
     <div id="modal" class="modal"></div>
+    <!-- right-click / "⋯" menus on wider screens (menu.ts); a phone gets them as sheets in #modal -->
+    <div id="ctxmenu" class="ctx-layer" hidden></div>
     <div id="toasts" class="toasts"></div>
 
     <script type="module" src="/app.js"></script>

@@ -38,6 +38,8 @@ export interface AppState {
   recent: Track[];
   playlists: Playlist[];
   currentPlaylist: { playlist: Playlist; tracks: Track[] } | null;
+  /** What is typed in the open playlist's search (the rows it does not match are hidden); cleared for another playlist. */
+  playlistFilter: string;
   searchQuery: string;
   searchResults: SearchResult[];
   /** YouTube Music completions for what is in the search box. */
@@ -47,6 +49,8 @@ export interface AppState {
   downloadsActive: number;
   player: PlayerState | null;
   queueOpen: boolean;
+  /** The queue drawer's "Add songs" field: what is typed and the library's songs that match it. */
+  queueSearch: { query: string; results: Track[]; loading: boolean };
   health: {
     ytdlpAvailable: boolean;
     /** Why yt-dlp is unusable, when the server says. */
@@ -126,6 +130,7 @@ const state: AppState = {
   recent: [],
   playlists: [],
   currentPlaylist: null,
+  playlistFilter: "",
   searchQuery: "",
   searchResults: [],
   searchSuggestions: [],
@@ -134,6 +139,7 @@ const state: AppState = {
   downloadsActive: 0,
   player: null,
   queueOpen: false,
+  queueSearch: { query: "", results: [], loading: false },
   health: null,
   toast: null,
   importJobs: [],
@@ -487,11 +493,14 @@ export async function refreshDownloads(): Promise<void> {
 
 export async function openPlaylist(id: number): Promise<void> {
   const account = snapshotAccount;
+  // a search typed in a playlist goes with leaving it; the same one, re-read where it is open, keeps it
+  const filter = (shown: { playlist: Playlist }) =>
+    state.view === "playlist" && state.currentPlaylist?.playlist.id === shown.playlist.id ? {} : { playlistFilter: "" };
   if (isReachable()) {
     try {
       const data = await api.playlist(id);
       saveSnapshot(account, `playlist:${id}`, data);
-      setState({ currentPlaylist: data, view: "playlist" });
+      setState({ ...filter(data), currentPlaylist: data, view: "playlist" });
       return;
     } catch (err) {
       if (!isNetworkError(err)) throw err;
@@ -500,7 +509,7 @@ export async function openPlaylist(id: number): Promise<void> {
   const stored = await offlinePlaylist(account, id);
   // not a NetworkError: someone asked for this playlist, so say why it does not open
   if (!stored) throw new Error("that playlist is not stored on this device yet");
-  setState({ currentPlaylist: stored, view: "playlist" });
+  setState({ ...filter(stored), currentPlaylist: stored, view: "playlist" });
 }
 
 /**

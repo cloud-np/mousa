@@ -10,6 +10,12 @@
  * server would not). The server's ticker only ends a track a few seconds after its clock
  * says it is over, for when nobody is listening.
  *
+ * The same goes for a press on the device that plays: a list started, next, previous, resume.
+ * Waiting for the server's answer put a round trip — and, with a long queue, a megabyte of
+ * state — between the tap and the music. So the device that will play (wouldPlayHere) starts
+ * the track itself, inside the tap (playNow, resumeHere), and the command goes to the server
+ * alongside; the answer, naming the same track, then changes nothing that is heard.
+ *
  * There is exactly one <audio> element for the life of the page, and a track change only
  * swaps its `src` and calls play() in the same task. iOS lets a page keep playing in the
  * background (lock screen, CarPlay) only while that element stays "blessed" by an earlier
@@ -52,6 +58,7 @@ import {
   isStaleFrame,
   metadataSeekTarget,
   playbackMoved,
+  predictPlaysHere,
   stallAction,
   withCurrentItem,
   withPosition,
@@ -109,7 +116,11 @@ export function isPlayable(item: QueueItem): boolean {
   return canPlayItem(item, isCached(item.track.id), isReachable());
 }
 
-/** A track the engine moved on to by itself, not confirmed by the server yet. */
+/**
+ * A track the engine moved to without the server — by itself (the last one ended, or failed),
+ * or for a command given here that the server has not answered yet (playNow: a list started,
+ * next, previous) — not confirmed by the server yet.
+ */
 interface Advance {
   /** updatedAt of the state it moved on from: frames no newer than that describe the past */
   fromUpdatedAt: number;
@@ -120,6 +131,17 @@ interface Advance {
    * the server confirmed it): the server's answer to those is old news (see isStaleFrame).
    */
   passed: Array<{ trackId: number; queueIndex: number }>;
+  /**
+   * A new queue started here (a list, a row): its session is made up on this device, so the
+   * server's answer confirms it by the track alone — its queue indices may differ (it leaves
+   * out what its library no longer knows) — and nothing is reported against it meanwhile.
+   */
+  start?: boolean;
+  /**
+   * That start failed (stuck, gone, would not decode) before the answer came: there is no
+   * queue to move on in yet, so the answer, once here, is moved on from (see sync).
+   */
+  failed?: boolean;
 }
 
 /** A PUT /sync this device sent, and when (performance.now()). */
@@ -174,6 +196,12 @@ class AudioEngine {
    * are stale and must not drag the element back.
    */
   private advance: Advance | null = null;
+  /**
+   * Play or pause pressed here and shown at once (resumeHere, pauseHere), on the state with this
+   * updatedAt: until the server's answer, a frame no newer than it that says otherwise is old
+   * news — a heartbeat sent just before the press would start the music it had just stopped.
+   */
+  private intent: { playing: boolean; fromUpdatedAt: number } | null = null;
   private confirmTimer: ReturnType<typeof setTimeout> | null = null;
   /** When (performance.now()) the engine last told the server its position. */
   private lastReportAt = -Infinity;
@@ -278,6 +306,11 @@ class AudioEngine {
     return this.advance !== null;
   }
 
+  /** A list started here (playNow with `start`) that the server has not answered yet. */
+  get hasPendingStart(): boolean {
+    return this.advance?.start === true;
+  }
+
   /** The volume the user set that the server has not taken yet, if any. */
   get pendingVolumeLevel(): number | null {
     return this.pendingVolume;
@@ -287,9 +320,31 @@ class AudioEngine {
    * Whether a server frame describes the past: it still shows the item the engine moved on
    * from, and is no newer than the state it moved on from. applyPlayer drops those.
    */
-  isStale(state: PlayerState): boolean {
+  isStale(state: Pick<PlayerState, "queueIndex" | "updatedAt" | "isPlaying"> & { track: { id: number } | null }): boolean {
+    const intent = this.intent;
+    if (intent && typeof state.updatedAt === "number" && state.updatedAt <= intent.fromUpdatedAt && state.isPlaying !== intent.playing) {
+      return true;
+    }
     const current = this.state;
     return isStaleFrame(state, this.advance, current ? { trackId: current.track?.id ?? null, queueIndex: current.queueIndex } : null);
+  }
+
+  /**
+   * Whether play pressed here now will play here (predictPlaysHere: the server's claimFor rule,
+   * as far as this device can tell). Only then does a command start the audio inside the tap.
+   */
+  wouldPlayHere(state: PlayerState | null = this.state): boolean {
+    if (!state) return false;
+    if (this.isActiveHere(state)) return true;
+    const holder = state.activeDevice ?? null;
+    const devices = getState().devices.length > 0 ? getState().devices : (state.devices ?? []);
+    return predictPlaysHere({
+      holderId: holder?.id ?? null,
+      thisDeviceId: thisDevice.id,
+      isPlaying: state.isPlaying,
+      holderConnected: holder !== null && devices.some((device) => device.id === holder.id),
+      pausedForMs: Date.now() - state.positionUpdatedAt,
+    });
   }
 
   /** Forget a local advance (the local transport hands playback back and takes the server's word). */
@@ -332,13 +387,22 @@ class AudioEngine {
     const updatedAt = typeof state.updatedAt === "number" ? state.updatedAt : null;
     const newUpdate = updatedAt === null || updatedAt !== this.lastUpdatedAt;
     let confirmsAdvance = false;
+    let failedStart = false;
     const advance = this.advance;
     if (advance && (updatedAt === null || updatedAt > advance.fromUpdatedAt)) {
       // anything newer than the state the engine moved on from is the server's answer — to
       // us (it confirms the item we started) or to someone else (and then it wins)
-      confirmsAdvance = state.track?.id === advance.toTrackId && state.queueIndex === advance.toQueueIndex;
+      confirmsAdvance = state.track?.id === advance.toTrackId && (advance.start === true || state.queueIndex === advance.toQueueIndex);
+      failedStart = confirmsAdvance && advance.failed === true;
+      this.clearAdvance();
+    } else if (advance?.start && !own) {
+      // a start not answered yet, replaced by a state built on this device (the server went out
+      // of reach on the way and the local transport took the list over): that one plays now
       this.clearAdvance();
     }
+    // the answer to a play or pause pressed here (or anything newer), or the local transport's
+    // own state: the press is no longer the thing to hold on to
+    if (this.intent && (updatedAt === null || updatedAt > this.intent.fromUpdatedAt || !own)) this.intent = null;
     this.lastUpdatedAt = updatedAt;
     this.state = state;
     this.anchor = { positionMs: state.positionMs, at: performance.now(), playing: state.isPlaying, durationMs: state.durationMs };
@@ -355,6 +419,12 @@ class AudioEngine {
     // would stop playback instead of skipping the track.
     if (!own && ((trackId !== this.loadedTrackId && trackId !== null) || (state.isPlaying && !previous?.isPlaying))) {
       this.failedTracks = 0;
+    }
+    // the track a list started here on could not play, and this is the server's queue for it at
+    // last: go on from it to the next one that can, as if it had failed just now
+    if (failedStart && trackId !== null && trackId === this.loadedTrackId && state.isPlaying) {
+      this.advanceLocally("skip");
+      return;
     }
     // a track that could not load offline gets another chance once it can (online again, or downloaded)
     // a track the server picked arrives after a round trip anyway: worth opening the device's
@@ -445,6 +515,7 @@ class AudioEngine {
     this.state = null;
     this.lastUpdatedAt = null;
     this.clearAdvance();
+    this.intent = null;
     this.disarmWatchdog();
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
@@ -530,6 +601,121 @@ class AudioEngine {
         console.warn("[mousa] could not move playback to this device:", err.message);
         if (epoch === this.epoch) this.takeServerState();
       });
+  }
+
+  /**
+   * Play `next` here at once — a state built on this device for a command the server has not
+   * answered yet: a list started (`start`), next, previous. Call it inside the gesture, once
+   * wouldPlayHere() said yes: the source is swapped and play() called in this task (from the
+   * device's copy when it has one ready, else the stream), and the state goes through the app,
+   * so the player bar, the lock screen and the queue show it in the same frame. The caller
+   * sends the command; its answer naming the same track is taken without touching the audio
+   * (sync: it confirms the advance), and frames from before it are old news (isStale). An
+   * answer naming another track or device wins, as any server state does.
+   *
+   * This is what the engine does by itself at the end of a track (advanceLocally), for a press.
+   */
+  playNow(next: PlayerState, { start = false }: { start?: boolean } = {}): void {
+    const track = next.track;
+    if (!track) return;
+    // the gesture blesses the element (iOS); this play() is inside it
+    this.primed = true;
+    this.disarmWatchdog();
+    const held = this.state;
+    // a step on top of one the server has not confirmed yet chains, as the engine's own moves do
+    const earlier = start || this.advance?.start ? null : this.advance;
+    const advance: Advance = {
+      fromUpdatedAt: earlier?.fromUpdatedAt ?? held?.updatedAt ?? next.updatedAt,
+      toTrackId: track.id,
+      toQueueIndex: next.queueIndex,
+      passed: earlier ? [...earlier.passed, { trackId: earlier.toTrackId, queueIndex: earlier.toQueueIndex }] : [],
+      ...(start ? { start: true } : {}),
+    };
+    this.advance = advance;
+    // someone chose this: a fresh run of failures starts (see sync)
+    this.failedTracks = 0;
+    this.state = next;
+    this.anchor = { positionMs: next.positionMs, at: performance.now(), playing: next.isPlaying, durationMs: next.durationMs };
+    if (track.id === this.loadedTrackId && !this.unloadable && this.el.getAttribute("src") && !this.el.error) {
+      // the same file again (the row of the track that plays): from its start
+      this.seekElement(0);
+    } else {
+      // A stored copy whose URL is not open yet is worth the few milliseconds it takes to open
+      // (no network at all) — in front. In the background, where iOS may suspend a page the
+      // moment its audio stops, the source has to be set in this task: the stream it is.
+      this.load(track.id, { preferStored: typeof document === "undefined" || document.visibilityState === "visible" });
+    }
+    if (next.isPlaying) this.play();
+    this.apply?.(next, "local");
+    // a step on the server's queue is looked into if it goes unconfirmed (the command got lost
+    // on the way): the server is told where this device went (checkConfirm). A start has no
+    // server queue to report against — the caller deals with its command failing (dropPending).
+    if (!start) this.armConfirm(advance);
+  }
+
+  /**
+   * Resume pressed here, where this device plays (or will: wouldPlayHere): the element goes on
+   * at once, inside the gesture, from where it stopped — the server resumes from the same place
+   * (the pause told it where that was) and its answer confirms it. False when it cannot be done
+   * here and the caller just waits for the server, as before: nothing loaded, another device
+   * plays, or paused on the very end of a track (the server goes on to the next one then).
+   */
+  resumeHere(): boolean {
+    const state = this.state;
+    if (!state?.track || !this.wouldPlayHere(state)) return false;
+    if (state.isPlaying && !this.el.paused) return false;
+    const positionMs = this.heardPosition(state);
+    if (state.durationMs > 0 && positionMs >= state.durationMs - DRIFT_TOLERANCE_MS) return false;
+    this.primed = true;
+    const resumed: PlayerState = { ...withPosition(state, positionMs, true, Date.now()), activeDevice: { id: thisDevice.id, name: thisDevice.name } };
+    this.intent = { playing: true, fromUpdatedAt: state.updatedAt };
+    this.state = resumed;
+    this.anchor = { positionMs: resumed.positionMs, at: performance.now(), playing: true, durationMs: resumed.durationMs };
+    // a remote control taking playback over has no source yet: from where the clock says
+    if (this.loadedTrackId !== state.track.id || this.unloadable || this.el.error) this.load(state.track.id);
+    this.play();
+    this.apply?.(resumed, "local");
+    return true;
+  }
+
+  /**
+   * The command a playNow() was for failed (the server refused it, or never had it): forget
+   * the move, so the server's state — fetched by the caller — is followed again.
+   */
+  dropPending(): void {
+    if (this.advance) this.clearAdvance();
+    this.intent = null;
+  }
+
+  /**
+   * Pause pressed here: the sound stops now (whichever device this is, nothing plays here
+   * after it), and the state says paused at once — at the element's own position — so the
+   * player bar, the lock screen and the next press of the toggle (play, not pause again) agree
+   * with what is heard. The caller tells the server; its answer confirms it.
+   */
+  pauseHere(): void {
+    this.pauseElement();
+    const state = this.state;
+    if (!state?.track || !state.isPlaying) return;
+    this.intent = { playing: false, fromUpdatedAt: state.updatedAt };
+    const paused = withPosition(state, this.heardPosition(state), false, Date.now());
+    this.state = paused;
+    this.anchor = { positionMs: paused.positionMs, at: performance.now(), playing: false, durationMs: paused.durationMs };
+    this.disarmWatchdog();
+    this.apply?.(paused, "local");
+  }
+
+  /**
+   * A step's command may not have reached the server (the network failed on the way, the
+   * server answering again): look now rather than in CONFIRM_AFTER_MS — if the server still
+   * holds the item left, it is told where this device went.
+   */
+  recheckPending(): void {
+    const advance = this.advance;
+    if (!advance || advance.start) return;
+    if (this.confirmTimer) clearTimeout(this.confirmTimer);
+    this.confirmTimer = null;
+    void this.checkConfirm(advance);
   }
 
   /** This device's identity (for the UI: "Playing on …"). */
@@ -957,6 +1143,14 @@ class AudioEngine {
     if (!state?.track || fromTrackId === null || state.track.id !== fromTrackId) return;
     this.disarmWatchdog();
     const now = Date.now();
+
+    if (this.advance?.start) {
+      // A list started here, not answered yet: its queue is made up on this device, and moving
+      // on in it would leave the server's answer (still naming this track) looking like old
+      // news. Wait for that answer — it is a round trip away — and move on from it (sync).
+      this.advance.failed = true;
+      return;
+    }
 
     if (reason === "ended" && state.repeat === "one") {
       this.anchor = { positionMs: 0, at: performance.now(), playing: true, durationMs: state.durationMs };

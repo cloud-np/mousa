@@ -18,6 +18,7 @@ import { jobWorking } from "./imports.ts";
 import { renderImportRegions, renderImportSkeleton } from "./import-view.ts";
 import { markOfflineRows, markPlayerCached, renderNetBar, renderOfflinePanel } from "./offline-ui.ts";
 import { discoverViewKey, renderDiscover } from "./discover-view.ts";
+import { filterWords, trackMatches } from "./text-filter.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -113,6 +114,8 @@ const ICON_PATHS: Record<string, string> = {
   person: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 4c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm0 14c-2.03 0-4.43-.82-6.14-2.88C7.55 15.8 9.68 15 12 15s4.45.8 6.14 2.12C16.43 19.18 14.03 20 12 20z"/>',
   cloudOff: '<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/>',
   offlinePin: '<path d="M12,2C6.5,2,2,6.5,2,12s4.5,10,10,10s10-4.5,10-10S17.5,2,12,2z M17,18H7v-2h10V18z M10.3,14L7,10.7l1.4-1.4l1.9,1.9 l5.3-5.3L17,7.3L10.3,14z"/>',
+  // the queue's drag grips (Material's drag_indicator)
+  dragHandle: '<path d="M11 18c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm-2-8c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0-6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm6 4c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
 };
 
 export function icon(name: string): string {
@@ -246,8 +249,9 @@ function trackRow(track: Track, options: { index?: number; playlistId?: number; 
 }
 
 /**
- * The row's "⋯": on a phone it stands in for the hover actions and opens the track's action
- * sheet (mobile.ts). Hidden on wider screens, where the row's own buttons are there.
+ * The row's "⋯": the song's menu (menu.ts) — the one a right-click opens, under the button on
+ * wider screens (shown on hover, beside the row's own buttons), the action sheet on a phone,
+ * where it stands in for those buttons.
  */
 function rowMore(track: Track, playlistId?: number): string {
   return `<button class="icon-btn row-more" data-action="track-menu" data-id="${track.id}"${
@@ -351,7 +355,7 @@ function searchResultRow(result: SearchResult, index: number): string {
     ? `<span class="pill ok">${icon("check")} In library</span>`
     : `<span class="pill">${result.kind === "song" ? "Song" : "Video"}</span>`;
   return `
-    <li class="result-row">
+    <li class="result-row" data-video="${esc(result.videoId)}">
       <span class="col-index">${index + 1}</span>
       <div class="col-art">${art({ artUrl: null, thumbnailUrl: result.thumbnailUrl, title: result.title }, "art art-sm")}</div>
       <div class="col-main">
@@ -594,8 +598,21 @@ function renderPlaylist(state: AppState): string {
         <button class="btn" data-action="shuffle-play" data-source="playlist" data-id="${playlist.id}">${icon("shuffle")}<span>Shuffle</span></button>
         <button class="btn" data-action="rename-playlist" data-id="${playlist.id}">Rename</button>
         <button class="btn danger" data-action="delete-playlist" data-id="${playlist.id}">Delete</button>
+        <button class="icon-btn" data-action="playlist-menu" data-id="${playlist.id}" title="More options" aria-label="More options for ${esc(playlist.name)}">${icon("more")}</button>
       </div>
     </header>
+
+    ${
+      // the rows it does not match are hidden in place as it is typed in (applyPlaylistFilter)
+      tracks.length > 0
+        ? `<div class="search-bar compact playlist-search">
+             ${icon("search")}
+             <input id="playlist-filter" type="search" placeholder="Search in this playlist" aria-label="Search in this playlist"
+                    value="${esc(state.playlistFilter)}" autocomplete="off" spellcheck="false" />
+             <span class="playlist-filter-count small muted" aria-live="polite"></span>
+           </div>`
+        : ""
+    }
 
     <ul class="track-list" data-playlist-id="${playlist.id}">
       ${tracks
@@ -623,7 +640,43 @@ function renderPlaylist(state: AppState): string {
         })
         .join("")}
     </ul>
+    <div class="empty playlist-nomatch" hidden>
+      <h2>No songs found</h2>
+      <p class="muted">Nothing in this playlist matches “<span class="nomatch-query"></span>”.</p>
+    </div>
     ${tracks.length === 0 ? `<div class="empty"><h2>Nothing in this playlist yet</h2><p class="muted">Downloads still in progress will appear here as they finish.</p></div>` : ""}`;
+}
+
+/**
+ * The search inside a playlist. The rows it does not match are hidden in place — never a
+ * rebuilt list per key, which for a 2,000-song playlist a phone feels — and the rest keep
+ * their numbers in the playlist. A row still plays the whole playlist from that song, as in
+ * Spotify. Dragging to reorder waits while a filter hides rows (a drop between two shown rows
+ * would not say where among the hidden ones it goes).
+ */
+function applyPlaylistFilter(state: AppState): void {
+  const list = document.querySelector<HTMLElement>("#view .track-list[data-playlist-id]");
+  const tracks = state.currentPlaylist?.tracks;
+  if (!list || !tracks) return;
+  const words = filterWords(state.playlistFilter);
+  const filtering = words.length > 0;
+  let shown = 0;
+  // the rows are the tracks, in order
+  list.querySelectorAll<HTMLElement>(":scope > .track-row").forEach((row, i) => {
+    const track = tracks[i];
+    const match = !!track && trackMatches(track, words);
+    if (row.hidden === match) row.hidden = !match;
+    row.draggable = !filtering;
+    if (match) shown++;
+  });
+  const count = document.querySelector("#view .playlist-filter-count");
+  if (count) count.textContent = filtering ? `${shown} of ${tracks.length}` : "";
+  const none = document.querySelector<HTMLElement>("#view .playlist-nomatch");
+  if (none) {
+    none.hidden = !filtering || shown > 0;
+    const query = none.querySelector(".nomatch-query");
+    if (query) query.textContent = state.playlistFilter.trim();
+  }
 }
 
 function renderDownloads(state: AppState): string {
@@ -811,7 +864,7 @@ function buildPlayerBar(bar: HTMLElement): void {
     <div class="np-head">
       <button class="icon-btn np-close" data-action="np-close" title="Close" aria-label="Close Now Playing">${icon("chevronDown")}</button>
       <div class="np-label small upper">Now playing</div>
-      <span class="np-spacer"></span>
+      <button class="icon-btn np-more" data-action="now-playing-menu" title="More options" aria-label="More options for this song">${icon("more")}</button>
     </div>
     <div class="pb-left"></div>
 
@@ -1011,17 +1064,57 @@ export function paintVolume(percent: number): void {
   volume?.style.setProperty("--fill", `${Math.max(0, Math.min(100, percent))}%`);
 }
 
-function queueRow(item: QueueItem, cls: string, removable: boolean): string {
+/**
+ * One entry of the queue drawer. `upcoming` entries can be removed and dragged to another place
+ * among the upcoming ones (queue-drag.ts: by the grip, or with the mouse anywhere on the row).
+ */
+function queueRow(item: QueueItem, cls: string, { removable = false, upcoming = false } = {}): string {
   const missing = missingAttrs(item.track);
   return `
-          <li class="queue-row ${cls} ${missing.cls}" data-action="jump-queue" data-index="${item.index}" data-track="${item.track.id}"${missing.title}>
+          <li class="queue-row ${cls} ${missing.cls}${upcoming ? " upcoming" : ""}" data-action="jump-queue" data-index="${item.index}" data-track="${item.track.id}"${missing.title}>
             <div class="col-art">${art(item.track, "art art-sm")}</div>
             <div class="col-main">
               <div class="t-title">${esc(item.track.title)}</div>
               <div class="small muted">${esc(item.track.artist)}</div>
             </div>
-            ${removable ? `<button class="icon-btn tiny" data-action="remove-queue" data-index="${item.index}" title="Remove">${icon("close")}</button>` : ""}
+            <div class="queue-row-actions">
+              ${removable ? `<button class="icon-btn tiny" data-action="remove-queue" data-index="${item.index}" title="Remove from queue" aria-label="Remove ${esc(item.track.title)} from the queue">${icon("close")}</button>` : ""}
+              ${upcoming ? `<span class="queue-grip" title="Drag to move" aria-hidden="true">${icon("dragHandle")}</span>` : ""}
+            </div>
           </li>`;
+}
+
+/** A song found by the drawer's "Add songs" field: added to the end (the row) or next (its button). */
+function queueAddRow(track: Track): string {
+  const missing = missingAttrs(track);
+  return `
+          <li class="queue-row add-row ${missing.cls}" data-action="queue-add" data-id="${track.id}"${missing.title}>
+            <div class="col-art">${art(track, "art art-sm")}</div>
+            <div class="col-main">
+              <div class="t-title">${esc(track.title)}</div>
+              <div class="small muted">${esc(track.artist || "Unknown artist")}</div>
+            </div>
+            <div class="queue-row-actions">
+              ${button("queue-next", "Play next", { id: track.id }, "icon-btn tiny", "queue")}
+              ${button("queue-add", "Add to queue", { id: track.id }, "icon-btn tiny", "queueAdd")}
+            </div>
+          </li>`;
+}
+
+/** Where the music is from, for the drawer: a playlist's name, the library, an artist. */
+function contextLabel(state: AppState, context: string | null | undefined): string {
+  if (!context) return "";
+  if (context === "library") return "Your library";
+  if (context.startsWith("artist:")) return context.slice("artist:".length);
+  if (context.startsWith("playlist:")) {
+    const id = Number(context.slice("playlist:".length));
+    return state.playlists.find((p) => p.id === id)?.name ?? "";
+  }
+  return "";
+}
+
+function songCount(n: number): string {
+  return `${n.toLocaleString()} song${n === 1 ? "" : "s"}`;
 }
 
 /**
@@ -1058,34 +1151,83 @@ export function queueInPlayOrder(player: PlayerState | null): {
   };
 }
 
-/** Returns whether the drawer's DOM was actually rewritten. */
-function renderQueue(state: AppState): boolean {
-  const drawer = document.getElementById("queue");
-  if (!drawer) return false;
-  const player = state.player;
-  const { current, upcoming: next, played, exact } = queueInPlayOrder(player);
-  const upcoming = current ? [current, ...next] : next;
-  const stopped = !!player && !player.track && upcoming.length > 0;
-  drawer.classList.toggle("open", state.queueOpen);
-  return setHtml(
-    drawer,
-    `
+/** While a queue entry is dragged (queue-drag.ts), the lists hold still: a redraw would pull the row from under the pointer. */
+let queueHeld = false;
+
+export function holdQueue(held: boolean): void {
+  queueHeld = held;
+  if (held) return;
+  // let go: drawn again from the state, whatever arrived meanwhile — and even if nothing did,
+  // since the dragged row was moved by hand (a refused move must put it back)
+  const lists = document.querySelector("#queue .queue-lists");
+  if (lists) lastHtml.delete(lists);
+  renderQueue(getState());
+}
+
+/**
+ * The drawer's frame, built once: the "Add songs" field keeps what is typed, and its focus,
+ * while the lists under it are redrawn.
+ */
+function buildQueueDrawer(drawer: HTMLElement): void {
+  drawer.innerHTML = `
     <header class="drawer-head">
       <h2>Queue</h2>
       <div class="row gap">
-        <button class="btn small ghost" data-action="clear-queue">Clear</button>
-        <button class="icon-btn" data-action="toggle-queue" title="Close">${icon("close")}</button>
+        <button class="btn small ghost queue-clear" data-action="clear-queue" title="Remove every song but the one playing">Clear queue</button>
+        <button class="icon-btn" data-action="toggle-queue" title="Close (q)" aria-label="Close the queue">${icon("close")}</button>
       </div>
     </header>
     <div class="drawer-body">
-      <h3 class="small upper muted">${stopped ? "Stopped — play starts here" : "Now playing"}</h3>
-      <ul class="queue-list">
-        ${
-          upcoming.length === 0
-            ? `<li class="muted small pad">Queue is empty</li>`
-            : upcoming.map((item, i) => queueRow(item, i === 0 && current ? "current" : "", true)).join("")
-        }
-      </ul>
+      <div class="queue-add">
+        <div class="search-bar compact">
+          ${icon("search")}
+          <input id="queue-add-input" type="search" placeholder="Add songs from your library" aria-label="Find songs to add to the queue"
+                 autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="queue-add-results"></div>
+      </div>
+      <div class="queue-lists"></div>
+    </div>`;
+}
+
+function queueAddResults(state: AppState): string {
+  const { query, results, loading } = state.queueSearch;
+  if (!query.trim()) return "";
+  if (!state.reachable) return `<p class="small muted pad">Adding to the queue needs the server — you're offline.</p>`;
+  if (results.length === 0) return loading ? "" : `<p class="small muted pad">No songs in your library match “${esc(query.trim())}”.</p>`;
+  return `<ul class="queue-list">${results.map(queueAddRow).join("")}</ul>`;
+}
+
+function queueLists(state: AppState): string {
+  const player = state.player;
+  const { current, upcoming, played, exact } = queueInPlayOrder(player);
+  const stopped = !!player && !player.track && upcoming.length > 0;
+  const from = contextLabel(state, player?.context);
+  const heading = (title: string, note = "") =>
+    `<h3 class="small upper muted">${esc(title)}${note ? `<span class="queue-note"> · ${esc(note)}</span>` : ""}</h3>`;
+  if (!current && upcoming.length === 0 && played.length === 0) {
+    return `
+      <div class="queue-empty">
+        <h3>Your queue is empty</h3>
+        <p class="small muted">Find songs above, or pick <strong>Add to queue</strong> on any song or playlist — right-click it, or its ⋯.</p>
+      </div>`;
+  }
+  // stopped (the queue ran out): the first upcoming one is where play starts again
+  const next = stopped ? upcoming.slice(1) : upcoming;
+  const head = current ?? (stopped ? upcoming[0] : undefined);
+  return `
+      ${
+        head
+          ? `${heading(stopped ? "Stopped — play starts here" : "Now playing", from && `from ${from}`)}
+             <ul class="queue-list">${queueRow(head, current ? "current" : "", { removable: true, upcoming: stopped })}</ul>`
+          : ""
+      }
+      ${heading("Next up", next.length > 0 ? `${songCount(next.length)} · ${fmtDuration(totalDuration(next.map((item) => item.track)))}` : "")}
+      ${
+        next.length > 0
+          ? `<ul class="queue-list" data-queue-upcoming>${next.map((item) => queueRow(item, "", { removable: true, upcoming: true })).join("")}</ul>`
+          : `<p class="small muted pad">Nothing after this song. Add some from the field above.</p>`
+      }
       ${
         !exact
           ? `<p class="small muted pad">Shuffle is on: this is the list order — this server does not say which song it will pick next.</p>`
@@ -1093,12 +1235,29 @@ function renderQueue(state: AppState): boolean {
       }
       ${
         played.length > 0
-          ? `<h3 class="small upper muted">Played</h3>
-             <ul class="queue-list dim">${played.map((item) => queueRow(item, "", false)).join("")}</ul>`
+          ? `${heading("Played")}
+             <ul class="queue-list dim">${played.map((item) => queueRow(item, "")).join("")}</ul>`
           : ""
-      }
-    </div>`,
-  );
+      }`;
+}
+
+/** Returns whether the drawer's lists were actually rewritten. */
+function renderQueue(state: AppState): boolean {
+  const drawer = document.getElementById("queue");
+  if (!drawer) return false;
+  drawer.classList.toggle("open", state.queueOpen);
+  // A closed drawer is only slid off-screen, so its rows are laid out like any others. Drawn
+  // on every queue or track change, a long queue (a 2,000-song playlist is a megabyte of
+  // rows) held a phone's main thread for most of a second after every tap — and the audio
+  // the tap had just started waited behind it. So it is drawn when it opens, and while open.
+  if (!state.queueOpen) return false;
+  if (!drawer.querySelector(".queue-lists")) buildQueueDrawer(drawer);
+  const added = setHtml(drawer.querySelector(".queue-add-results"), queueAddResults(state));
+  const clear = drawer.querySelector<HTMLButtonElement>(".queue-clear");
+  // nothing but (at most) the song that plays: nothing to clear
+  if (clear) clear.disabled = (state.player?.queue.length ?? 0) <= (state.player?.track ? 1 : 0);
+  if (queueHeld) return added;
+  return setHtml(drawer.querySelector(".queue-lists"), queueLists(state)) || added;
 }
 
 function renderToast(state: AppState): void {
@@ -1137,6 +1296,7 @@ export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
   const regions =
     state.view === "import" && state.reachable ? renderImportRegions(state, drawn || all ? undefined : changed) : false;
   const viewChanged = drawn || regions;
+  if (state.view === "playlist" && (viewChanged || has("playlistFilter"))) applyPlaylistFilter(state);
   const trackId = state.player?.track?.id ?? null;
   if (viewChanged || trackId !== lastTrackId) {
     markCurrentRows(trackId);
@@ -1145,7 +1305,7 @@ export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
   if (has("player", "queueOpen", "autoplayBlocked")) renderPlayerBar(state);
   if (has("player", "devices")) refreshDevicesModal();
   if (has("player", "offlineRev")) markPlayerCached(state);
-  const queueDrawn = has("player", "queueOpen") ? renderQueue(state) : false;
+  const queueDrawn = has("player", "queueOpen", "queueSearch", "reachable", "playlists") ? renderQueue(state) : false;
   // "downloaded" / "not on this device" marks, in place like the current-track highlight:
   // a finished download only toggles classes, it never rebuilds a view
   if (viewChanged || queueDrawn || has("offlineRev", "reachable")) markOfflineRows(state.reachable);
@@ -1216,7 +1376,8 @@ export function renderPlaylistPicker(tracks: number[]): void {
     </div>`;
 }
 
-export function renderNewPlaylistModal(): void {
+/** A new, empty playlist — or, given tracks (a context menu's "Add to playlist › New playlist"), one with them in it. */
+export function renderNewPlaylistModal(tracks: number[] = []): void {
   const host = document.getElementById("modal");
   if (!host) return;
   host.classList.add("open");
@@ -1225,7 +1386,11 @@ export function renderNewPlaylistModal(): void {
       <h2>New playlist</h2>
       <div class="modal-new">
         <input id="new-playlist-name" type="text" placeholder="Playlist name" autofocus />
-        <button class="btn primary" data-action="create-playlist">Create</button>
+        ${
+          tracks.length > 0
+            ? `<button class="btn primary" data-action="create-playlist-for" data-tracks="${tracks.join(",")}">Create</button>`
+            : `<button class="btn primary" data-action="create-playlist">Create</button>`
+        }
       </div>
       <button class="btn ghost" data-action="close-modal">Cancel</button>
     </div>`;
