@@ -314,6 +314,10 @@ export function transferOwnership(fromUserId: string, toUserId: string): void {
     db.query("UPDATE download_targets SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
     // whole-playlist imports follow their playlists (which moved above)
     db.query("UPDATE import_jobs SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
+    // the look: the guest's theme only when the target has none; its background images always
+    db.query("UPDATE OR IGNORE user_themes SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
+    db.query("DELETE FROM user_themes WHERE user_id = ?").run(fromUserId);
+    db.query("UPDATE theme_backgrounds SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
     // a Spotify link only moves when the target has none (one link per account)
     db.query("UPDATE OR IGNORE spotify_links SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
     db.query("DELETE FROM spotify_links WHERE user_id = ?").run(fromUserId);

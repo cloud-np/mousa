@@ -9,9 +9,18 @@ import type {
   PlayerState as WirePlayerState,
   Playlist,
   SearchResult,
+  ThemeBackground,
+  ThemeSettings,
 } from "../../server/src/types.ts";
+import type { TrackSortKey } from "../../server/src/track-sort.ts";
 
 export type { DeviceInfo, ImportJob, ImportJobTrack };
+
+/** Every /api/theme answer: the account's look (null: the default) and its background images. */
+export interface ThemeAnswer {
+  theme: ThemeSettings | null;
+  backgrounds: ThemeBackground[];
+}
 
 /** GET /api/spotify/status — whether Connect Spotify is set up, and whether this account is linked. */
 export interface SpotifyStatus {
@@ -83,7 +92,7 @@ export interface QueueItem {
  * and every reader falls back to plain queue order.
  */
 export interface PlayerState
-  extends Omit<WirePlayerState, "track" | "queue" | "playOrder" | "playOrderIndex" | "activeDevice" | "devices"> {
+  extends Omit<WirePlayerState, "track" | "queue" | "playOrder" | "playOrderIndex" | "activeDevice" | "devices" | "autoplay"> {
   track: Track | null;
   queue: QueueItem[];
   playOrder?: number[];
@@ -92,6 +101,8 @@ export interface PlayerState
   activeDevice?: DeviceInfo | null;
   /** The account's connected devices (also kept fresh by the SSE `devices` event). */
   devices?: DeviceInfo[];
+  /** Autoplay (more songs when the queue runs out); older servers and offline queues leave it out. */
+  autoplay?: boolean;
 }
 
 /** PUT /api/player/sync body. */
@@ -304,6 +315,17 @@ async function requestFull<T>(path: string, init: RequestInit = {}, timeoutMs = 
 }
 
 export const api = {
+  // the Theme page (theme.ts), per account
+  theme: () => request<ThemeAnswer>("/api/theme"),
+  saveTheme: (theme: ThemeSettings) => request<ThemeAnswer>("/api/theme", { method: "PUT", body: JSON.stringify(theme) }),
+  /** the picture itself is the body; a phone's upload of a large one takes a while */
+  uploadBackground: (image: Blob) =>
+    request<ThemeAnswer & { background: ThemeBackground }>(
+      "/api/theme/backgrounds",
+      { method: "POST", body: image, headers: { "Content-Type": image.type || "image/jpeg" } },
+      120_000,
+    ),
+  deleteBackground: (id: string) => request<ThemeAnswer>(`/api/theme/backgrounds/${encodeURIComponent(id)}`, { method: "DELETE" }),
   health: () =>
     request<{
       ok: boolean;
@@ -366,7 +388,8 @@ export const api = {
     request<{ cleared: number }>("/api/downloads/clear", { method: "POST", body: JSON.stringify({ status }) }),
 
   playlists: () => request<{ playlists: Playlist[] }>("/api/playlists"),
-  playlist: (id: number) => request<{ playlist: Playlist; tracks: Track[] }>(`/api/playlists/${id}`),
+  /** `addedAt[i]`: when `tracks[i]` went into the playlist (an older server leaves it out) */
+  playlist: (id: number) => request<{ playlist: Playlist; tracks: Track[]; addedAt?: number[] }>(`/api/playlists/${id}`),
   createPlaylist: (name: string, trackIds: number[] = []) =>
     request<Playlist>("/api/playlists", { method: "POST", body: JSON.stringify({ name, trackIds }) }),
   renamePlaylist: (id: number, name: string) =>
@@ -470,6 +493,8 @@ export const api = {
   setMuted: (muted: boolean) => request<PlayerState>("/api/player/mute", { method: "PUT", body: JSON.stringify({ muted }) }),
   shuffle: (enabled: boolean) => request<PlayerState>("/api/player/shuffle", { method: "PUT", body: JSON.stringify({ enabled }) }),
   repeat: (mode: "off" | "all" | "one") => request<PlayerState>("/api/player/repeat", { method: "PUT", body: JSON.stringify({ mode }) }),
+  autoplay: (enabled: boolean) =>
+    request<PlayerState>("/api/player/autoplay", { method: "PUT", body: JSON.stringify({ enabled }) }),
   /** one track, or several in that order (a playlist added to the queue) */
   queueAdd: (tracks: number | number[], next = false) =>
     request<PlayerState>("/api/player/queue", {
@@ -483,6 +508,9 @@ export const api = {
   /** an upcoming entry in front of another (`before`, both QueueItem.index; null: to the end), in play order */
   queueMove: (index: number, before: number | null, trackId: number) =>
     request<PlayerState>("/api/player/queue/move", { method: "POST", body: JSON.stringify({ index, before, trackId }) }),
+  /** the upcoming entries sorted by a field (`desc`: the other way round), or turned round */
+  queueSort: (by: TrackSortKey | "reverse", desc?: boolean) =>
+    request<PlayerState>("/api/player/queue/sort", { method: "POST", body: JSON.stringify({ by, desc }) }),
   /**
    * Tell the server where this device's audio actually is: which queue item, how far in,
    * playing or not. Used to re-anchor the server clock to the audible device (it fell behind

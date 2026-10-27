@@ -6,7 +6,7 @@
  * WebSocket, so no npm dependencies) and checks what only a browser can: the client wired to
  * the server. Signing in, every view drawing, a song playing and being heard, the player bar,
  * the queue drawer (dragging, adding, clearing), a right-click menu, the search inside a
- * playlist, the keyboard, a second device as a remote control, and the phone (Now Playing,
+ * playlist, the Theme page, the keyboard, a second device as a remote control, and the phone (Now Playing,
  * back, swipes).
  *
  * It is a smoke test on purpose: one pass per flow, waiting on state instead of sleeping. The
@@ -17,7 +17,7 @@
  * Usage:
  *   bun run e2e                            # against a server already listening on :8787
  *   BASE=http://localhost:8811 bun run e2e
- *   E2E_ONLY=player,mobile bun run e2e     # some of: signin boot library player queue keyboard devices mobile signout
+ *   E2E_ONLY=player,mobile bun run e2e     # some of: signin boot library player queue theme keyboard devices mobile signout
  *   HEADED=1 bun run e2e                   # watch it happen instead of headless
  *   CHROME=/path/to/chrome bun run e2e
  *
@@ -554,6 +554,8 @@ function uniqueName(prefix: string): string {
 async function resetPlayer(page: Page): Promise<void> {
   await page.api("/api/player/shuffle", PUT({ enabled: false }));
   await page.api("/api/player/repeat", PUT({ mode: "off" }));
+  // the queues here end where the test says (autoplay itself is covered by bun test)
+  await page.api("/api/player/autoplay", PUT({ enabled: false }));
   await page.api("/api/player/mute", PUT({ muted: false }));
   await page.api("/api/player/volume", PUT({ volume: 0.6 }));
   // and the page has heard it: its own idea of shuffle decides where a tap starts
@@ -582,6 +584,7 @@ const SECTIONS: [string, (ctx: Ctx) => Promise<void>][] = [
   ["library", library],
   ["player", player],
   ["queue", queue],
+  ["theme", theme],
   ["keyboard", keyboard],
   ["devices", devices],
   ["mobile", mobile],
@@ -758,7 +761,7 @@ async function boot({ browser, app, health }: Ctx): Promise<void> {
     stats: document.querySelector('#sidebar-stats')?.innerText ?? '',
     view: document.querySelector('#view').innerText,
   };`);
-  check("the app shell draws: the title, all seven views in the nav", shell.title.includes("mousa") && shell.nav === 7, `${shell.title}, ${shell.nav} nav items`);
+  check("the app shell draws: the title, all eight views in the nav", shell.title.includes("mousa") && shell.nav === 8, `${shell.title}, ${shell.nav} nav items`);
   check(
     LOGIN_REQUIRED ? "the sidebar shows the signed-in account" : "the sidebar shows the guest account",
     LOGIN_REQUIRED ? shell.account.toLowerCase().includes(E2E_EMAIL.toLowerCase()) : shell.account.includes("Guest"),
@@ -992,6 +995,31 @@ async function queue({ app, tracks }: Ctx): Promise<void> {
   );
 }
 
+// ---------------------------------------------------------------- theme
+
+async function theme({ app }: Ctx): Promise<void> {
+  section("theme page");
+  await app.click('[data-action="set-view"][data-view="theme"]');
+  await app.waitFor("document.querySelector('.theme-presets')", 5_000, "the Theme page");
+  await app.click('[data-action="theme-preset"][data-preset="daylight"]');
+  check(
+    "a preset recolours the app at once, and is saved to the account",
+    (await app.is("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#f6f6f4'", 3_000)) &&
+      (await app.is("fetch('/api/theme').then((r) => r.json()).then((a) => a.theme?.preset === 'daylight')", 5_000)),
+  );
+  await app.reload();
+  await app.ready();
+  check("…and a reload keeps it", await app.is("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#f6f6f4'", 5_000));
+  await app.click('[data-action="set-view"][data-view="theme"]');
+  await app.waitFor("document.querySelector('[data-action=\"theme-reset\"]')", 5_000, "the Theme page");
+  await app.click('[data-action="theme-reset"]');
+  check(
+    "Reset brings mousa's own look back",
+    (await app.is("getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#0b0b0d'", 3_000)) &&
+      (await app.is("fetch('/api/theme').then((r) => r.json()).then((a) => a.theme?.preset === 'mousa')", 5_000)),
+  );
+}
+
 // ---------------------------------------------------------------- keyboard
 
 async function keyboard({ app }: Ctx): Promise<void> {
@@ -1154,6 +1182,7 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
   const songs = tracks.slice(0, 3);
   const ids = songs.map((t) => t.id);
   await phone.api("/api/player/repeat", PUT({ mode: "off" }));
+  await phone.api("/api/player/autoplay", PUT({ enabled: false }));
   await phone.api("/api/player/play", PUT({ trackIds: ids, startIndex: 1, shuffle: false }));
   await phone.is(`document.querySelector('#playerbar > .pb-left .pb-title')?.innerText === ${JSON.stringify(songs[1]!.title)}`, 6_000);
   const settled = () => phone.is("!document.querySelector('.pb-stage') && !document.querySelector('#playerbar').classList.contains('swiping')", 5_000);

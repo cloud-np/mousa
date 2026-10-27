@@ -80,6 +80,8 @@ import { registerServiceWorker } from "./pwa.ts";
 import { installMobile, onTrackSwipe } from "./mobile.ts";
 import { installMenus } from "./menu.ts";
 import { installQueueDrag } from "./queue-drag.ts";
+import { applyStoredTheme, flushTheme, forgetTheme, loadTheme } from "./theme.ts";
+import { handleThemeAction, handleThemeChange, handleThemeInput } from "./theme-view.ts";
 import {
   bootstrap,
   compareAlbumOrder,
@@ -93,11 +95,14 @@ import {
   refreshPlaylists,
   refreshRecent,
   rememberPlayer,
+  setPlaylistSort,
   setSnapshotAccount,
   setState,
+  shownPlaylistTracks,
   subscribe,
   toast,
 } from "./store.ts";
+import { defaultDesc, isTrackSortKey } from "../../server/src/track-sort.ts";
 import {
   closeModal,
   noteSliderInput,
@@ -118,6 +123,8 @@ import {
 import type { SearchResult } from "../../server/src/types.ts";
 
 initToken();
+// the look this device showed last, before anything draws (the account's own follows: loadTheme)
+applyStoredTheme();
 // a 401 for want of the server token: ask for it (an installed app cannot get ?token=)
 onServerTokenRejected(() => renderTokenModal("rejected"));
 
@@ -378,6 +385,8 @@ function checkForChangesElsewhere(): void {
   if (Date.now() - elsewhereCheckedAt < ELSEWHERE_MIN_GAP_MS) return;
   elsewhereCheckedAt = Date.now();
   void guard("playlists", refreshPlaylistData);
+  // a theme changed on another device (edits made here and not saved yet win)
+  void guard("theme", loadTheme);
   requestSync("resume");
 }
 
@@ -495,8 +504,10 @@ async function switchAccount(): Promise<void> {
   const state = getState();
   const playlistId = state.view === "playlist" ? (state.currentPlaylist?.playlist.id ?? null) : null;
   setState({ player: null, recent: [], downloads: [], downloadsActive: 0, autoplayBlocked: false });
-  // imports and the Spotify link are per account too
+  // imports, the Spotify link and the look are per account too
   resetImports();
+  forgetTheme();
+  void guard("theme", loadTheme);
   updateMediaSession(null, 0);
   reconnectLive();
   await guard("account", async () => {
@@ -534,7 +545,8 @@ const READ_ONLY_MESSAGE = "That track belongs to the external library — it can
 function viewQueue(): { tracks: Track[]; context: string } {
   const state = getState();
   if (state.view === "playlist" && state.currentPlaylist) {
-    return { tracks: state.currentPlaylist.tracks, context: `playlist:${state.currentPlaylist.playlist.id}` };
+    // in the order the page shows it (its "Sort by"), as in Spotify
+    return { tracks: shownPlaylistTracks(state), context: `playlist:${state.currentPlaylist.playlist.id}` };
   }
   // Home has its own unfiltered list; the Library view plays what it shows
   if (state.view === "home") return { tracks: state.home.tracks, context: "library" };
@@ -765,10 +777,10 @@ async function playOne(trackId: number): Promise<void> {
   await startPlayback({ tracks: [track], startIndex: 0, context: null, offline });
 }
 
-/** A playlist's tracks without the server: the open one, else as the offline manifest last saw it. */
+/** A playlist's tracks without the server: the open one (as its page orders them), else as the offline manifest last saw it. */
 function storedPlaylistTracks(id: number): Track[] {
   const open = getState().currentPlaylist;
-  if (open?.playlist.id === id) return open.tracks;
+  if (open?.playlist.id === id) return shownPlaylistTracks();
   return manifestPlaylist(id)?.tracks ?? [];
 }
 
@@ -872,6 +884,9 @@ const ACTION_LABELS: Record<string, string> = {
   "queue-next-playlist": "Play next",
   "queue-add-playlist": "Add to queue",
   "clear-queue": "Clear queue",
+  "toggle-autoplay": "Autoplay",
+  "sort-queue": "Sort",
+  "save-playlist-sort": "Keep this order",
   "delete-track": "Delete",
 };
 
@@ -910,6 +925,11 @@ document.addEventListener("click", (event) => {
     stopAnd(() => handleDiscoverAction(action, target));
     return;
   }
+  // the Theme page's (theme-view.ts)
+  if (action.startsWith("theme-")) {
+    stopAnd(() => handleThemeAction(action, target));
+    return;
+  }
 
   switch (action) {
     case "set-view":
@@ -921,6 +941,7 @@ document.addEventListener("click", (event) => {
         // another tab or the car may have changed a playlist since the last look
         if (target.dataset.view === "playlists") await refreshPlaylists();
         if (target.dataset.view === "downloads") await refreshDownloads();
+        if (target.dataset.view === "theme") await loadTheme();
       });
       break;
 
@@ -973,7 +994,7 @@ document.addEventListener("click", (event) => {
         // the open playlist's tracks are on screen already: no round trip to fetch them again
         // (the button is on its page); any other playlist is asked for
         const shown = state.currentPlaylist;
-        const open = shown && shown.playlist.id === id ? shown.tracks : null;
+        const open = shown && shown.playlist.id === id ? shownPlaylistTracks(state) : null;
         let tracks = fromPlaylist ? open : listed;
         if (tracks === null) {
           if (playsLocally()) {
@@ -1017,7 +1038,7 @@ document.addEventListener("click", (event) => {
         const open = getState().currentPlaylist;
         const listed =
           open && open.playlist.id === id
-            ? open.tracks
+            ? shownPlaylistTracks()
             : isReachable()
               ? (await api.playlist(id as number)).tracks
               : storedPlaylistTracks(id as number);
@@ -1197,6 +1218,9 @@ document.addEventListener("click", (event) => {
       stopAnd(() => playerCall(() => api.repeat(next), localPlayer.cycleRepeat));
       break;
     }
+    case "toggle-autoplay":
+      stopAnd(() => playerCall(() => api.autoplay(!(getState().player?.autoplay ?? true)), localPlayer.needsServer));
+      break;
     case "toggle-mute": {
       const player = getState().player;
       // the muted flag travels on its own, so the level survives a mute/unmute round trip
@@ -1206,6 +1230,32 @@ document.addEventListener("click", (event) => {
     case "toggle-queue":
       setState({ queueOpen: !getState().queueOpen });
       break;
+    // "Sort by" on a playlist's page: kept on this device; the field in use, picked again, turns round
+    case "sort-playlist": {
+      const by = target.dataset.by;
+      const current = getState().playlistSorts[id as number];
+      if (by === "custom") setPlaylistSort(id as number, null);
+      else if (isTrackSortKey(by)) setPlaylistSort(id as number, { by, desc: current?.by === by ? !current.desc : defaultDesc(by) });
+      break;
+    }
+    // the sorted order becomes the playlist's own
+    case "save-playlist-sort": {
+      const playlistId = id as number;
+      const ids = shownPlaylistTracks().map((track) => track.id);
+      stopAnd(async () => {
+        await api.reorderPlaylist(playlistId, ids);
+        setPlaylistSort(playlistId, null);
+        await openPlaylist(playlistId);
+        toast("Saved as the playlist's order", "ok");
+      });
+      break;
+    }
+    case "sort-queue": {
+      const by = target.dataset.by;
+      if (by !== "reverse" && !isTrackSortKey(by)) break;
+      stopAnd(() => playerCall(() => api.queueSort(by), localPlayer.needsServer));
+      break;
+    }
     case "clear-queue":
       // everything but the song that plays (which plays on); stopped, everything
       stopAnd(() => playerCall(() => api.queueClear(true), localPlayer.needsServer));
@@ -1614,6 +1664,12 @@ document.addEventListener("change", (event) => {
     return;
   }
 
+  // the Theme page: the fade picked, a picture to upload (theme-view.ts)
+  if (target.id === "theme-fade" || target.id === "theme-upload") {
+    handleThemeChange(target);
+    return;
+  }
+
   // a chosen CSV / JSON export is read at once: a redraw cannot refill a file input
   if (target.id === "import-file") {
     const input = target as HTMLInputElement;
@@ -1655,6 +1711,8 @@ document.addEventListener("input", (event) => {
     filterTimer = window.setTimeout(() => void guard("filter", refreshLibrary), 300);
   }
   if (target.id === "playlist-filter") setState({ playlistFilter: (target as HTMLInputElement).value });
+  // the Theme page's colour pickers and sliders: the app follows as they move
+  if (target.id.startsWith("theme-") && target instanceof HTMLInputElement) handleThemeInput(target);
   if (target.id === "queue-add-input") {
     const query = (target as HTMLInputElement).value;
     const held = getState().queueSearch;
@@ -2155,6 +2213,7 @@ async function returnToSignIn(): Promise<void> {
   const leaving = deviceAccount;
   useDeviceAccount(null);
   forgetCachedAccount();
+  forgetTheme();
   if (leaving) await localDb.deleteSnapshots(leaving);
   try {
     sessionStorage.setItem(NOTICE_KEY, signOutNotice ?? "You were signed out — sign in again");
@@ -2187,6 +2246,9 @@ function followConnectivity(): void {
     setState({ reachable });
     if (!reachable) return;
     void refreshAccount().catch(() => null);
+    // theme edits made without the server go now; then the account's own, in case it changed
+    flushTheme();
+    void guard("theme", loadTheme);
     void guard("home", refreshHome);
     void guard("recent", refreshRecent);
     void guard("playlists", refreshPlaylistData);
@@ -2254,6 +2316,7 @@ void (async () => {
   followConnectivity();
   const player = await bootstrap();
   accountId = currentAccount()?.id ?? null;
+  void guard("theme", loadTheme);
   // the server's late answer to /api/me named another account than the cached one we started as
   // (signed out altogether: returnToSignIn() is already on it)
   if (accountId !== deviceAccount) {

@@ -15,6 +15,7 @@ import { coverUrl, type Track } from "./api.ts";
 import { placeAtPoint, placeBeside, placeUnder } from "./placement.ts";
 import { getState, subscribe } from "./store.ts";
 import { filterWords, textMatches } from "./text-filter.ts";
+import { defaultDesc, sortDirectionLabel, sortLabel, TRACK_SORT_KEYS } from "../../server/src/track-sort.ts";
 import { esc, icon } from "./ui.ts";
 
 interface MenuItem {
@@ -26,6 +27,10 @@ interface MenuItem {
   danger?: boolean;
   /** "Add to playlist": on wider screens the playlists open beside the menu instead */
   playlists?: boolean;
+  /** a choice of several ("Sort by"): ticked when it is the one in use */
+  checked?: boolean;
+  /** a few words after the label, dimmed ("A–Z") */
+  hint?: string;
 }
 
 type MenuEntry = MenuItem | "separator";
@@ -121,6 +126,46 @@ function resultMenu(result: SearchResult): Menu {
   };
 }
 
+function sortHead(sub: string): Menu["head"] {
+  return { art: `<div class="art art-sm art-fallback">${icon("sort")}</div>`, title: "Sort by", sub };
+}
+
+/**
+ * The open playlist's "Sort by", as Spotify's: its own order or a field; the field in use is
+ * ticked and picking it again turns it round. Sorted, its order can be kept as the playlist's own.
+ */
+function playlistSortMenu(playlist: Playlist): Menu {
+  const id = playlist.id;
+  const sort = getState().playlistSorts[id];
+  const entries: MenuEntry[] = [
+    { label: "Custom order", icon: sort ? "" : "check", action: "sort-playlist", data: { id, by: "custom" }, checked: !sort },
+    ...TRACK_SORT_KEYS.map((by): MenuItem => {
+      const on = sort?.by === by;
+      return { label: sortLabel(by), icon: on ? "check" : "", action: "sort-playlist", data: { id, by }, checked: on, hint: on ? sortDirectionLabel(sort) : undefined };
+    }),
+  ];
+  if (sort) entries.push(SEPARATOR, { label: "Keep this order", icon: "edit", action: "save-playlist-sort", data: { id } });
+  return { head: sortHead(playlist.name), entries };
+}
+
+/** The queue drawer's "Sort": the songs that come next, sorted once (the server reorders them). */
+function queueSortMenu(): Menu {
+  return {
+    head: sortHead("The songs that come next"),
+    entries: [
+      ...TRACK_SORT_KEYS.map((by): MenuItem => ({
+        label: sortLabel(by),
+        icon: "",
+        action: "sort-queue",
+        data: { by },
+        hint: sortDirectionLabel({ by, desc: defaultDesc(by) }),
+      })),
+      SEPARATOR,
+      { label: "Reverse order", icon: "swap", action: "sort-queue", data: { by: "reverse" } },
+    ],
+  };
+}
+
 /** A track the UI is showing, wherever it is listed. */
 function findTrack(id: number): Track | undefined {
   const state = getState();
@@ -155,6 +200,12 @@ export const MENU_TARGETS = [
 /** The menu for what `target` is in; null when it has none (the browser's menu then shows). */
 function menuFor(target: Element): Menu | null {
   const state = getState();
+  if (target.closest('[data-action="queue-sort-menu"]')) return queueSortMenu();
+  const sorting = target.closest<HTMLElement>('[data-action="sort-menu"][data-id]');
+  if (sorting) {
+    const open = state.currentPlaylist?.playlist;
+    return open && open.id === Number(sorting.dataset.id) ? playlistSortMenu(open) : null;
+  }
   if (target.closest('[data-action="now-playing-menu"], #playerbar .pb-left')) {
     const track = state.player?.track;
     return track ? trackMenu(track) : null;
@@ -199,6 +250,10 @@ function dataAttrs(data: MenuItem["data"]): string {
     .join("");
 }
 
+function hintHtml(item: MenuItem): string {
+  return item.hint ? `<span class="ctx-hint small muted">${esc(item.hint)}</span>` : "";
+}
+
 // ---------------------------------------------------------------- the phone's action sheet
 
 function openSheet(menu: Menu): void {
@@ -209,7 +264,7 @@ function openSheet(menu: Menu): void {
     .filter((entry): entry is MenuItem => entry !== SEPARATOR)
     .map(
       (item) =>
-        `<li><button class="sheet-item${item.danger ? " danger" : ""}" data-action="${item.action}"${dataAttrs(item.data)}>${icon(item.icon)}<span>${esc(item.label)}</span></button></li>`,
+        `<li><button class="sheet-item${item.danger ? " danger" : ""}${item.checked ? " checked" : ""}" data-action="${item.action}"${dataAttrs(item.data)}>${icon(item.icon)}<span>${esc(item.label)}</span>${hintHtml(item)}</button></li>`,
     )
     .join("");
   host.classList.add("open");
@@ -264,7 +319,10 @@ function itemHtml(entry: MenuEntry): string {
   if (entry.playlists) {
     return `<button class="ctx-item" role="menuitem" aria-haspopup="menu" aria-expanded="false" data-sub="playlists"${dataAttrs(entry.data)}>${label}<span class="ctx-chevron">${icon("chevronRight")}</span></button>`;
   }
-  return `<button class="ctx-item${entry.danger ? " danger" : ""}" role="menuitem" data-action="${entry.action}"${dataAttrs(entry.data)}>${label}</button>`;
+  if (entry.checked !== undefined) {
+    return `<button class="ctx-item${entry.checked ? " checked" : ""}" role="menuitemradio" aria-checked="${entry.checked}" data-action="${entry.action}"${dataAttrs(entry.data)}>${label}${hintHtml(entry)}</button>`;
+  }
+  return `<button class="ctx-item${entry.danger ? " danger" : ""}" role="menuitem" data-action="${entry.action}"${dataAttrs(entry.data)}>${label}${hintHtml(entry)}</button>`;
 }
 
 interface FloatOptions {
@@ -418,7 +476,7 @@ export function installMenus(): void {
   // the "⋯" buttons: under themselves on wider screens, the sheet on a phone; a second press closes
   document.addEventListener("click", (event) => {
     const button = (event.target as Element).closest<HTMLElement>(
-      '[data-action="track-menu"], [data-action="playlist-menu"], [data-action="now-playing-menu"]',
+      '[data-action="track-menu"], [data-action="playlist-menu"], [data-action="now-playing-menu"], [data-action="sort-menu"], [data-action="queue-sort-menu"]',
     );
     if (!button) return;
     event.preventDefault();

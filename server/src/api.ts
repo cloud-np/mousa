@@ -26,6 +26,7 @@ import {
   findPlaylistByName,
   findPlaylistBySource,
   getPlaylist,
+  getPlaylistAddedAt,
   getPlaylistTracks,
   listPlaylists,
   removeTrackFromPlaylist,
@@ -57,7 +58,19 @@ import {
 } from "./auth.ts";
 import { REQUIRE_LOGIN } from "./config.ts";
 import { matchTracks, type MatchResult } from "./matcher.ts";
+import {
+  addBackground,
+  backgroundFile,
+  deleteBackground,
+  getTheme,
+  listBackgrounds,
+  MAX_BACKGROUND_BYTES,
+  parseTheme,
+  resetTheme,
+  saveTheme,
+} from "./themes.ts";
 import { searchYtMusic, suggest } from "./ytmusic.ts";
+import { isTrackSortKey, TRACK_SORT_KEYS } from "./track-sort.ts";
 import { libraryShelves, moodPage, youtubeList, youtubeShelves } from "./discover.ts";
 import {
   hasSpotifyCredentials,
@@ -628,7 +641,8 @@ on("POST", "/api/playlists", async ({ req, userId }) => {
 on("GET", "/api/playlists/:id", ({ params, userId }) => {
   const playlist = getPlaylist(userId, Number(params.id));
   if (!playlist) fail(404, "not_found", "playlist not found");
-  return json({ playlist, tracks: getPlaylistTracks(playlist.id) });
+  // addedAt[i]: when tracks[i] went into this playlist
+  return json({ playlist, tracks: getPlaylistTracks(playlist.id), addedAt: getPlaylistAddedAt(playlist.id) });
 });
 
 on("PATCH", "/api/playlists/:id", async ({ req, params, userId }) => {
@@ -1378,6 +1392,11 @@ on("PUT", "/api/player/repeat", async ({ req, userId }) => {
   return json(player.setRepeat(userId, mode as RepeatMode));
 });
 
+on("PUT", "/api/player/autoplay", async ({ req, userId }) => {
+  const body = await readJson(req);
+  return json(player.setAutoplay(userId, asBool(body.enabled, "enabled")));
+});
+
 on("POST", "/api/player/queue", async ({ req, userId }) => {
   const body = await readJson(req);
   const next = body.next === undefined ? false : asBool(body.next, "next");
@@ -1408,10 +1427,59 @@ on("POST", "/api/player/queue/move", async ({ req, userId }) => {
   );
 });
 
+on("POST", "/api/player/queue/sort", async ({ req, userId }) => {
+  const body = await readJson(req);
+  const by = body.by;
+  if (by !== "reverse" && !isTrackSortKey(by)) fail(400, "invalid_field", `by must be one of ${[...TRACK_SORT_KEYS, "reverse"].join(", ")}`);
+  return json(player.queueSort(userId, by, body.desc === undefined ? undefined : asBool(body.desc, "desc")));
+});
+
 on("DELETE", "/api/player/queue/:index", ({ params, userId }) => {
   // Number() takes "0.5" and "-1"; only a plain slot number may reach the queue
   if (!/^\d+$/.test(params.index ?? "")) fail(400, "invalid_field", "index must be a non-negative integer");
   return json(player.queueRemove(userId, Number(params.index)));
+});
+
+// ---------------------------------------------------------------- theme (per account)
+
+/** Every theme answer: the account's look (null: the default) and its background images. */
+function themeAnswer(userId: string) {
+  return { theme: getTheme(userId), backgrounds: listBackgrounds(userId) };
+}
+
+on("GET", "/api/theme", ({ userId }) => json(themeAnswer(userId)));
+
+on("PUT", "/api/theme", async ({ req, userId }) => {
+  saveTheme(userId, parseTheme(userId, await readJson(req)));
+  return json(themeAnswer(userId));
+});
+
+on("DELETE", "/api/theme", ({ userId }) => {
+  resetTheme(userId);
+  return json(themeAnswer(userId));
+});
+
+/** The image itself is the body (the client scales it down and re-encodes it first). */
+on("POST", "/api/theme/backgrounds", async ({ req, userId }) => {
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_BACKGROUND_BYTES) {
+    fail(413, "too_large", `a background can be at most ${MAX_BACKGROUND_BYTES / 1024 / 1024} MB`);
+  }
+  const background = await addBackground(userId, new Uint8Array(await req.arrayBuffer()));
+  return json({ background, ...themeAnswer(userId) }, { status: 201 });
+});
+
+on("GET", "/api/theme/backgrounds/:id", ({ params, userId }) => {
+  const file = backgroundFile(userId, params.id ?? "");
+  if (!file) fail(404, "not_found", "no such background");
+  // a new upload gets a new id, so an id's bytes never change: cached for good (offline too)
+  return new Response(Bun.file(file.path), {
+    headers: { "Content-Type": file.mime, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" },
+  });
+});
+
+on("DELETE", "/api/theme/backgrounds/:id", ({ params, userId }) => {
+  deleteBackground(userId, params.id ?? "");
+  return json(themeAnswer(userId));
 });
 
 // ---------------------------------------------------------------- dispatch

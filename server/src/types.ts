@@ -115,6 +115,8 @@ export interface PlayerState {
   muted: boolean;
   shuffle: boolean;
   repeat: RepeatMode;
+  /** When the queue runs out (repeat off), more songs are picked and appended. */
+  autoplay: boolean;
   context: string | null;
   queue: QueueItem[];
   queueIndex: number;
@@ -267,4 +269,47 @@ export interface VideoMeta {
   viewCount: number | null;
   webpageUrl: string | null;
   uploadDate: string | null;
+}
+
+// ---------------------------------------------------------------- the Theme page
+
+/** The colours a theme sets, each "#rrggbb"; the stylesheet derives its other shades from them. */
+export interface ThemeColors {
+  bg: string;
+  bgSoft: string;
+  bgRaised: string;
+  bgHover: string;
+  line: string;
+  text: string;
+  textDim: string;
+  accent: string;
+  danger: string;
+  warn: string;
+}
+
+/** How a background image fades into the colours: evenly, towards the bottom, at the edges. */
+export type BackgroundFade = "even" | "bottom" | "vignette";
+
+/** One account's look (GET / PUT /api/theme). */
+export interface ThemeSettings {
+  /** the preset the colours came from; null once they were changed by hand */
+  preset: string | null;
+  colors: ThemeColors;
+  background: {
+    /** one of the account's own backgrounds (ThemeBackground.id), or none */
+    id: string | null;
+    /** how much of the image shows, 0.05–1 */
+    strength: number;
+    /** in px, 0–30 */
+    blur: number;
+    fade: BackgroundFade;
+  };
+}
+
+/** An image an account uploaded for its background (GET /api/theme/backgrounds/{id}). */
+export interface ThemeBackground {
+  id: string;
+  type: string;
+  bytes: number;
+  createdAt: number;
 }

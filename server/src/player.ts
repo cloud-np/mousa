@@ -9,8 +9,10 @@
  * commands, and stays silent. See claimFor / transfer for how a device becomes the active one.
  */
 import { existsSync } from "node:fs";
+import { pickAutoplay } from "./autoplay.ts";
 import { db, tx } from "./db.ts";
 import { getTracksByIds, recordPlay } from "./library.ts";
+import { defaultDesc, sortedIndices, type TrackSortKey } from "./track-sort.ts";
 import { fail, log } from "./util.ts";
 import type { ExportTrack } from "./db.ts";
 import type { ClockFrame, DeviceInfo, PlayerState, QueueItem, RepeatMode } from "./types.ts";
@@ -33,6 +35,7 @@ interface PlayerRow {
   updated_at: number;
   active_device_id: string | null;
   active_device_name: string | null;
+  autoplay: number;
 }
 
 /**
@@ -76,6 +79,8 @@ export const DEVICE_GRACE_MS = 60_000;
  * resumes on that device (a remote control); after it, the device that presses play takes over.
  */
 export const IDLE_TAKEOVER_MS = 5 * 60_000;
+/** Songs autoplay appends each time the last song in the queue starts. */
+export const AUTOPLAY_BATCH = 10;
 /** Ids per library lookup, well under SQLite's bound-variable limit. */
 const LOOKUP_CHUNK = 500;
 
@@ -430,7 +435,10 @@ export function broadcast(userId: string): PlayerState {
  */
 function commit(userId: string, mutate: () => void): PlayerState {
   const before = selectRow(userId)?.updated_at ?? -1;
-  tx(mutate);
+  tx(() => {
+    mutate();
+    topUp(userId);
+  });
   const state = getState(userId);
   if (state.updatedAt !== before) fanOut(userId, { kind: "state", state });
   return state;
@@ -467,6 +475,7 @@ export function getState(userId: string): PlayerState {
     muted: snapshot.muted === 1,
     shuffle: snapshot.shuffle === 1,
     repeat: snapshot.repeat,
+    autoplay: snapshot.autoplay === 1,
     context: snapshot.context,
     queue,
     queueIndex: snapshot.queue_index,
@@ -498,6 +507,7 @@ type RowUpdate = Partial<{
   session_id: string;
   active_device_id: string | null;
   active_device_name: string | null;
+  autoplay: number;
 }>;
 
 /**
@@ -962,29 +972,62 @@ export function queueAdd(userId: string, trackIds: number | readonly number[], n
     const known = lookupTracks(requested);
     const added = requested.filter((id) => known.has(id));
     if (added.length === 0) fail(404, "not_found", "track not found");
-    const snapshot = row(userId);
-    const ids = parseQueue(snapshot.queue_json);
-    if (ids.length + added.length > MAX_QUEUE) fail(400, "queue_full", `the queue holds at most ${MAX_QUEUE} tracks`);
-    const count = added.length;
-    const wasEmpty = ids.length === 0;
-    const current = wasEmpty ? 0 : snapshot.queue_index;
-    const insertAt = wasEmpty ? 0 : next_ ? Math.min(current + 1, ids.length) : ids.length;
-    const updated = [...ids.slice(0, insertAt), ...added, ...ids.slice(insertAt)];
-    // the current track keeps pointing at the same song after the insert
-    const queueIndex = wasEmpty || insertAt > current ? current : current + count;
+    if (parseQueue(row(userId).queue_json).length + added.length > MAX_QUEUE) {
+      fail(400, "queue_full", `the queue holds at most ${MAX_QUEUE} tracks`);
+    }
+    insertTracks(userId, added, next_);
+  });
+}
 
-    let shuffleJson = snapshot.shuffle_json;
-    if (snapshot.shuffle) {
-      const order = playOrder(snapshot, ids.length).map((i) => (i >= insertAt ? i + count : i));
-      const inserted = added.map((_, k) => insertAt + k);
-      if (next_ && !wasEmpty) order.splice(order.indexOf(queueIndex) + 1, 0, ...inserted);
-      else order.push(...inserted);
-      shuffleJson = JSON.stringify(order);
-    }
-    write(userId, { queue_json: JSON.stringify(updated), queue_index: queueIndex, shuffle_json: shuffleJson });
-    if (wasEmpty || snapshot.track_id === null) {
-      if (!activateFrom(userId, Math.max(0, orderPosition(row(userId))), { keepPlaying: false })) stop(userId);
-    }
+/** queueAdd without the checks: `added` are known ids that fit under MAX_QUEUE. */
+function insertTracks(userId: string, added: number[], next_: boolean): void {
+  const snapshot = row(userId);
+  const ids = parseQueue(snapshot.queue_json);
+  const count = added.length;
+  const wasEmpty = ids.length === 0;
+  const current = wasEmpty ? 0 : snapshot.queue_index;
+  const insertAt = wasEmpty ? 0 : next_ ? Math.min(current + 1, ids.length) : ids.length;
+  const updated = [...ids.slice(0, insertAt), ...added, ...ids.slice(insertAt)];
+  // the current track keeps pointing at the same song after the insert
+  const queueIndex = wasEmpty || insertAt > current ? current : current + count;
+
+  let shuffleJson = snapshot.shuffle_json;
+  if (snapshot.shuffle) {
+    const order = playOrder(snapshot, ids.length).map((i) => (i >= insertAt ? i + count : i));
+    const inserted = added.map((_, k) => insertAt + k);
+    if (next_ && !wasEmpty) order.splice(order.indexOf(queueIndex) + 1, 0, ...inserted);
+    else order.push(...inserted);
+    shuffleJson = JSON.stringify(order);
+  }
+  write(userId, { queue_json: JSON.stringify(updated), queue_index: queueIndex, shuffle_json: shuffleJson });
+  if (wasEmpty || snapshot.track_id === null) {
+    if (!activateFrom(userId, Math.max(0, orderPosition(row(userId))), { keepPlaying: false })) stop(userId);
+  }
+}
+
+/**
+ * Autoplay (see autoplay.ts): the last song in the play order has started, so line up more.
+ * Runs after every change (commit), and does nothing unless the current item is the last one
+ * with repeat off — repeat all goes round instead, and with nothing loaded there is nothing
+ * to carry on from.
+ */
+function topUp(userId: string): void {
+  const snapshot = row(userId);
+  if (!snapshot.autoplay || snapshot.repeat !== "off" || snapshot.track_id === null) return;
+  const ids = parseQueue(snapshot.queue_json);
+  const order = playOrder(snapshot, ids.length);
+  if (ids.length === 0 || order.indexOf(snapshot.queue_index) !== order.length - 1) return;
+  const count = Math.min(AUTOPLAY_BATCH, MAX_QUEUE - ids.length);
+  if (count <= 0) return;
+  const known = lookupTracks(pickAutoplay({ userId, count, exclude: new Set(ids) }));
+  const picked = [...known.keys()].slice(0, count);
+  if (picked.length === 0) return;
+  insertTracks(userId, picked, false);
+}
+
+export function setAutoplay(userId: string, enabled: boolean): PlayerState {
+  return commit(userId, () => {
+    write(userId, { autoplay: enabled ? 1 : 0 });
   });
 }
 
@@ -1094,6 +1137,41 @@ export function queueMove(userId: string, { index, before, trackId }: QueueMove)
       // unshuffled the play order is the list: the list takes the new order, the current item
       // (or, stopped, the entry play starts on) keeps its position
       write(userId, { queue_json: JSON.stringify(moved.map((i) => ids[i] as number)), queue_index: current });
+    }
+  });
+}
+
+/**
+ * Sort the upcoming entries (the queue drawer's "Sort"): by a track field, or turned round
+ * ("reverse"). Like queueMove, only what comes after the current item changes — under shuffle
+ * the permutation, otherwise the list — so nothing that plays is disturbed. `desc` defaults to
+ * the key's own starting direction (newest first for the date added). Entries whose track left
+ * the library keep to the end.
+ */
+export function queueSort(userId: string, by: TrackSortKey | "reverse", desc?: boolean): PlayerState {
+  return commit(userId, () => {
+    const snapshot = row(userId);
+    const ids = parseQueue(snapshot.queue_json);
+    const order = playOrder(snapshot, ids.length);
+    const current = Math.max(0, order.indexOf(snapshot.queue_index));
+    const first = snapshot.track_id === null ? current : current + 1;
+    const upcoming = order.slice(first);
+    if (upcoming.length < 2) return;
+    let sorted: number[];
+    if (by === "reverse") sorted = [...upcoming].reverse();
+    else {
+      const byId = lookupTracks(upcoming.map((i) => ids[i] as number));
+      const known = upcoming.filter((i) => byId.has(ids[i] as number));
+      const tracks = known.map((i) => byId.get(ids[i] as number) as ExportTrack);
+      sorted = sortedIndices(tracks, { by, desc: desc ?? defaultDesc(by) }).map((k) => known[k] as number);
+      sorted.push(...upcoming.filter((i) => !byId.has(ids[i] as number)));
+    }
+    const next = [...order.slice(0, first), ...sorted];
+    if (next.every((i, k) => i === order[k])) return;
+    if (snapshot.shuffle) {
+      write(userId, { shuffle_json: JSON.stringify(next), queue_index: next[current] as number });
+    } else {
+      write(userId, { queue_json: JSON.stringify(next.map((i) => ids[i] as number)), queue_index: current });
     }
   });
 }

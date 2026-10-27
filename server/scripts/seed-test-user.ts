@@ -22,6 +22,7 @@ import { auth, createPasswordAccount, ensureAuthTables, TEST_ACCOUNT_EMAILS } fr
 import { PRODUCTION } from "../src/config.ts";
 import { scanLibrary } from "../src/library.ts";
 import { createPlaylist, listPlaylists } from "../src/playlists.ts";
+import { removeThemeData } from "../src/themes.ts";
 
 /**
  * Both spellings are seeded deliberately.
@@ -62,6 +63,8 @@ function removeUser(email: string): boolean {
     // Connect Spotify: the stored tokens and any sign-in still in flight
     db.query("DELETE FROM spotify_links WHERE user_id = ?").run(user.id);
     db.query("DELETE FROM spotify_auth_states WHERE user_id = ?").run(user.id);
+    // the Theme page: the theme, and the background images with their files
+    removeThemeData(user.id);
     // better-auth's own rows
     db.query("DELETE FROM session WHERE userId = ?").run(user.id);
     db.query("DELETE FROM account WHERE userId = ?").run(user.id);
@@ -124,9 +127,10 @@ function purgeGuests(): void {
                 (SELECT COUNT(*) FROM user_track_plays WHERE user_id = ?) +
                 (SELECT COUNT(*) FROM device_tokens WHERE user_id = ?) +
                 (SELECT COUNT(*) FROM import_jobs WHERE user_id = ?) +
-                (SELECT COUNT(*) FROM spotify_links WHERE user_id = ?) AS n`,
+                (SELECT COUNT(*) FROM spotify_links WHERE user_id = ?) +
+                (SELECT COUNT(*) FROM theme_backgrounds WHERE user_id = ?) AS n`,
       )
-      .get(guest.id, guest.id, guest.id, guest.id, guest.id) as { n: number };
+      .get(guest.id, guest.id, guest.id, guest.id, guest.id, guest.id) as { n: number };
     if (owned.n > 0) {
       kept++;
       continue;

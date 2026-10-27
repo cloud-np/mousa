@@ -12,6 +12,7 @@ import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb } from "./local-db.ts";
 import type { DiscoverState } from "./discover.ts";
 import { manifestPlaylist, manifestTracks, requestSync } from "./offline.ts";
+import { isTrackSortKey, sortedIndices, type TrackSort } from "../../server/src/track-sort.ts";
 
 /** A CSV / JSON export read from a file picker. */
 export interface ImportFile {
@@ -20,7 +21,7 @@ export interface ImportFile {
   text: string;
 }
 
-export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads";
+export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme";
 export type LibrarySort = "added" | "title" | "artist" | "plays" | "album";
 
 export interface AppState {
@@ -37,7 +38,10 @@ export interface AppState {
   /** What this account played most recently, newest first. */
   recent: Track[];
   playlists: Playlist[];
-  currentPlaylist: { playlist: Playlist; tracks: Track[] } | null;
+  /** `addedAt[i]`: when `tracks[i]` went into the playlist (absent from an older server or an offline copy) */
+  currentPlaylist: { playlist: Playlist; tracks: Track[]; addedAt?: number[] } | null;
+  /** Each playlist's "Sort by", kept on this device as Spotify keeps it; absent: its own (custom) order. */
+  playlistSorts: Record<number, TrackSort>;
   /** What is typed in the open playlist's search (the rows it does not match are hidden); cleared for another playlist. */
   playlistFilter: string;
   searchQuery: string;
@@ -118,6 +122,58 @@ export interface AppState {
   offlineRev: number;
   /** The Discover page: its shelves and the pages opened from it (discover.ts). */
   discover: DiscoverState;
+  /** Bumped when the Theme page's markup has to change (theme.ts holds the theme itself). */
+  themeRev: number;
+}
+
+const SORTS_KEY = "mousa.playlistSorts";
+
+function loadPlaylistSorts(): Record<number, TrackSort> {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(SORTS_KEY) ?? "{}");
+    const sorts: Record<number, TrackSort> = {};
+    if (stored && typeof stored === "object") {
+      for (const [id, sort] of Object.entries(stored as Record<string, { by?: unknown; desc?: unknown }>)) {
+        if (sort && isTrackSortKey(sort.by)) sorts[Number(id)] = { by: sort.by, desc: sort.desc === true };
+      }
+    }
+    return sorts;
+  } catch {
+    return {};
+  }
+}
+
+/** A playlist's "Sort by" (null: its own order), kept on this device. */
+export function setPlaylistSort(id: number, sort: TrackSort | null): void {
+  const sorts = { ...state.playlistSorts };
+  if (sort) sorts[id] = sort;
+  else delete sorts[id];
+  try {
+    localStorage.setItem(SORTS_KEY, JSON.stringify(sorts));
+  } catch {
+    // private mode: the sort lasts until the page closes
+  }
+  setState({ playlistSorts: sorts });
+}
+
+let shownCache: { data: AppState["currentPlaylist"]; sort: TrackSort | undefined; tracks: Track[] } | null = null;
+
+/**
+ * The open playlist's tracks in the order its page shows them: sorted by its "Sort by", or its
+ * own order. A row, Play, "Add to queue" play them in this order, as in Spotify.
+ */
+export function shownPlaylistTracks(s: AppState = state): Track[] {
+  const data = s.currentPlaylist;
+  if (!data) return [];
+  const sort = s.playlistSorts[data.playlist.id];
+  if (!sort) return data.tracks;
+  if (shownCache && shownCache.data === data && shownCache.sort === sort) return shownCache.tracks;
+  // "Date added" means added to this playlist; an offline copy without those dates uses the library's
+  const addedAt = data.addedAt?.length === data.tracks.length ? data.addedAt : null;
+  const sortable = addedAt ? data.tracks.map((track, i) => ({ ...track, addedAt: addedAt[i] as number })) : data.tracks;
+  const tracks = sortedIndices(sortable, sort).map((i) => data.tracks[i] as Track);
+  shownCache = { data, sort, tracks };
+  return tracks;
 }
 
 const state: AppState = {
@@ -130,6 +186,7 @@ const state: AppState = {
   recent: [],
   playlists: [],
   currentPlaylist: null,
+  playlistSorts: loadPlaylistSorts(),
   playlistFilter: "",
   searchQuery: "",
   searchResults: [],
@@ -165,6 +222,7 @@ const state: AppState = {
   offlineRev: 0,
   // the same as discover.ts's EMPTY_DISCOVER (not imported: discover.ts imports this module)
   discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, filter: "all", stack: [] },
+  themeRev: 0,
 };
 
 export type StateKey = keyof AppState;

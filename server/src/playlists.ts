@@ -56,6 +56,17 @@ export function getPlaylist(userId: string, id: number): Playlist | null {
   return row ? toPlaylist(row) : null;
 }
 
+/** When each entry of the playlist was added to it, in playlist order (the "Date added" sort). */
+export function getPlaylistAddedAt(id: number): number[] {
+  const rows = db
+    .query(
+      `SELECT pt.added_at FROM playlist_tracks pt JOIN tracks t ON t.id = pt.track_id
+        WHERE pt.playlist_id = ? ORDER BY pt.position ASC, pt.rowid ASC`,
+    )
+    .all(id) as { added_at: number }[];
+  return rows.map((r) => r.added_at);
+}
+
 export function getPlaylistTracks(id: number): ExportTrack[] {
   const rows = db
     .query(

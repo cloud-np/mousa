@@ -23,6 +23,8 @@ export const LIBRARY_DIRS = parseLibraryDirs(process.env.MOUSA_LIBRARY_DIRS);
 /** DB + cached cover art + logs. */
 export const DATA_DIR = process.env.MOUSA_DATA_DIR ?? join(HOME, ".local", "share", "mousa");
 export const COVERS_DIR = join(DATA_DIR, "covers");
+/** Accounts' background images (the Theme page). */
+export const BACKGROUNDS_DIR = join(DATA_DIR, "backgrounds");
 export const DB_PATH = join(DATA_DIR, "mousa.db");
 export const SEARCH_CACHE_PATH = join(DATA_DIR, "search-cache.json");
 
@@ -241,6 +243,6 @@ function clampInt(raw: string | undefined, dflt: number, min: number, max: numbe
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
-for (const dir of [MUSIC_DIR, INCOMING_DIR, DATA_DIR, COVERS_DIR, BUNDLE_DIR]) {
+for (const dir of [MUSIC_DIR, INCOMING_DIR, DATA_DIR, COVERS_DIR, BACKGROUNDS_DIR, BUNDLE_DIR]) {
   mkdirSync(dir, { recursive: true });
 }

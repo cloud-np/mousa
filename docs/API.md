@@ -238,7 +238,7 @@ MoodChip { "title": "Chill", "params": "ggMPOg1u…", "color": "#a4c5ff | null" 
 | --- | --- | --- | --- |
 | GET | `/api/playlists` | – | `{"playlists":[Playlist]}` |
 | POST | `/api/playlists` | `{"name":"Road trip","description":null,"trackIds":[]}` | `Playlist` |
-| GET | `/api/playlists/{id}` | – | `{"playlist":Playlist,"tracks":[Track]}` |
+| GET | `/api/playlists/{id}` | – | `{"playlist":Playlist,"tracks":[Track],"addedAt":[number]}` — `addedAt[i]`: when `tracks[i]` was added to this playlist (epoch ms) |
 | PATCH | `/api/playlists/{id}` | `{"name":"...","description":"..."}` | `Playlist` |
 | DELETE | `/api/playlists/{id}` | – | `{"deleted":true}` |
 | POST | `/api/playlists/{id}/tracks` | `{"trackIds":[1,2,3],"position":null}` (append when null) | `{"added":3,"skipped":0}` |
@@ -489,10 +489,12 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | PUT | `/api/player/mute` | `{"muted":true}` | `PlayerState` — `volume` is preserved, so unmuting returns to the previous level |
 | PUT | `/api/player/shuffle` | `{"enabled":true}` | `PlayerState` |
 | PUT | `/api/player/repeat` | `{"mode":"off\|all\|one"}` | `PlayerState` |
+| PUT | `/api/player/autoplay` | `{"enabled":true}` | `PlayerState` — on (the default), the queue never runs out: see *Autoplay* below |
 | POST | `/api/player/queue` | `{"trackId":12,"next":true}` (next=false → append), or `{"trackIds":[12,13],"next":true}` for several in that order (a playlist added to the queue; ids the library does not know are passed over) | `PlayerState`; `404 not_found` when no id is known; `400 queue_full` past 10 000 entries (nothing is added) |
 | DELETE | `/api/player/queue/{index}` | – (`index` is a non-negative integer, else `400 invalid_field`; out of range is a no-op) | `PlayerState` |
 | POST | `/api/player/queue/clear` | – empties the queue and stops; `{"keepCurrent":true}` keeps the loaded track as the only entry, playing on where it is (the queue drawer's *Clear*) | `PlayerState` |
 | POST | `/api/player/queue/move` | `{"index":5,"before":2,"trackId":12}` — moves the entry at queue index 5 in front of the entry at index 2 in the **play order** (`"before":null`: after everything). Only upcoming entries move, and only among each other; `trackId` (optional) is the track the caller sees at `index` | `PlayerState` — under shuffle `playOrder` changes and `queue` stays, otherwise `queue` is reordered; the current item never moves. `400 invalid_field` for the current or a played entry; `409 queue_changed` when an index is gone or `trackId` no longer matches |
+| POST | `/api/player/queue/sort` | `{"by":"title"}` — `by`: `title`, `artist`, `album`, `added`, `duration` or `reverse`; `desc` (optional, `true`/`false`) sets the direction; by default A–Z, shortest first, and newest first for `added`. Sorts the upcoming entries only, as Spotify's sort orders a list: artist goes album by album, album by disc and track number; ties keep their order | `PlayerState` — as for `move`: under shuffle `playOrder` changes, otherwise `queue`; the current item never moves. `400 invalid_field` for an unknown `by` |
 
 ```jsonc
 PlayerState {
@@ -506,6 +508,7 @@ PlayerState {
   "muted": false,
   "shuffle": false,
   "repeat": "off",                       // off | all | one
+  "autoplay": true,                      // more songs are appended when the last one starts
   "context": "playlist:3 | library | search | null",
   "queue": [QueueItem],                  // upcoming + current; the source of truth for "Up Next"
   "queueIndex": 0,
@@ -594,6 +597,12 @@ Behaviour the implementation must follow:
   same rules): `repeat=one` restarts the item at 0; `repeat=all` advances and wraps; `repeat=off`
   advances, or at the end of the queue stops (`isPlaying=false`, position clamped to duration).
   `next` is a skip, so it advances even under `repeat=one`.
+- Autoplay: with `autoplay` on and `repeat=off`, the moment the last item in the play order
+  becomes current (however it got there), 10 more songs are appended (at the end of the play
+  order under shuffle), so the end of the queue is never reached and the playing device knows
+  what comes next ahead of time. They are picked at random from the library (songs on disk,
+  not already queued, and not among the account's last 200 plays while there are others);
+  `server/src/autoplay.ts` holds the picker. A pick that comes back empty stops as above.
 - `/finished` is idempotent: when `trackId`/`queueIndex` no longer match the current item (the
   ticker or another client already moved on), when the player is paused, or when the same item's
   clock is still in its first half (it was already restarted by repeat), it changes nothing and
@@ -632,6 +641,36 @@ Behaviour the implementation must follow:
   the phone and the car stay in sync.
 - `muted` is independent of `volume`: setting `volume` to `0` also sets `muted`, but muting
   via `/api/player/mute` leaves `volume` alone so unmuting restores the listener's level.
+
+## Theme (per account)
+
+The Theme page's storage: one look per account — the colour scheme and how a background image
+shows — and the images the account uploaded for it. The web client draws it (`web/src/theme.ts`).
+
+| Method | Path | Body / query | Response |
+| --- | --- | --- | --- |
+| GET | `/api/theme` | – | `{"theme": ThemeSettings \| null, "backgrounds": [ThemeBackground]}` — `null`: the default look |
+| PUT | `/api/theme` | `ThemeSettings` | the same answer; `400 invalid_field` for a colour that is not `#rrggbb`, an unknown `fade`, a non-number, or a `background.id` that is not one of the account's own. `strength` is clamped to 0.05–1, `blur` to 0–30 |
+| DELETE | `/api/theme` | – | the same answer — back to the default look (the images stay) |
+| POST | `/api/theme/backgrounds` | the image itself as the body (JPEG, PNG or WebP, at most 8 MB; the client scales it down and re-encodes it first) | `201 {"background": ThemeBackground, "theme": …, "backgrounds": […]}`; `415 unsupported_image` for anything else (judged by the bytes, not the Content-Type — SVG is refused), `413 too_large`, `400 too_many_backgrounds` past 12 per account |
+| GET | `/api/theme/backgrounds/{id}` | `?token=` like other images | the image, as the type it is, `Cache-Control: private, max-age=31536000, immutable` (a new upload gets a new id), `X-Content-Type-Options: nosniff`; `404` for another account's |
+| DELETE | `/api/theme/backgrounds/{id}` | – | the theme answer; a theme that showed it goes on without a background |
+
+```jsonc
+ThemeSettings {
+  "preset": "daylight",          // the preset the colours came from; null once edited by hand
+  "colors": {                    // every one "#rrggbb"; the stylesheet mixes its other shades from these
+    "bg": "#f6f6f4", "bgSoft": "#eeeeec", "bgRaised": "#eaeae8", "bgHover": "#e3e3e1", "line": "#dbdbda",
+    "text": "#17171a", "textDim": "#555557", "accent": "#15803d", "danger": "#d4343a", "warn": "#a86400"
+  },
+  "background": { "id": "3f2a…" | null, "strength": 0.35, "blur": 0, "fade": "bottom" | "vignette" | "even" }
+}
+ThemeBackground { "id": "3f2a9c…", "type": "image/jpeg", "bytes": 412337, "createdAt": 1729690000000 }
+```
+
+A guest account's look moves to the account it signs in to (the theme only when that account
+has none of its own; the images always), and `bun run seed:test --remove` deletes the files with
+the account.
 
 ## Accounts
 

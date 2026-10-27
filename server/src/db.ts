@@ -175,7 +175,9 @@ CREATE TABLE IF NOT EXISTS player_states (
   -- the one device whose speaker plays (Spotify Connect style); existing databases get
   -- these from migratePlayer()
   active_device_id   TEXT,
-  active_device_name TEXT
+  active_device_name TEXT,
+  -- carry on with picked songs when the queue runs out (autoplay.ts)
+  autoplay           INTEGER NOT NULL DEFAULT 1
 );
 
 -- Every playlist a download should land in. One job per video, but two imports that
@@ -258,6 +260,25 @@ CREATE TABLE IF NOT EXISTS spotify_links (
   updated_at      INTEGER NOT NULL
 );
 
+-- ---------------------------------------------------------------- the Theme page
+-- One look per account: the colour scheme and how the background image shows, as JSON
+-- (themes.ts checks every field before it is stored).
+CREATE TABLE IF NOT EXISTS user_themes (
+  user_id    TEXT PRIMARY KEY,
+  theme_json TEXT NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+-- Background images an account uploaded; each file is BACKGROUNDS_DIR/<id>.
+CREATE TABLE IF NOT EXISTS theme_backgrounds (
+  id         TEXT PRIMARY KEY,
+  user_id    TEXT NOT NULL,
+  mime       TEXT NOT NULL,
+  bytes      INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS theme_backgrounds_user_idx ON theme_backgrounds(user_id, created_at);
+
 -- A sign-in to Spotify in progress: the PKCE verifier and the account it is for, keyed by
 -- the OAuth state. Single use, and only valid for ten minutes.
 CREATE TABLE IF NOT EXISTS spotify_auth_states (
@@ -325,10 +346,11 @@ function migrateDownloads(): void {
   addColumnIfMissing("downloads", "hint_album", "TEXT");
 }
 
-/** The active device (which one device plays the audio). Idempotent. */
+/** The active device (which one device plays the audio) and autoplay. Idempotent. */
 function migratePlayer(): void {
   addColumnIfMissing("player_states", "active_device_id", "TEXT");
   addColumnIfMissing("player_states", "active_device_name", "TEXT");
+  addColumnIfMissing("player_states", "autoplay", "INTEGER NOT NULL DEFAULT 1");
 }
 
 /** SQLite has no "ADD COLUMN IF NOT EXISTS", so check first. */

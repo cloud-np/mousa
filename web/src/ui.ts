@@ -13,12 +13,14 @@ import { coverUrl, api, token, type PlayerState, type QueueItem, type Track } fr
 import { accountConfig, currentAccount, initials } from "./account.ts";
 import { audio, playOrderIndexOf, playOrderOf } from "./audio.ts";
 import { deviceKind, thisDevice } from "./device.ts";
-import { albumKey, getState, type AppState, type StateKey, type ViewName } from "./store.ts";
+import { albumKey, getState, shownPlaylistTracks, type AppState, type StateKey, type ViewName } from "./store.ts";
+import { sortLabel } from "../../server/src/track-sort.ts";
 import { jobWorking } from "./imports.ts";
 import { renderImportRegions, renderImportSkeleton } from "./import-view.ts";
 import { markOfflineRows, markPlayerCached, renderNetBar, renderOfflinePanel } from "./offline-ui.ts";
 import { discoverViewKey, renderDiscover } from "./discover-view.ts";
 import { filterWords, trackMatches } from "./text-filter.ts";
+import { renderThemeView } from "./theme-view.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -96,6 +98,8 @@ const ICON_PATHS: Record<string, string> = {
   plus: '<path d="M19 13h-6v6h-2v-6H5v-2h6V5h2v6h6v2z"/>',
   close: '<path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/>',
   refresh: '<path d="M17.65 6.35C16.2 4.9 14.21 4 12 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08c-.82 2.33-3.04 4-5.65 4-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>',
+  swap: '<path d="M16 17.01V10h-2v7.01h-3L15 21l4-3.99h-3zM9 3L5 6.99h3V14h2V6.99h3L9 3z"/>',
+  sort: '<path d="M3 18h6v-2H3v2zM3 6v2h18V6H3zm0 7h12v-2H3v2z"/>',
   check: '<path d="M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z"/>',
   // the device list ("Connect to a device"): what kind of device each one is
   smartphone: '<path d="M17 1.01L7 1c-1.1 0-1.99.9-1.99 2v18c0 1.1.89 2 1.99 2h10c1.1 0 2-.9 2-2V3c0-1.1-.9-1.99-2-1.99zM17 19H7V5h10v14z"/>',
@@ -114,6 +118,9 @@ const ICON_PATHS: Record<string, string> = {
   person: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 4c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm0 14c-2.03 0-4.43-.82-6.14-2.88C7.55 15.8 9.68 15 12 15s4.45.8 6.14 2.12C16.43 19.18 14.03 20 12 20z"/>',
   cloudOff: '<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/>',
   offlinePin: '<path d="M12,2C6.5,2,2,6.5,2,12s4.5,10,10,10s10-4.5,10-10S17.5,2,12,2z M17,18H7v-2h10V18z M10.3,14L7,10.7l1.4-1.4l1.9,1.9 l5.3-5.3L17,7.3L10.3,14z"/>',
+  // the Theme page (Material's palette, add_photo_alternate)
+  palette: '<path d="M12,2C6.49,2,2,6.49,2,12s4.49,10,10,10c1.38,0,2.5-1.12,2.5-2.5c0-0.61-0.23-1.2-0.64-1.67c-0.08-0.1-0.13-0.21-0.13-0.33 c0-0.28,0.22-0.5,0.5-0.5H16c3.31,0,6-2.69,6-6C22,6.04,17.51,2,12,2z M17.5,13c-0.83,0-1.5-0.67-1.5-1.5c0-0.83,0.67-1.5,1.5-1.5 s1.5,0.67,1.5,1.5C19,12.33,18.33,13,17.5,13z M14.5,9C13.67,9,13,8.33,13,7.5C13,6.67,13.67,6,14.5,6S16,6.67,16,7.5 C16,8.33,15.33,9,14.5,9z M5,11.5C5,10.67,5.67,10,6.5,10S8,10.67,8,11.5C8,12.33,7.33,13,6.5,13S5,12.33,5,11.5z M11,7.5 C11,8.33,10.33,9,9.5,9S8,8.33,8,7.5C8,6.67,8.67,6,9.5,6S11,6.67,11,7.5z"/>',
+  addImage: '<path d="M19 7v2.99s-1.99.01-2 0V7h-3s.01-1.99 0-2h3V2h2v3h3v2h-3zm-3 4V8h-3V5H5c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-8h-3zM5 19l3-4 2 3 3-4 4 5H5z"/>',
   // the queue's drag grips (Material's drag_indicator)
   dragHandle: '<path d="M11 18c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm-2-8c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0-6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm6 4c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
 };
@@ -145,6 +152,7 @@ function renderSidebar(state: AppState): void {
       // imports run in the background: the badge says how many are still working
       { view: "import", label: "Import", badge: state.importJobs.filter(jobWorking).length },
       { view: "downloads", label: "Downloads", badge: state.downloadsActive },
+      { view: "theme", label: "Theme" },
     ];
     setHtml(
       nav,
@@ -569,6 +577,7 @@ function libraryShortcuts(state: AppState): string {
       ${row("library", "library", "All songs", `${state.home.total} track${state.home.total === 1 ? "" : "s"}`, 0, "songs")}
       ${row("import", "plus", "Import from Spotify", importing ? `${importing} import${importing === 1 ? "" : "s"} running` : "Playlists, albums, Liked Songs", importing)}
       ${row("downloads", "download", "Downloads", state.downloadsActive ? `${state.downloadsActive} in progress` : "From YouTube Music", state.downloadsActive)}
+      ${row("theme", "palette", "Theme", "Colours and background")}
     </div>`;
 }
 
@@ -576,6 +585,9 @@ function renderPlaylist(state: AppState): string {
   const data = state.currentPlaylist;
   if (!data) return `<div class="empty"><h2>Playlist not found</h2></div>`;
   const { playlist, tracks } = data;
+  const sort = state.playlistSorts[playlist.id];
+  // sorted, the rows are not dragged: a drop would not say where in the playlist's own order it goes
+  const shown = shownPlaylistTracks(state);
   return `
     <header class="view-head playlist-head">
       <div class="playlist-hero">
@@ -605,22 +617,26 @@ function renderPlaylist(state: AppState): string {
     ${
       // the rows it does not match are hidden in place as it is typed in (applyPlaylistFilter)
       tracks.length > 0
-        ? `<div class="search-bar compact playlist-search">
-             ${icon("search")}
-             <input id="playlist-filter" type="search" placeholder="Search in this playlist" aria-label="Search in this playlist"
-                    value="${esc(state.playlistFilter)}" autocomplete="off" spellcheck="false" />
-             <span class="playlist-filter-count small muted" aria-live="polite"></span>
+        ? `<div class="playlist-tools">
+             <div class="search-bar compact playlist-search">
+               ${icon("search")}
+               <input id="playlist-filter" type="search" placeholder="Search in this playlist" aria-label="Search in this playlist"
+                      value="${esc(state.playlistFilter)}" autocomplete="off" spellcheck="false" />
+               <span class="playlist-filter-count small muted" aria-live="polite"></span>
+             </div>
+             <button class="btn small ghost sort-button" data-action="sort-menu" data-id="${playlist.id}" aria-haspopup="menu"
+                     title="Sort this playlist">${esc(sort ? sortLabel(sort.by) : "Custom order")}${icon("sort")}</button>
            </div>`
         : ""
     }
 
     <ul class="track-list" data-playlist-id="${playlist.id}">
-      ${tracks
+      ${shown
         .map((track, index) => {
           const missing = missingAttrs(track);
           return `
-        <li class="track-row draggable ${missing.cls}"${missing.title}
-            draggable="true" data-track-id="${track.id}" data-action="play-from-row" data-id="${track.id}">
+        <li class="track-row ${sort ? "" : "draggable"} ${missing.cls}"${missing.title}
+            draggable="${sort ? "false" : "true"}" data-track-id="${track.id}" data-action="play-from-row" data-id="${track.id}">
           <span class="col-index drag-handle">${index + 1}</span>
           <div class="col-art">${art(track, "art art-sm")}</div>
           <div class="col-main">
@@ -652,21 +668,22 @@ function renderPlaylist(state: AppState): string {
  * rebuilt list per key, which for a 2,000-song playlist a phone feels — and the rest keep
  * their numbers in the playlist. A row still plays the whole playlist from that song, as in
  * Spotify. Dragging to reorder waits while a filter hides rows (a drop between two shown rows
- * would not say where among the hidden ones it goes).
+ * would not say where among the hidden ones it goes), and while the playlist is sorted.
  */
 function applyPlaylistFilter(state: AppState): void {
   const list = document.querySelector<HTMLElement>("#view .track-list[data-playlist-id]");
-  const tracks = state.currentPlaylist?.tracks;
-  if (!list || !tracks) return;
+  if (!list || !state.currentPlaylist) return;
+  // the rows are the tracks, in the order shown (sorted or not)
+  const tracks = shownPlaylistTracks(state);
   const words = filterWords(state.playlistFilter);
   const filtering = words.length > 0;
+  const sorted = !!state.playlistSorts[state.currentPlaylist.playlist.id];
   let shown = 0;
-  // the rows are the tracks, in order
   list.querySelectorAll<HTMLElement>(":scope > .track-row").forEach((row, i) => {
     const track = tracks[i];
     const match = !!track && trackMatches(track, words);
     if (row.hidden === match) row.hidden = !match;
-    row.draggable = !filtering;
+    row.draggable = !filtering && !sorted;
     if (match) shown++;
   });
   const count = document.querySelector("#view .playlist-filter-count");
@@ -759,10 +776,12 @@ const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   library: ["library", "libraryTotal", "librarySort"],
   // (+ what the phone layout's Your Library shortcuts count: songs, imports, downloads)
   playlists: ["playlists", "home", "importJobs", "downloadsActive"],
-  playlist: ["currentPlaylist"],
+  playlist: ["currentPlaylist", "playlistSorts"],
   // a fixed frame: its regions are redrawn on their own (import-view.ts), never by the jobs poll
   import: ["reachable"],
   downloads: ["downloads", "reachable"],
+  // its inputs change the theme without a redraw (theme-view.ts); themeRev says when one is due
+  theme: ["themeRev", "reachable"],
 };
 
 /** Returns whether the DOM was actually rewritten. */
@@ -794,6 +813,9 @@ function renderView(state: AppState): boolean {
       break;
     case "downloads":
       html = renderDownloads(state);
+      break;
+    case "theme":
+      html = renderThemeView(state);
       break;
   }
   const changed = setHtml(container, html);
@@ -1173,6 +1195,9 @@ function buildQueueDrawer(drawer: HTMLElement): void {
     <header class="drawer-head">
       <h2>Queue</h2>
       <div class="row gap">
+        <button class="btn small ghost sort-button queue-sort" data-action="queue-sort-menu" aria-haspopup="menu" title="Sort the songs that come next">Sort${icon("sort")}</button>
+        <button class="btn small ghost queue-autoplay" data-action="toggle-autoplay" aria-pressed="false"
+                title="When the queue runs out, keep playing songs picked from your library">Autoplay</button>
         <button class="btn small ghost queue-clear" data-action="clear-queue" title="Remove every song but the one playing">Clear queue</button>
         <button class="icon-btn" data-action="toggle-queue" title="Close (q)" aria-label="Close the queue">${icon("close")}</button>
       </div>
@@ -1226,7 +1251,9 @@ function queueLists(state: AppState): string {
       ${
         next.length > 0
           ? `<ul class="queue-list" data-queue-upcoming>${next.map((item) => queueRow(item, "", { removable: true, upcoming: true })).join("")}</ul>`
-          : `<p class="small muted pad">Nothing after this song. Add some from the field above.</p>`
+          : `<p class="small muted pad">Nothing after this song. Add some from the field above${
+              player?.autoplay === false ? ", or turn on Autoplay to keep the music going" : ""
+            }.</p>`
       }
       ${
         !exact
@@ -1256,6 +1283,17 @@ function renderQueue(state: AppState): boolean {
   const clear = drawer.querySelector<HTMLButtonElement>(".queue-clear");
   // nothing but (at most) the song that plays: nothing to clear
   if (clear) clear.disabled = (state.player?.queue.length ?? 0) <= (state.player?.track ? 1 : 0);
+  const autoplay = drawer.querySelector<HTMLButtonElement>(".queue-autoplay");
+  if (autoplay) {
+    // an older server, or a queue made up offline, says nothing: it cannot be switched
+    const on = state.player?.autoplay;
+    autoplay.hidden = on === undefined;
+    autoplay.classList.toggle("on", !!on);
+    autoplay.setAttribute("aria-pressed", String(!!on));
+  }
+  const sort = drawer.querySelector<HTMLButtonElement>(".queue-sort");
+  // fewer than two songs to come: nothing to sort
+  if (sort) sort.disabled = queueInPlayOrder(state.player ?? null).upcoming.length < 2;
   if (queueHeld) return added;
   return setHtml(drawer.querySelector(".queue-lists"), queueLists(state)) || added;
 }

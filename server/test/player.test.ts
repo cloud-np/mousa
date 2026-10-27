@@ -21,6 +21,7 @@ mkdirSync(join(root, "files"), { recursive: true });
 const { db } = await import("../src/db.ts");
 const player = await import("../src/player.ts");
 const { handleApi } = await import("../src/api.ts");
+const autoplay = await import("../src/autoplay.ts");
 // requests without a session still look one up, which needs better-auth's tables
 await (await import("../src/auth.ts")).ensureAuthTables();
 type PlayerState = import("../src/types.ts").PlayerState;
@@ -43,7 +44,15 @@ function tracks(n: number, durationMs = 6000): number[] {
   return Array.from({ length: n }, (_, i) => addTrack(`t${i}`, durationMs));
 }
 
-const newUser = () => `player-test-${crypto.randomUUID()}`;
+/**
+ * An account with autoplay off: most of these tests are about what happens at the end of a
+ * queue, which autoplay would otherwise extend. The autoplay tests turn it back on.
+ */
+function newUser(): string {
+  const user = `player-test-${crypto.randomUUID()}`;
+  player.setAutoplay(user, false);
+  return user;
+}
 
 /** Pretend `ms` of playback went by. */
 function elapse(user: string, ms: number): void {
@@ -638,6 +647,41 @@ describe("queue editing (the queue drawer and the context menus)", () => {
     expect(player.play(user).track?.id).toBe(b!);
   });
 
+  test("sort: the songs after the current one by a field, or turned round; the song plays on", async () => {
+    const user = newUser();
+    const c = addTrack("Cherry", 3000);
+    const a = addTrack("apple", 9000);
+    const b = addTrack("Banana", 1000);
+    const z = addTrack("Zucchini", 5000);
+    // added in this order (one millisecond is not enough to tell them apart)
+    [c, a, b].forEach((id, k) => db.query("UPDATE tracks SET added_at = ? WHERE id = ?").run(1_000 + k, id));
+    player.play(user, { trackIds: [z, c, a, b], startIndex: 0 });
+    elapse(user, 500);
+    const byTitle = player.queueSort(user, "title");
+    expect(byTitle.queue.map((q) => q.track.id)).toEqual([z, a, b, c]);
+    expect(byTitle.track?.id).toBe(z);
+    expect(byTitle.positionMs).toBeGreaterThan(400);
+    expect(player.queueSort(user, "title", true).queue.map((q) => q.track.id)).toEqual([z, c, b, a]);
+    expect(player.queueSort(user, "duration").queue.map((q) => q.track.id)).toEqual([z, b, c, a]);
+    expect(player.queueSort(user, "reverse").queue.map((q) => q.track.id)).toEqual([z, a, c, b]);
+    // newest first by default: added last, b comes first
+    expect(player.queueSort(user, "added").queue.map((q) => q.track.id)).toEqual([z, b, a, c]);
+    expect(player.next(user).track?.id).toBe(b);
+    expect((await api("POST", "/api/player/queue/sort", { by: "colour" })).status).toBe(400);
+  });
+
+  test("sort under shuffle orders what plays next, not the list", () => {
+    const user = newUser();
+    const ids = [addTrack("d"), addTrack("b"), addTrack("e"), addTrack("a"), addTrack("c")];
+    player.setShuffle(user, true);
+    const start = player.play(user, { trackIds: ids });
+    const s = player.queueSort(user, "title");
+    expect(s.queue.map((q) => q.track.id)).toEqual(start.queue.map((q) => q.track.id));
+    expect(s.playOrder[0]).toBe(start.playOrder[0]!);
+    const titles = s.playOrder.slice(1).map((i) => s.queue[i]!.track.title);
+    expect(titles).toEqual([...titles].sort());
+  });
+
   test("POST /queue/move validates its fields", async () => {
     const ids = tracks(3);
     await api("PUT", "/api/player/shuffle", { enabled: false });
@@ -931,10 +975,135 @@ describe("heartbeats", () => {
       await api("PUT", "/api/player/next");
       const changed = await events.next("state");
       expect(changed.track.id).toBe(b!);
-      expect(changed.queue).toHaveLength(2);
+      // b is the last song, so autoplay lined up more after it
+      expect(changed.queue.slice(0, 2).map((item: { track: { id: number } }) => item.track.id)).toEqual([a!, b!]);
     } finally {
       await events.close();
     }
+  });
+});
+
+describe("autoplay (more songs when the queue runs out)", () => {
+  function autoplayUser(): string {
+    const user = newUser();
+    player.setAutoplay(user, true);
+    return user;
+  }
+
+  /** Run `body` with a picker that hands out `ids` (minus the excluded), restoring the random one. */
+  function withPicker(ids: number[], body: () => void): void {
+    autoplay.setAutoplayPicker(({ count, exclude }) => ids.filter((id) => !exclude.has(id)).slice(0, count));
+    try {
+      body();
+    } finally {
+      autoplay.setAutoplayPicker(autoplay.randomPicker);
+    }
+  }
+
+  test("a new account has it on", () => {
+    expect(player.getState(`player-test-${crypto.randomUUID()}`).autoplay).toBe(true);
+  });
+
+  test("the queue is extended once its last song starts, and plays on into the picks", () => {
+    const user = autoplayUser();
+    const [a, b, c] = tracks(3);
+    const picks = tracks(3);
+    withPicker(picks, () => {
+      player.play(user, { trackIds: [a!, b!, c!] });
+      // not before the last song: a long list must not grow while it plays
+      expect(player.getState(user).queue).toHaveLength(3);
+      player.next(user);
+      expect(player.getState(user).queue).toHaveLength(3);
+      const last = player.next(user);
+      expect(last.track?.id).toBe(c!);
+      expect(last.queue.map((item) => item.track.id)).toEqual([a!, b!, c!, ...picks]);
+      // the natural end goes on instead of stopping
+      elapse(user, 6000);
+      const ended = player.finished(user, c!, 2);
+      expect(ended.track?.id).toBe(picks[0]!);
+      expect(ended.isPlaying).toBe(true);
+    });
+  });
+
+  test("one song played on its own gets company straight away; the ticker carries on too", () => {
+    const user = autoplayUser();
+    const [a] = tracks(1);
+    const picks = tracks(2);
+    withPicker(picks, () => {
+      const started = player.play(user, { trackId: a! });
+      expect(started.queue.map((item) => item.track.id)).toEqual([a!, ...picks]);
+      elapsePastEnd(user);
+      player.tick();
+      expect(player.getState(user).track?.id).toBe(picks[0]!);
+      expect(player.getState(user).isPlaying).toBe(true);
+    });
+  });
+
+  test("off, or under repeat, the queue is left alone; turning it on at the last song tops up", () => {
+    const user = newUser();
+    const [a] = tracks(1);
+    const picks = tracks(2);
+    withPicker(picks, () => {
+      expect(player.play(user, { trackId: a! }).queue).toHaveLength(1);
+      player.setRepeat(user, "all");
+      expect(player.setAutoplay(user, true).queue).toHaveLength(1);
+      player.setRepeat(user, "one");
+      expect(player.getState(user).queue).toHaveLength(1);
+      expect(player.setRepeat(user, "off").queue).toHaveLength(3);
+    });
+  });
+
+  test("under shuffle the picks come after everything in the play order", () => {
+    const user = autoplayUser();
+    const list = tracks(4);
+    const picks = tracks(2);
+    withPicker(picks, () => {
+      player.setShuffle(user, true);
+      player.play(user, { trackIds: list });
+      for (let i = 0; i < 3; i++) player.next(user);
+      const last = player.getState(user);
+      expect(last.queue).toHaveLength(6);
+      expect(last.playOrder.slice(4)).toEqual([4, 5]);
+      expect(player.next(user).track?.id).toBe(picks[0]!);
+    });
+  });
+
+  test("an empty pick holds at the end as before", () => {
+    const user = autoplayUser();
+    const [a] = tracks(1);
+    withPicker([], () => {
+      player.play(user, { trackId: a! });
+      elapse(user, 6000);
+      const ended = player.finished(user, a!, 0);
+      expect(ended.track?.id).toBe(a!);
+      expect(ended.isPlaying).toBe(false);
+    });
+  });
+
+  test("the random picker skips queued songs, missing files and, while it can, recent plays", () => {
+    const user = autoplayUser();
+    const queued = new Set(tracks(3));
+    addTrack("gone", 6000, false);
+    const picked = autoplay.randomPicker({ userId: user, count: 50, exclude: queued });
+    expect(picked.length).toBeGreaterThan(0);
+    expect(new Set(picked).size).toBe(picked.length);
+    for (const id of picked) {
+      expect(queued.has(id)).toBe(false);
+      const row = db.query("SELECT file_path FROM tracks WHERE id = ?").get(id) as { file_path: string };
+      expect(row.file_path).not.toContain("gone-");
+    }
+    // a song just played is passed over while the library has others
+    const [recent] = picked;
+    db.query("INSERT INTO play_history (track_id, played_at, user_id) VALUES (?, ?, ?)").run(recent!, Date.now(), user);
+    for (let i = 0; i < 5; i++) {
+      expect(autoplay.randomPicker({ userId: user, count: 3, exclude: queued })).not.toContain(recent!);
+    }
+  });
+
+  test("PUT /api/player/autoplay sets it and validates its body", async () => {
+    expect((await api("PUT", "/api/player/autoplay", { enabled: false })).data.autoplay).toBe(false);
+    expect((await api("PUT", "/api/player/autoplay", { enabled: true })).data.autoplay).toBe(true);
+    expect((await api("PUT", "/api/player/autoplay", { enabled: "yes" })).status).toBe(400);
   });
 });
 
