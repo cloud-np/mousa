@@ -570,6 +570,11 @@ interface StartRequest {
   shuffle?: boolean;
   /** the tracks are already in play order (the queue drawer's jump): shuffle leaves them so */
   keepOrder?: boolean;
+  /**
+   * How many tracks right after the start are songs the user queued, which stay queued (the
+   * drawer's jump). Left out, the server keeps the songs already queued next after the start.
+   */
+  queued?: number;
   /** with the server out of reach: what the local transport does instead */
   offline: () => void;
 }
@@ -630,7 +635,7 @@ function takeShuffleStart(tracks: readonly Track[], context: string | null): num
  * out of reach the local transport plays what the device holds, and says so if that is nothing.
  */
 async function startPlayback(request: StartRequest): Promise<boolean> {
-  const { tracks, context, keepOrder = false } = request;
+  const { tracks, context, keepOrder = false, queued } = request;
   if (tracks.length === 0) {
     toast("Nothing to play", "error");
     return false;
@@ -647,6 +652,7 @@ async function startPlayback(request: StartRequest): Promise<boolean> {
     startIndex,
     ...(request.shuffle !== undefined ? { shuffle: request.shuffle } : {}),
     ...(keepOrder ? { keepOrder: true } : {}),
+    ...(queued !== undefined ? { queued } : {}),
   };
   const send = () => api.play(payload);
   // offline (or a remote control): as before — the local transport, or the server's answer
@@ -661,6 +667,7 @@ async function startPlayback(request: StartRequest): Promise<boolean> {
     context,
     shuffle,
     keepOrder,
+    queued,
     sessionId: `local-${Math.random().toString(36).slice(2, 10)}`,
     now: Date.now(),
     random: Math.random,
@@ -1024,9 +1031,7 @@ document.addEventListener("click", (event) => {
 
     case "queue-add":
       stopAnd(async () => {
-        if (await playerCall(() => api.queueAdd(id as number, false), localPlayer.needsServer)) {
-          toast("Added to the end of the queue", "ok");
-        }
+        if (await playerCall(() => api.queueAdd(id as number, false), localPlayer.needsServer)) toast("Added to queue", "ok");
       });
       break;
 
@@ -1267,23 +1272,30 @@ document.addEventListener("click", (event) => {
         if (!player) return;
         // data-index is QueueItem.index (not the array position, which can differ), and
         // "from here on" means in PLAY order — the shuffle order when shuffle is on
-        const { current, upcoming, played } = queueInPlayOrder(player);
+        const { current, upcoming, queued, played } = queueInPlayOrder(player);
         const ordered = [...played, ...(current ? [current] : []), ...upcoming];
         const from = ordered.findIndex((item) => item.index === index);
-        if (from === -1) return;
-        if (ordered[from]?.track.missing) {
+        const target = ordered[from];
+        if (!target) return;
+        if (target.track.missing) {
           toast(MISSING_MESSAGE, "error");
           return;
         }
+        // The songs the user queued stay next, as in Spotify: after a song picked anywhere else
+        // all of them, after one of them those queued behind it (the ones above it are skipped).
+        const mine = upcoming.slice(0, queued);
+        const picked = mine.indexOf(target);
+        const stillQueued = (picked >= 0 ? mine.slice(picked + 1) : mine).filter((item) => !item.track.missing);
         // rebuild the queue from this point so the skipped tracks are not replayed, in the order
         // they were coming in (keepOrder: shuffle on, the server must not deal them again) —
         // offline: only move to it, rebuilding the queue needs the server
-        const rest = ordered.slice(from).filter((item) => !item.track.missing).map((item) => item.track);
+        const rest = ordered.slice(from + 1).filter((item) => !item.track.missing && !mine.includes(item));
         await startPlayback({
-          tracks: rest,
+          tracks: [target, ...stillQueued, ...rest].map((item) => item.track),
           startIndex: 0,
           context: player.context ?? null,
           keepOrder: true,
+          queued: stillQueued.length,
           offline: () => localPlayer.jumpTo(index),
         });
       });

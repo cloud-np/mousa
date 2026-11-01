@@ -548,6 +548,17 @@ describe("buildLocalQueue", () => {
     expect(state?.playOrderIndex).toBe(0);
   });
 
+  test("queued: the songs the user queued after the start stay next, shuffled or not", () => {
+    const plain = buildLocalQueue({ base: null, tracks, startTrackId: null, startIndex: 0, context: null, shuffle: false, keepOrder: true, queued: 2, sessionId: "local-q", now: 1, random: Math.random });
+    expect(plain?.queued).toEqual([1, 2]);
+    expect(plain?.playOrder).toEqual([0, 1, 2, 3]);
+    const dealt = buildLocalQueue({ base: null, tracks, startTrackId: null, startIndex: 1, context: null, shuffle: true, queued: 2, sessionId: "local-q", now: 1, random: () => 0.1 });
+    expect(dealt?.playOrder?.slice(0, 3)).toEqual([1, 2, 3]);
+    expect(dealt?.queued).toEqual([2, 3]);
+    // none: no field at all, as before
+    expect(buildLocalQueue({ base: null, tracks, startTrackId: 10, context: null, shuffle: false, sessionId: "local-q", now: 1, random: Math.random })).not.toHaveProperty("queued");
+  });
+
   test("nothing to play is null", () => {
     expect(
       buildLocalQueue({ base: null, tracks: [], startTrackId: null, context: null, shuffle: false, sessionId: "local-y", now: 1, random: Math.random }),

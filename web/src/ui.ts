@@ -1106,7 +1106,7 @@ function queueRow(item: QueueItem, cls: string, { removable = false, upcoming = 
           </li>`;
 }
 
-/** A song found by the drawer's "Add songs" field: added to the end (the row) or next (its button). */
+/** A song found by the drawer's "Add songs" field: added to the queue (the row) or to play next (its button). */
 function queueAddRow(track: Track): string {
   const missing = missingAttrs(track);
   return `
@@ -1144,14 +1144,20 @@ function songCount(n: number): string {
  * permutation (`playOrder`), not the list order — showing the list order meant "Up next"
  * named songs that were not going to play next. A server too old to send the order gets
  * the list order with a note that says so.
+ *
+ * `queued` is how many of `upcoming`, from the top, are songs the user queued (Spotify's "Next
+ * in queue", above "Next from …"): only those right after the current one count, as only those
+ * play next — the server keeps them there; a state this device moved on by itself may still
+ * name the one it moved on to, which is the current one now.
  */
 export function queueInPlayOrder(player: PlayerState | null): {
   current: QueueItem | null;
   upcoming: QueueItem[];
+  queued: number;
   played: QueueItem[];
   exact: boolean;
 } {
-  if (!player || player.queue.length === 0) return { current: null, upcoming: [], played: [], exact: true };
+  if (!player || player.queue.length === 0) return { current: null, upcoming: [], queued: 0, played: [], exact: true };
   // always by QueueItem.index: after a library delete the array position no longer matches
   const byIndex = new Map(player.queue.map((item) => [item.index, item]));
   const known = playOrderOf(player);
@@ -1161,13 +1167,18 @@ export function queueInPlayOrder(player: PlayerState | null): {
     // stopped at the end with the queue kept: play starts again from queueIndex
     let from = order.indexOf(player.queueIndex);
     if (from < 0) from = 0;
-    return { current: null, upcoming: pick(order.slice(from)), played: pick(order.slice(0, from)), exact: known !== null };
+    return { current: null, upcoming: pick(order.slice(from)), queued: 0, played: pick(order.slice(0, from)), exact: known !== null };
   }
   const at = playOrderIndexOf(player, order);
-  if (at < 0) return { current: byIndex.get(player.queueIndex) ?? null, upcoming: pick(order), played: [], exact: known !== null };
+  if (at < 0) return { current: byIndex.get(player.queueIndex) ?? null, upcoming: pick(order), queued: 0, played: [], exact: known !== null };
+  const upcoming = pick(order.slice(at + 1));
+  const queuedSet = new Set(player.queued ?? []);
+  let queued = 0;
+  while (queued < upcoming.length && queuedSet.has((upcoming[queued] as QueueItem).index)) queued++;
   return {
     current: byIndex.get(order[at] as number) ?? null,
-    upcoming: pick(order.slice(at + 1)),
+    upcoming,
+    queued,
     played: pick(order.slice(0, at)),
     exact: known !== null,
   };
@@ -1225,11 +1236,14 @@ function queueAddResults(state: AppState): string {
 
 function queueLists(state: AppState): string {
   const player = state.player;
-  const { current, upcoming, played, exact } = queueInPlayOrder(player);
+  const { current, upcoming, queued, played, exact } = queueInPlayOrder(player);
   const stopped = !!player && !player.track && upcoming.length > 0;
   const from = contextLabel(state, player?.context);
   const heading = (title: string, note = "") =>
     `<h3 class="small upper muted">${esc(title)}${note ? `<span class="queue-note"> · ${esc(note)}</span>` : ""}</h3>`;
+  const summary = (items: QueueItem[]) => `${songCount(items.length)} · ${fmtDuration(totalDuration(items.map((item) => item.track)))}`;
+  const list = (items: QueueItem[]) =>
+    `<ul class="queue-list" data-queue-upcoming>${items.map((item) => queueRow(item, "", { removable: true, upcoming: true })).join("")}</ul>`;
   if (!current && upcoming.length === 0 && played.length === 0) {
     return `
       <div class="queue-empty">
@@ -1240,20 +1254,27 @@ function queueLists(state: AppState): string {
   // stopped (the queue ran out): the first upcoming one is where play starts again
   const next = stopped ? upcoming.slice(1) : upcoming;
   const head = current ?? (stopped ? upcoming[0] : undefined);
+  // as in Spotify: what the user queued plays first ("Next in queue"), then the rest of what
+  // was started ("Next from" it) — both draggable, as one list (queue-drag.ts)
+  const mine = next.slice(0, queued);
+  const rest = next.slice(queued);
+  const restTitle = from ? `Next from: ${from}` : "Next up";
   return `
       ${
         head
-          ? `${heading(stopped ? "Stopped — play starts here" : "Now playing", from && `from ${from}`)}
+          ? `${heading(stopped ? "Stopped — play starts here" : "Now playing", from && rest.length === 0 ? `from ${from}` : "")}
              <ul class="queue-list">${queueRow(head, current ? "current" : "", { removable: true, upcoming: stopped })}</ul>`
           : ""
       }
-      ${heading("Next up", next.length > 0 ? `${songCount(next.length)} · ${fmtDuration(totalDuration(next.map((item) => item.track)))}` : "")}
+      ${mine.length > 0 ? `${heading("Next in queue", summary(mine))}${list(mine)}` : ""}
       ${
-        next.length > 0
-          ? `<ul class="queue-list" data-queue-upcoming>${next.map((item) => queueRow(item, "", { removable: true, upcoming: true })).join("")}</ul>`
-          : `<p class="small muted pad">Nothing after this song. Add some from the field above${
-              player?.autoplay === false ? ", or turn on Autoplay to keep the music going" : ""
-            }.</p>`
+        rest.length > 0
+          ? `${heading(restTitle, summary(rest))}${list(rest)}`
+          : mine.length > 0
+            ? ""
+            : `${heading("Next up")}<p class="small muted pad">Nothing after this song. Add some from the field above${
+                player?.autoplay === false ? ", or turn on Autoplay to keep the music going" : ""
+              }.</p>`
       }
       ${
         !exact

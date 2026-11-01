@@ -319,15 +319,16 @@ describe("shuffle order survives queue edits", () => {
     expect(back.playOrder).toEqual(end.playOrder);
   });
 
-  test("appending goes to the end of the order; removing keeps the rest in place", () => {
+  test("add to queue goes right after the current one, the list after it; removing keeps the rest in place", () => {
     const user = newUser();
     const ids = tracks(5);
     player.setShuffle(user, true);
     const s = player.play(user, { trackIds: ids });
     const extra = addTrack("appended");
     const added = player.queueAdd(user, extra, false);
-    expect(added.playOrder.slice(0, 5)).toEqual(s.playOrder);
-    expect(added.playOrder[5]).toBe(5);
+    // at the end of the list, next in the play order
+    expect(added.queue[5]?.track.id).toBe(extra);
+    expect(added.playOrder).toEqual([s.playOrder[0]!, 5, ...s.playOrder.slice(1)]);
 
     const victim = s.playOrder[3]!; // not the current one
     const removed = player.queueRemove(user, victim);
@@ -520,7 +521,7 @@ describe("queue editing (the queue drawer and the context menus)", () => {
     expect(player.next(user).track?.id).toBe(y!);
   });
 
-  test("several tracks at once under shuffle: next in the play order, or after everything", () => {
+  test("several tracks at once under shuffle: next in the play order, add to queue after them", () => {
     const user = newUser();
     const ids = tracks(5);
     const [x, y, z] = tracks(3);
@@ -530,7 +531,7 @@ describe("queue editing (the queue drawer and the context menus)", () => {
     const next = player.queueAdd(user, [x!, y!], true);
     expect(titles(next)).toEqual([before[0]!, x!, y!, ...before.slice(1)]);
     const appended = player.queueAdd(user, [z!], false);
-    expect(titles(appended)).toEqual([before[0]!, x!, y!, ...before.slice(1), z!]);
+    expect(titles(appended)).toEqual([before[0]!, x!, y!, z!, ...before.slice(1)]);
     expect(appended.track?.id).toBe(start.track!.id);
   });
 
@@ -549,13 +550,14 @@ describe("queue editing (the queue drawer and the context menus)", () => {
     expect((await api("POST", "/api/player/queue", { trackIds: [a!, b!], next: true })).status).toBe(200);
   });
 
-  test("an empty queue gets the added tracks loaded, paused", () => {
+  test("an empty queue gets the added tracks loaded, paused, the others queued after it", () => {
     const user = newUser();
     const [a, b] = tracks(2);
     const s = player.queueAdd(user, [a!, b!], false);
     expect(s.track?.id).toBe(a!);
     expect(s.isPlaying).toBe(false);
     expect(s.queue).toHaveLength(2);
+    expect(s.queued).toEqual([1]);
   });
 
   test("clear keeping the current song: it plays on, where it was, as the only entry", () => {
@@ -692,6 +694,208 @@ describe("queue editing (the queue drawer and the context menus)", () => {
     const { status, data } = await api("POST", "/api/player/queue/move", { index: 2, before: 1, trackId: ids[2] });
     expect(status).toBe(200);
     expect((data as PlayerState).queue.map((q) => q.track.id)).toEqual([ids[0]!, ids[2]!, ids[1]!]);
+  });
+});
+
+describe("the songs the user queued (Next in queue) play before the rest of the list", () => {
+  /** Track ids after the current one, in the order they play. */
+  const upNext = (s: PlayerState) => s.playOrder.slice(s.playOrderIndex + 1).map((i) => s.queue.find((q) => q.index === i)!.track.id);
+  const queuedIds = (s: PlayerState) => s.queued.map((i) => s.queue.find((q) => q.index === i)!.track.id);
+
+  test("Add to queue plays next, in the order added; then the list goes on where it was", () => {
+    const user = newUser();
+    const [a, b, c, d] = tracks(4);
+    const [x, y] = tracks(2);
+    player.play(user, { trackIds: [a!, b!, c!, d!], context: "playlist:1" });
+    player.queueAdd(user, x!);
+    const s = player.queueAdd(user, y!);
+    expect(upNext(s)).toEqual([x!, y!, b!, c!, d!]);
+    expect(queuedIds(s)).toEqual([x!, y!]);
+    expect(s.context).toBe("playlist:1");
+    const first = player.next(user);
+    expect(first.track?.id).toBe(x!);
+    expect(queuedIds(first)).toEqual([y!]);
+    expect(player.next(user).track?.id).toBe(y!);
+    const back = player.next(user);
+    expect(back.track?.id).toBe(b!);
+    expect(back.queued).toEqual([]);
+    expect([player.next(user).track?.id, player.next(user).track?.id]).toEqual([c!, d!]);
+  });
+
+  test("Play next goes in front of what is queued, Add to queue after it", () => {
+    const user = newUser();
+    const [a, b, c] = tracks(3);
+    const [x, y, z] = tracks(3);
+    player.play(user, { trackIds: [a!, b!, c!] });
+    player.queueAdd(user, x!);
+    player.queueAdd(user, y!, true);
+    const s = player.queueAdd(user, z!);
+    expect(upNext(s)).toEqual([y!, x!, z!, b!, c!]);
+    expect(queuedIds(s)).toEqual([y!, x!, z!]);
+  });
+
+  test("the natural end, the ticker and a device moving on by itself all take the queued ones first", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    const [x, y, z] = tracks(3);
+    const s = player.play(user, { trackIds: [a!, b!] });
+    player.queueAdd(user, [x!, y!, z!]);
+    elapse(user, 5000);
+    expect(player.finished(user, a!, s.queueIndex).track?.id).toBe(x!);
+    elapsePastEnd(user);
+    player.tick();
+    const ticked = player.getState(user);
+    expect(ticked.track?.id).toBe(y!);
+    // the device that plays went on to z by itself
+    const zIndex = ticked.queue.find((q) => q.track.id === z!)!.index;
+    const synced = player.sync(user, { sessionId: ticked.sessionId, trackId: z!, queueIndex: zIndex, positionMs: 0, isPlaying: true });
+    expect(synced.track?.id).toBe(z!);
+    expect(synced.queued).toEqual([]);
+    expect(upNext(synced)).toEqual([b!]);
+  });
+
+  test("shuffle neither skips nor reorders them: on or off, they stay next", () => {
+    const user = newUser();
+    const ids = tracks(8);
+    const [x, y] = tracks(2);
+    const start = player.play(user, { trackIds: ids, startIndex: 3 });
+    player.queueAdd(user, [x!, y!]);
+    const on = player.setShuffle(user, true);
+    expect(upNext(on).slice(0, 2)).toEqual([x!, y!]);
+    expect(on.track?.id).toBe(start.track!.id);
+    // under shuffle one goes to the end of the list; off, the list puts it back next
+    const shuffledAdd = player.queueAdd(user, [ids[0]!]);
+    expect(upNext(shuffledAdd).slice(0, 3)).toEqual([x!, y!, ids[0]!]);
+    const off = player.setShuffle(user, false);
+    expect(off.track?.id).toBe(start.track!.id);
+    expect(off.queue.slice(off.queueIndex + 1, off.queueIndex + 4).map((q) => q.track.id)).toEqual([x!, y!, ids[0]!]);
+    expect(queuedIds(off)).toEqual([x!, y!, ids[0]!]);
+    // and the list goes on in its own order after them
+    expect(upNext(off).slice(3, 5)).toEqual([ids[4]!, ids[5]!]);
+    expect(player.next(user).track?.id).toBe(x!);
+  });
+
+  test("autoplay's picks come after them, and never in front", () => {
+    const user = newUser();
+    player.setAutoplay(user, true);
+    const [a] = tracks(1);
+    const picks = tracks(3);
+    const [x, y] = tracks(2);
+    autoplay.setAutoplayPicker(({ count, exclude }) => picks.filter((id) => !exclude.has(id)).slice(0, count));
+    try {
+      // one song on its own: autoplay lines up its picks straight away
+      expect(upNext(player.play(user, { trackIds: [a!] }))).toEqual(picks);
+      const s = player.queueAdd(user, [x!, y!]);
+      expect(upNext(s)).toEqual([x!, y!, ...picks]);
+      expect(player.next(user).track?.id).toBe(x!);
+      expect(player.next(user).track?.id).toBe(y!);
+      expect(player.next(user).track?.id).toBe(picks[0]!);
+    } finally {
+      autoplay.setAutoplayPicker(autoplay.randomPicker);
+    }
+  });
+
+  test("previous: they still come next, after the song gone back to", () => {
+    const user = newUser();
+    const [a, b, c] = tracks(3, 60_000);
+    const [x] = tracks(1);
+    player.play(user, { trackIds: [a!, b!, c!], startIndex: 1 });
+    player.queueAdd(user, x!);
+    const back = player.previous(user, { skip: true });
+    expect(back.track?.id).toBe(a!);
+    expect(upNext(back)).toEqual([x!, b!, c!]);
+    expect(queuedIds(back)).toEqual([x!]);
+    expect(back.queueIndex).toBe(0);
+  });
+
+  test("another list started keeps them, next after its first song; a jump says which are queued", () => {
+    const user = newUser();
+    const [a, b, c, d, e] = tracks(5);
+    const [x, y] = tracks(2);
+    player.play(user, { trackIds: [a!, b!] });
+    player.queueAdd(user, [x!, y!]);
+    const other = player.play(user, { trackIds: [c!, d!, e!], startIndex: 1, context: "playlist:2" });
+    expect(other.track?.id).toBe(d!);
+    expect(upNext(other)).toEqual([x!, y!, e!]);
+    expect(queuedIds(other)).toEqual([x!, y!]);
+    // the queue drawer's jump to y: x is skipped, nothing else is queued
+    const jumped = player.play(user, { trackIds: [y!, e!], startIndex: 0, keepOrder: true, queued: 0 });
+    expect(jumped.track?.id).toBe(y!);
+    expect(jumped.queued).toEqual([]);
+    expect(upNext(jumped)).toEqual([e!]);
+    // a jump to e with x still queued
+    const kept = player.play(user, { trackIds: [e!, x!, c!], startIndex: 0, keepOrder: true, queued: 1 });
+    expect(queuedIds(kept)).toEqual([x!]);
+    // under shuffle too
+    player.setShuffle(user, true);
+    const shuffled = player.play(user, { trackIds: [a!, b!, c!, d!], startIndex: 2 });
+    expect(shuffled.track?.id).toBe(c!);
+    expect(upNext(shuffled)[0]).toBe(x!);
+    expect(queuedIds(shuffled)).toEqual([x!]);
+  });
+
+  test("edits: remove one, drag one into or out of them, sort them among themselves, clear", async () => {
+    const user = newUser();
+    const m = addTrack("m");
+    const d = addTrack("d");
+    const b = addTrack("b");
+    const [x, y, z] = [addTrack("x"), addTrack("y"), addTrack("c")];
+    player.play(user, { trackIds: [m, d, b] });
+    player.queueAdd(user, [x, y, z]);
+    // removed: the others stay queued
+    const removed = player.queueRemove(user, 1);
+    expect(queuedIds(removed)).toEqual([y, z]);
+    // a song of the list dropped in front of a queued one is queued from then on
+    const dIndex = removed.queue.find((q) => q.track.id === d)!.index;
+    const joined = player.queueMove(user, { index: dIndex, before: removed.queued[1]!, trackId: d });
+    expect(upNext(joined)).toEqual([y, d, z, b]);
+    expect(queuedIds(joined)).toEqual([y, d, z]);
+    // one dragged to the end is not
+    const left = player.queueMove(user, { index: joined.queued[0]!, before: null });
+    expect(upNext(left)).toEqual([d, z, b, y]);
+    expect(queuedIds(left)).toEqual([d, z]);
+    // dropped where the two meet, a song stays what it was
+    const bIndex = left.queue.find((q) => q.track.id === b)!.index;
+    const edge = player.queueMove(user, { index: left.queued[0]!, before: bIndex });
+    expect(upNext(edge)).toEqual([z, d, b, y]);
+    expect(queuedIds(edge)).toEqual([z, d]);
+    // sorted, they are sorted among themselves and stay first
+    const sorted = player.queueSort(user, "title");
+    expect(upNext(sorted)).toEqual([z, d, b, y]); // "c", "d" | "b", "y"
+    const reversed = player.queueSort(user, "reverse");
+    expect(upNext(reversed)).toEqual([d, z, y, b]);
+    expect(queuedIds(reversed)).toEqual([d, z]);
+    expect(player.queueClear(user, { keepCurrent: true }).queued).toEqual([]);
+    // over HTTP: queued must be a whole number of at least 0
+    expect((await api("PUT", "/api/player/play", { trackIds: [m, d], queued: -1 })).status).toBe(400);
+    expect((await api("PUT", "/api/player/play", { trackIds: [m, d], queued: "1" })).status).toBe(400);
+  });
+
+  test("Add to queue with nothing loaded: it is what play starts with", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    const [x] = tracks(1);
+    player.play(user, { trackIds: [a!, b!], startIndex: 1 });
+    // the last one removed: stopped, the queue kept, play would start at the top
+    expect(player.queueRemove(user, 1).track).toBeNull();
+    const s = player.queueAdd(user, x!);
+    expect(s.track?.id).toBe(x!);
+    expect(s.isPlaying).toBe(false);
+    expect(upNext(s)).toEqual([a!]);
+    expect(player.play(user).track?.id).toBe(x!);
+  });
+
+  test("the state every device gets says which songs are queued", () => {
+    const user = newUser();
+    const [a, b] = tracks(2);
+    const [x] = tracks(1);
+    player.play(user, { trackIds: [a!, b!] });
+    const rec = record(user);
+    player.queueAdd(user, x!);
+    rec.off();
+    const frame = rec.states().at(-1)!;
+    expect(queuedIds(frame)).toEqual([x!]);
+    expect(upNext(frame)[0]).toBe(x!);
   });
 });
 

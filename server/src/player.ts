@@ -7,6 +7,12 @@
  * audio is played by exactly one of the account's devices, the *active device* (Spotify
  * Connect style). Every other device is a remote control: it shows the state and sends
  * commands, and stays silent. See claimFor / transfer for how a device becomes the active one.
+ *
+ * The queue is one list: the songs of what was started (a playlist, an album, the library),
+ * and among them the songs the user queued ("Add to queue", "Play next"), which play next,
+ * ahead of the rest — Spotify's "Next in queue" above "Next from …". They are entries of the
+ * list like any other, kept right after the current item in the play order (keepQueuedNext),
+ * so every device walks the same order and plays them next without knowing about them.
  */
 import { existsSync } from "node:fs";
 import { pickAutoplay } from "./autoplay.ts";
@@ -36,6 +42,7 @@ interface PlayerRow {
   active_device_id: string | null;
   active_device_name: string | null;
   autoplay: number;
+  queued_json: string;
 }
 
 /**
@@ -116,10 +123,28 @@ function parseQueue(json: string): number[] {
 }
 
 /** The `MAX_QUEUE` entries around `index`, and where `index` lands inside them. */
-function windowAround(ids: number[], index: number): { ids: number[]; index: number } {
-  if (ids.length <= MAX_QUEUE) return { ids, index };
-  const from = Math.max(0, Math.min(index, ids.length - MAX_QUEUE));
-  return { ids: ids.slice(from, from + MAX_QUEUE), index: Math.max(0, index - from) };
+function windowAround<T>(items: T[], index: number): { items: T[]; index: number } {
+  if (items.length <= MAX_QUEUE) return { items, index };
+  const from = Math.max(0, Math.min(index, items.length - MAX_QUEUE));
+  return { items: items.slice(from, from + MAX_QUEUE), index: Math.max(0, index - from) };
+}
+
+/** The row's queued entries (queue indices, in the order they play), each once and in range. */
+function parseQueued(snapshot: Pick<PlayerRow, "queued_json">, length: number): number[] {
+  return [...new Set(parseQueue(snapshot.queued_json))].filter((i) => Number.isInteger(i) && i >= 0 && i < length);
+}
+
+/**
+ * `order` with the `queued` entries right after `current`, in the order given, and the others
+ * as they were: what plays next is what the user queued. A `current` not in the order puts
+ * them in front of everything.
+ */
+function queuedNext(order: readonly number[], current: number, queued: readonly number[]): number[] {
+  if (queued.length === 0) return [...order];
+  const taken = new Set(queued);
+  const rest = order.filter((i) => !taken.has(i));
+  const at = rest.indexOf(current) + 1;
+  return [...rest.slice(0, at), ...queued, ...rest.slice(at)];
 }
 
 /**
@@ -132,12 +157,13 @@ function capStoredQueue(snapshot: PlayerRow): PlayerRow {
   const ids = parseQueue(snapshot.queue_json);
   if (ids.length <= MAX_QUEUE) return snapshot;
   const kept = windowAround(ids, snapshot.queue_index);
-  const order = snapshot.shuffle ? buildShuffleOrder(kept.ids.length, kept.index, snapshot.session_id) : [];
+  const order = snapshot.shuffle ? buildShuffleOrder(kept.items.length, kept.index, snapshot.session_id) : [];
+  // (rows this old never had songs queued apart from the list)
   db.query(
-    `UPDATE player_states SET queue_json = ?, queue_index = ?, shuffle_json = ?, updated_at = MAX(?, updated_at + 1)
+    `UPDATE player_states SET queue_json = ?, queue_index = ?, shuffle_json = ?, queued_json = '[]', updated_at = MAX(?, updated_at + 1)
       WHERE user_id = ?`,
-  ).run(JSON.stringify(kept.ids), kept.index, JSON.stringify(order), Date.now(), snapshot.user_id);
-  log("player", `trimmed the queue of ${snapshot.user_id} from ${ids.length} to ${kept.ids.length} tracks`);
+  ).run(JSON.stringify(kept.items), kept.index, JSON.stringify(order), Date.now(), snapshot.user_id);
+  log("player", `trimmed the queue of ${snapshot.user_id} from ${ids.length} to ${kept.items.length} tracks`);
   return selectRow(snapshot.user_id) as PlayerRow;
 }
 
@@ -437,6 +463,7 @@ function commit(userId: string, mutate: () => void): PlayerState {
   const before = selectRow(userId)?.updated_at ?? -1;
   tx(() => {
     mutate();
+    keepQueuedNext(userId);
     topUp(userId);
   });
   const state = getState(userId);
@@ -463,6 +490,7 @@ export function getState(userId: string): PlayerState {
   const durationMs = current?.durationMs ?? 0;
   // entries whose track left the library are not in `queue`, so they are not in the order either
   const order = playOrder(snapshot, ids.length).filter((index) => byId.has(ids[index] as number));
+  const queued = current ? parseQueued(snapshot, ids.length).filter((index) => byId.has(ids[index] as number)) : [];
   return {
     track: current,
     isPlaying,
@@ -482,6 +510,7 @@ export function getState(userId: string): PlayerState {
     playOrder: order,
     // -1 with nothing loaded, so "Up Next" (everything after it) is the whole order
     playOrderIndex: current ? order.indexOf(snapshot.queue_index) : -1,
+    queued,
     updatedAt: snapshot.updated_at,
     sessionId: snapshot.session_id,
     activeDevice: snapshot.active_device_id
@@ -508,6 +537,7 @@ type RowUpdate = Partial<{
   active_device_id: string | null;
   active_device_name: string | null;
   autoplay: number;
+  queued_json: string;
 }>;
 
 /**
@@ -622,6 +652,13 @@ interface PlayTracksOptions {
   startIndex?: number;
   /** the ids are already in play order (the queue drawer's jump): shuffle keeps them so */
   keepOrder?: boolean;
+  /**
+   * How many of the ids right after the start are songs the user queued (the queue drawer's
+   * jump, a device handing back its queue): they stay queued, next. Left out, the songs the
+   * account has queued come along instead, right after the start — as in Spotify, starting
+   * another list does not throw away what was queued.
+   */
+  queued?: number;
 }
 
 /** Replace the queue and start playing. */
@@ -629,33 +666,43 @@ function playTracks(
   userId: string,
   trackIds: number[],
   context: string | null,
-  { startIndex, keepOrder = false }: PlayTracksOptions = {},
+  { startIndex, keepOrder = false, queued }: PlayTracksOptions = {},
 ): void {
+  const snapshot = row(userId);
   const requested = trackIds.filter((id) => Number.isFinite(id));
   // "Play" on a list with shuffle on must not always open on its first song; a client that
   // already picked the song to start with (the Shuffle button) says so with startIndex
-  const random = row(userId).shuffle === 1 && !keepOrder;
-  const chosen = startIndex ?? (random ? Math.floor(Math.random() * requested.length) : 0);
-  const slice = windowAround(requested, Math.max(0, Math.min(chosen, requested.length - 1)));
+  const random = snapshot.shuffle === 1 && !keepOrder;
+  const chosen = Math.max(0, Math.min(startIndex ?? (random ? Math.floor(Math.random() * requested.length) : 0), requested.length - 1));
+  const entries = requested.map((id, i) => ({ id, queued: queued !== undefined && i > chosen && i <= chosen + queued }));
+  if (queued === undefined && entries.length > 0) {
+    const ids = parseQueue(snapshot.queue_json);
+    const carried = snapshot.track_id === null ? [] : parseQueued(snapshot, ids.length).map((i) => ids[i] as number);
+    entries.splice(chosen + 1, 0, ...carried.map((id) => ({ id, queued: true })));
+  }
+  const slice = windowAround(entries, chosen);
   // Only ids the library knows go in: an unknown one is not in `queue` and would leave a
   // hole in its indices. The start moves to the first kept entry at or after the chosen one.
-  const known = lookupTracks(slice.ids);
-  const ids: number[] = [];
+  const known = lookupTracks(slice.items.map((entry) => entry.id));
+  const kept: typeof entries = [];
   let start = -1;
-  slice.ids.forEach((id, i) => {
-    if (!known.has(id)) return;
-    if (start < 0 && i >= slice.index) start = ids.length;
-    ids.push(id);
+  slice.items.forEach((entry, i) => {
+    if (!known.has(entry.id)) return;
+    if (start < 0 && i >= slice.index) start = kept.length;
+    kept.push(entry);
   });
-  if (start < 0) start = Math.max(0, ids.length - 1);
+  if (start < 0) start = Math.max(0, kept.length - 1);
+  const ids = kept.map((entry) => entry.id);
+  // right after the start in the list, so unshuffled they are next as they are
+  const queuedIndices = kept.flatMap((entry, i) => (entry.queued && i > start ? [i] : []));
 
-  const snapshot = row(userId);
   const sessionId = crypto.randomUUID();
   let order: number[] = [];
   if (snapshot.shuffle && ids.length > 0) {
     order = keepOrder
       ? [start, ...ids.map((_, i) => i).filter((i) => i !== start)]
       : buildShuffleOrder(ids.length, start, sessionId);
+    order = queuedNext(order, start, queuedIndices);
   }
   write(userId, {
     queue_json: JSON.stringify(ids),
@@ -663,6 +710,7 @@ function playTracks(
     context,
     session_id: sessionId,
     shuffle_json: JSON.stringify(order),
+    queued_json: JSON.stringify(queuedIndices),
   });
   if (ids.length === 0) {
     write(userId, { track_id: null, is_playing: 0, position_ms: 0, anchor_at: Date.now() });
@@ -703,6 +751,7 @@ export interface PlayOptions {
   /** see PlayTracksOptions */
   startIndex?: number;
   keepOrder?: boolean;
+  queued?: number;
   /**
    * Turn shuffle on or off first, in the same change: the Shuffle button used to need a
    * round trip of its own before the play, and the state in between went out to every device.
@@ -713,7 +762,7 @@ export interface PlayOptions {
 export function play(userId: string, options: PlayOptions = {}, caller: DeviceInfo | null = null): PlayerState {
   return commit(userId, () => {
     claimFor(userId, caller, row(userId));
-    const { context = null, startIndex, keepOrder } = options;
+    const { context = null, startIndex, keepOrder, queued } = options;
     const list = options.trackIds && options.trackIds.length > 0 ? options.trackIds : null;
     if (options.shuffle !== undefined) {
       // a new queue gets its own order in playTracks; only a resume needs one built here
@@ -721,7 +770,7 @@ export function play(userId: string, options: PlayOptions = {}, caller: DeviceIn
       else setShuffleNow(userId, options.shuffle);
     }
     if (list) {
-      playTracks(userId, list, context, { startIndex, keepOrder });
+      playTracks(userId, list, context, { startIndex, keepOrder, queued });
     } else if (options.trackId !== undefined) {
       playTracks(userId, [options.trackId], context);
     } else {
@@ -938,16 +987,35 @@ export function setMuted(userId: string, muted: boolean): PlayerState {
   });
 }
 
+/**
+ * Shuffle on or off. Either way the songs the user queued stay next, in their order: on, the
+ * rest is dealt after them; off, the list goes back to its own order with them moved in right
+ * after the current song (shuffled, where they sit in the list did not matter).
+ */
 function setShuffleNow(userId: string, enabled: boolean): void {
   const snapshot = row(userId);
   // a second "on" (another client, a double tap) must not reshuffle what is coming up
   if ((snapshot.shuffle === 1) === enabled) return;
-  const length = parseQueue(snapshot.queue_json).length;
-  // a fresh order every time it is turned on, as people expect from the button; it is
-  // stored, so it stays put until shuffle is turned off again or the queue is replaced
-  const seed = `${snapshot.session_id}:${crypto.randomUUID()}`;
-  const order = enabled ? buildShuffleOrder(length, snapshot.queue_index, seed) : [];
-  write(userId, { shuffle: enabled ? 1 : 0, shuffle_json: JSON.stringify(order) });
+  const ids = parseQueue(snapshot.queue_json);
+  const current = snapshot.queue_index;
+  const queued = snapshot.track_id === null ? [] : parseQueued(snapshot, ids.length);
+  if (enabled) {
+    // a fresh order every time it is turned on, as people expect from the button; it is
+    // stored, so it stays put until shuffle is turned off again or the queue is replaced
+    const seed = `${snapshot.session_id}:${crypto.randomUUID()}`;
+    const order = queuedNext(buildShuffleOrder(ids.length, current, seed), current, queued);
+    write(userId, { shuffle: 1, shuffle_json: JSON.stringify(order) });
+    return;
+  }
+  const order = queuedNext(ids.map((_, i) => i), current, queued);
+  const moved = new Map(order.map((index, k) => [index, k]));
+  write(userId, {
+    shuffle: 0,
+    shuffle_json: "[]",
+    queue_json: JSON.stringify(order.map((index) => ids[index] as number)),
+    queue_index: moved.get(current) ?? current,
+    queued_json: JSON.stringify(queued.map((index) => moved.get(index) as number)),
+  });
 }
 
 export function setShuffle(userId: string, enabled: boolean): PlayerState {
@@ -961,10 +1029,11 @@ export function setRepeat(userId: string, mode: RepeatMode): PlayerState {
 }
 
 /**
- * Insert tracks, in the order given: right after the current item (`next_`, "play next") or
- * at the end. Under shuffle the permutation is edited in place, so "play next" really is next
- * in the play order and appended tracks come after everything already lined up. Ids the
- * library does not know are passed over (a track deleted meanwhile); none known is a 404.
+ * "Add to queue" and "Play next": songs the user queued, in the order given. They play next,
+ * ahead of the rest of the list (Spotify's "Next in queue"): "Add to queue" after the songs
+ * queued before them, "Play next" in front of those. Shuffle, autoplay and sorting leave them
+ * there (keepQueuedNext). Ids the library does not know are passed over (a track deleted
+ * meanwhile); none known is a 404.
  */
 export function queueAdd(userId: string, trackIds: number | readonly number[], next_ = false): PlayerState {
   const requested = typeof trackIds === "number" ? [trackIds] : [...trackIds];
@@ -975,34 +1044,96 @@ export function queueAdd(userId: string, trackIds: number | readonly number[], n
     if (parseQueue(row(userId).queue_json).length + added.length > MAX_QUEUE) {
       fail(400, "queue_full", `the queue holds at most ${MAX_QUEUE} tracks`);
     }
-    insertTracks(userId, added, next_);
+    insertTracks(userId, added, next_ ? "next" : "queue");
   });
 }
 
-/** queueAdd without the checks: `added` are known ids that fit under MAX_QUEUE. */
-function insertTracks(userId: string, added: number[], next_: boolean): void {
+/**
+ * Where insertTracks puts songs in the play order: in front of the queued songs (`next`), after
+ * them (`queue`) — both queued themselves — or after everything (`end`: autoplay's picks).
+ */
+type Placement = "next" | "queue" | "end";
+
+/**
+ * queueAdd without the checks: `added` are known ids that fit under MAX_QUEUE. Unshuffled the
+ * list is the play order, so they go into the list where they play; under shuffle they go at
+ * the end of the list and into the permutation where they play. Into an empty queue they are
+ * the queue, the first loaded (paused) and the others queued after it; with nothing loaded they
+ * go in front of where play starts, the same way — what was queued is what play starts with.
+ */
+function insertTracks(userId: string, added: number[], place: Placement): void {
   const snapshot = row(userId);
   const ids = parseQueue(snapshot.queue_json);
+  const order = playOrder(snapshot, ids.length);
+  const loaded = snapshot.track_id !== null && ids.length > 0;
+  const queued = loaded ? parseQueued(snapshot, ids.length) : [];
+  // where play starts (nothing loaded), or the current item
+  const at = Math.max(0, order.indexOf(snapshot.queue_index));
+  const slot =
+    place === "end" || ids.length === 0
+      ? order.length
+      : !loaded
+        ? at
+        : at + 1 + (place === "queue" ? queued.length : 0);
+  const insertAt = snapshot.shuffle ? ids.length : slot;
   const count = added.length;
-  const wasEmpty = ids.length === 0;
-  const current = wasEmpty ? 0 : snapshot.queue_index;
-  const insertAt = wasEmpty ? 0 : next_ ? Math.min(current + 1, ids.length) : ids.length;
-  const updated = [...ids.slice(0, insertAt), ...added, ...ids.slice(insertAt)];
-  // the current track keeps pointing at the same song after the insert
-  const queueIndex = wasEmpty || insertAt > current ? current : current + count;
+  const shift = (i: number) => (i >= insertAt ? i + count : i);
+  const inserted = added.map((_, k) => insertAt + k);
+  const shifted = order.map(shift);
+  const nextOrder = [...shifted.slice(0, slot), ...inserted, ...shifted.slice(slot)];
+  const kept = queued.map(shift);
+  const nextQueued =
+    place === "end" ? kept : !loaded ? inserted.slice(1) : place === "next" ? [...inserted, ...kept] : [...kept, ...inserted];
+  write(userId, {
+    queue_json: JSON.stringify([...ids.slice(0, insertAt), ...added, ...ids.slice(insertAt)]),
+    // the current track keeps pointing at the same song after the insert
+    queue_index: ids.length === 0 ? 0 : shift(snapshot.queue_index),
+    shuffle_json: snapshot.shuffle ? JSON.stringify(nextOrder) : snapshot.shuffle_json,
+    queued_json: JSON.stringify(nextQueued),
+  });
+  if (!loaded && !activateFrom(userId, ids.length === 0 ? 0 : at, { keepPlaying: false })) stop(userId);
+}
 
-  let shuffleJson = snapshot.shuffle_json;
+/**
+ * The songs the user queued play next: right after the current item in the play order, in the
+ * order they were queued. Runs after every change (commit), so every way of moving on keeps it:
+ *
+ * - a queued entry that has started is no longer queued, and nor is one playback moved past
+ *   (a jump further down, a device that could not play it): they are behind the current item;
+ * - when the current item moves back (previous, a jump to an earlier song), the queued ones
+ *   follow it: under shuffle in the permutation, otherwise in the list — only entries after the
+ *   current one move, so its index stays and a device playing it is not disturbed;
+ * - with nothing loaded nothing is queued: songs queued then are loaded at once (insertTracks),
+ *   so nothing being loaded means none of them could play.
+ */
+function keepQueuedNext(userId: string): void {
+  const snapshot = row(userId);
+  if (snapshot.queued_json === "[]") return;
+  const ids = parseQueue(snapshot.queue_json);
+  if (snapshot.track_id === null || ids.length === 0) {
+    write(userId, { queued_json: "[]" });
+    return;
+  }
+  const order = playOrder(snapshot, ids.length);
+  const position = new Map(order.map((index, k) => [index, k]));
+  const at = position.get(snapshot.queue_index) ?? -1;
+  const queued = parseQueued(snapshot, ids.length).filter((index) => (position.get(index) ?? -1) > at);
+  if (queued.every((index, k) => order[at + 1 + k] === index)) {
+    write(userId, { queued_json: JSON.stringify(queued) });
+    return;
+  }
+  const next = queuedNext(order, snapshot.queue_index, queued);
   if (snapshot.shuffle) {
-    const order = playOrder(snapshot, ids.length).map((i) => (i >= insertAt ? i + count : i));
-    const inserted = added.map((_, k) => insertAt + k);
-    if (next_ && !wasEmpty) order.splice(order.indexOf(queueIndex) + 1, 0, ...inserted);
-    else order.push(...inserted);
-    shuffleJson = JSON.stringify(order);
+    write(userId, { shuffle_json: JSON.stringify(next), queued_json: JSON.stringify(queued) });
+    return;
   }
-  write(userId, { queue_json: JSON.stringify(updated), queue_index: queueIndex, shuffle_json: shuffleJson });
-  if (wasEmpty || snapshot.track_id === null) {
-    if (!activateFrom(userId, Math.max(0, orderPosition(row(userId))), { keepPlaying: false })) stop(userId);
-  }
+  // unshuffled the play order is the list: entry next[k] goes to index k
+  const moved = new Map(next.map((index, k) => [index, k]));
+  write(userId, {
+    queue_json: JSON.stringify(next.map((index) => ids[index] as number)),
+    queue_index: moved.get(snapshot.queue_index) as number,
+    queued_json: JSON.stringify(queued.map((index) => moved.get(index) as number)),
+  });
 }
 
 /**
@@ -1022,7 +1153,7 @@ function topUp(userId: string): void {
   const known = lookupTracks(pickAutoplay({ userId, count, exclude: new Set(ids) }));
   const picked = [...known.keys()].slice(0, count);
   if (picked.length === 0) return;
-  insertTracks(userId, picked, false);
+  insertTracks(userId, picked, "end");
 }
 
 export function setAutoplay(userId: string, enabled: boolean): PlayerState {
@@ -1051,14 +1182,20 @@ export function queueRemove(userId: string, index: number): PlayerState {
     const newOrder = order.filter((i) => i !== index).map(shift);
     const updated = [...ids.slice(0, index), ...ids.slice(index + 1)];
     const shuffleJson = snapshot.shuffle ? JSON.stringify(newOrder) : snapshot.shuffle_json;
+    const queuedJson = JSON.stringify(parseQueued(snapshot, ids.length).filter((i) => i !== index).map(shift));
     const wasCurrent = index === snapshot.queue_index;
     if (!wasCurrent) {
-      write(userId, { queue_json: JSON.stringify(updated), queue_index: shift(snapshot.queue_index), shuffle_json: shuffleJson });
+      write(userId, {
+        queue_json: JSON.stringify(updated),
+        queue_index: shift(snapshot.queue_index),
+        shuffle_json: shuffleJson,
+        queued_json: queuedJson,
+      });
       return;
     }
     // the entry after the removed one now sits at the removed one's play-order position
     const successor = newOrder[pos] ?? newOrder[0] ?? 0;
-    write(userId, { queue_json: JSON.stringify(updated), queue_index: successor, shuffle_json: shuffleJson });
+    write(userId, { queue_json: JSON.stringify(updated), queue_index: successor, shuffle_json: shuffleJson, queued_json: queuedJson });
     if (snapshot.track_id === null) return;
     const wrap = snapshot.repeat === "all";
     if (!activateFrom(userId, pos, { wrap, keepPlaying: snapshot.is_playing === 1 })) stop(userId);
@@ -1077,6 +1214,7 @@ function clearQueue(userId: string, keepCurrent = false): void {
       queue_json: JSON.stringify([snapshot.track_id]),
       queue_index: 0,
       shuffle_json: snapshot.shuffle ? "[0]" : "[]",
+      queued_json: "[]",
     });
     return;
   }
@@ -1084,6 +1222,7 @@ function clearQueue(userId: string, keepCurrent = false): void {
     queue_json: "[]",
     queue_index: 0,
     shuffle_json: "[]",
+    queued_json: "[]",
     track_id: null,
     is_playing: 0,
     position_ms: 0,
@@ -1110,6 +1249,10 @@ export interface QueueMove {
  * reordered. The current item and everything before it stay put, so nothing that plays is
  * disturbed. With nothing loaded, "upcoming" starts at the entry play starts on, and an entry
  * moved in front of it becomes that entry.
+ *
+ * The songs the user queued are the first of the upcoming ones: an entry dropped in front of
+ * one of them is queued from then on, one dropped further down the list is not, and one dropped
+ * right where the two meet stays what it was.
  */
 export function queueMove(userId: string, { index, before, trackId }: QueueMove): PlayerState {
   return commit(userId, () => {
@@ -1131,12 +1274,22 @@ export function queueMove(userId: string, { index, before, trackId }: QueueMove)
     if (to === from || to === from + 1) return;
     const moved = order.filter((i) => i !== index);
     moved.splice(to > from ? to - 1 : to, 0, index);
+    const queued = new Set(snapshot.track_id === null ? [] : parseQueued(snapshot, ids.length));
+    // the first entry after the queued ones (null: there is none, they run to the end)
+    const boundary = order[first + queued.size] ?? null;
+    const joins = before !== null && queued.has(before) ? true : before === boundary ? queued.has(index) : false;
+    const nowQueued = moved.filter((i) => (i === index ? joins : queued.has(i)));
     if (snapshot.shuffle) {
-      write(userId, { shuffle_json: JSON.stringify(moved), queue_index: moved[current] as number });
+      write(userId, { shuffle_json: JSON.stringify(moved), queue_index: moved[current] as number, queued_json: JSON.stringify(nowQueued) });
     } else {
       // unshuffled the play order is the list: the list takes the new order, the current item
       // (or, stopped, the entry play starts on) keeps its position
-      write(userId, { queue_json: JSON.stringify(moved.map((i) => ids[i] as number)), queue_index: current });
+      const at = new Map(moved.map((i, k) => [i, k]));
+      write(userId, {
+        queue_json: JSON.stringify(moved.map((i) => ids[i] as number)),
+        queue_index: current,
+        queued_json: JSON.stringify(nowQueued.map((i) => at.get(i) as number)),
+      });
     }
   });
 }
@@ -1146,7 +1299,8 @@ export function queueMove(userId: string, { index, before, trackId }: QueueMove)
  * ("reverse"). Like queueMove, only what comes after the current item changes — under shuffle
  * the permutation, otherwise the list — so nothing that plays is disturbed. `desc` defaults to
  * the key's own starting direction (newest first for the date added). Entries whose track left
- * the library keep to the end.
+ * the library keep to the end. The songs the user queued are sorted among themselves and stay
+ * first: a sort does not put the rest of the list ahead of them.
  */
 export function queueSort(userId: string, by: TrackSortKey | "reverse", desc?: boolean): PlayerState {
   return commit(userId, () => {
@@ -1157,21 +1311,27 @@ export function queueSort(userId: string, by: TrackSortKey | "reverse", desc?: b
     const first = snapshot.track_id === null ? current : current + 1;
     const upcoming = order.slice(first);
     if (upcoming.length < 2) return;
-    let sorted: number[];
-    if (by === "reverse") sorted = [...upcoming].reverse();
-    else {
-      const byId = lookupTracks(upcoming.map((i) => ids[i] as number));
-      const known = upcoming.filter((i) => byId.has(ids[i] as number));
+    const sort = (part: number[]): number[] => {
+      if (by === "reverse") return [...part].reverse();
+      const byId = lookupTracks(part.map((i) => ids[i] as number));
+      const known = part.filter((i) => byId.has(ids[i] as number));
       const tracks = known.map((i) => byId.get(ids[i] as number) as ExportTrack);
-      sorted = sortedIndices(tracks, { by, desc: desc ?? defaultDesc(by) }).map((k) => known[k] as number);
-      sorted.push(...upcoming.filter((i) => !byId.has(ids[i] as number)));
-    }
-    const next = [...order.slice(0, first), ...sorted];
+      const sorted = sortedIndices(tracks, { by, desc: desc ?? defaultDesc(by) }).map((k) => known[k] as number);
+      return [...sorted, ...part.filter((i) => !byId.has(ids[i] as number))];
+    };
+    // the queued ones are the first upcoming entries (keepQueuedNext)
+    const queuedCount = snapshot.track_id === null ? 0 : parseQueued(snapshot, ids.length).length;
+    const queued = sort(upcoming.slice(0, queuedCount));
+    const next = [...order.slice(0, first), ...queued, ...sort(upcoming.slice(queuedCount))];
     if (next.every((i, k) => i === order[k])) return;
     if (snapshot.shuffle) {
-      write(userId, { shuffle_json: JSON.stringify(next), queue_index: next[current] as number });
+      write(userId, { shuffle_json: JSON.stringify(next), queue_index: next[current] as number, queued_json: JSON.stringify(queued) });
     } else {
-      write(userId, { queue_json: JSON.stringify(next.map((i) => ids[i] as number)), queue_index: current });
+      write(userId, {
+        queue_json: JSON.stringify(next.map((i) => ids[i] as number)),
+        queue_index: current,
+        queued_json: JSON.stringify(queued.map((_, k) => first + k)),
+      });
     }
   });
 }

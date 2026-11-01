@@ -4,9 +4,11 @@
  *
  * What the device keeps, most important first — "the wanted set" (planWanted): the next
  * two tracks in play order (so a track change never waits on the network), the current
- * track, the next QUEUE_AHEAD of the queue, every track in the account's playlists (the most
+ * track, what is playing (the next QUEUE_AHEAD of the queue, and the whole list when it is a
+ * playlist, an album or an artist), every track in the account's playlists (the most
  * recently changed playlist first) and, only when asked for, the rest of the queue and the
- * whole library. Missing tracks never. Only a window of the queue: a tap on a song in Home
+ * whole library. Missing tracks never. Each track once, however many lists hold it: the
+ * audio is stored by track id. Only a window of a library queue: a tap on a song in Home
  * makes a queue of the whole 1,000-row list, and fetching all of it would fill the phone with
  * music nobody chose to keep, long before the playlists' tracks came round.
  * With auto-download off only the first two tiers are fetched (a preload), but what the
@@ -71,7 +73,8 @@ const MANIFEST_SNAPSHOT = "manifest";
 const UPCOMING = 2;
 /**
  * How much of the queue (in play order, after the current item) is wanted for being in the
- * queue. The rest is wanted only for being in a playlist, or with the whole library.
+ * queue. The rest is wanted only for being in a playlist, or with the whole library — unless
+ * the queue is a list that plays whole (playingList).
  */
 export const QUEUE_AHEAD = 25;
 /** How far ahead prepareAround looks for stored tracks when the next ones are not stored. */
@@ -137,8 +140,9 @@ export interface WantedPlan {
   /** Track ids the device should fetch, most important first. No duplicates, never a missing track. */
   ids: number[];
   /**
-   * Priority tier of each id, parallel to `ids`: 1 next up, 2 current, 3 the queue ahead,
-   * 4 playlists, 5 the rest of the queue and the library (only with `wholeLibrary`).
+   * Priority tier of each id, parallel to `ids`: 1 next up, 2 current, 3 what is playing (the
+   * queue ahead, and the whole list it came from — see playingList), 4 playlists, 5 the rest
+   * of the queue and the library (only with `wholeLibrary`).
    */
   tiers: number[];
   /** What is known about each wanted track (size, type, title, cover). */
@@ -177,11 +181,28 @@ function itemsAfterCurrent(state: PlayerState): number {
 }
 
 /**
+ * The list that plays, when it is one to keep whole — a playlist, an album, an artist: all of
+ * the queue still ahead (`ahead`, in play order) and, for a playlist, every song in it as the
+ * manifest has it now — the ones already played, and the ones an import placed since it
+ * started. Not what an album or artist queue already played: autoplay appends random picks
+ * to the same queue. Nothing for the library (a tap in Home queues all of it) or a queue with
+ * no list behind it: those keep to QUEUE_AHEAD.
+ */
+function playingList(player: PlayerState, ahead: number[], manifest: SyncManifest | null): number[] {
+  const context = player.context;
+  if (!context || context === "library") return [];
+  const playlistId = /^playlist:(\d+)$/.exec(context)?.[1];
+  const playlist = playlistId ? manifest?.playlists.find((candidate) => candidate.id === Number(playlistId)) : undefined;
+  return playlist ? [...ahead, ...playlist.trackIds] : ahead;
+}
+
+/**
  * The wanted set for one moment: what is about to play, what plays now, the next
- * QUEUE_AHEAD of the queue, the playlists (most recently changed first, each in its own
- * order) and, with `wholeLibrary`, the rest of the queue and of the library. Without
- * `autoDownload` only the first two tiers are fetched, and the rest is only kept (`keep`).
- * Pure: no storage, no network — the sync manager decides what of it to fetch or keep.
+ * QUEUE_AHEAD of the queue and the rest of the list it plays (playingList), the playlists
+ * (most recently changed first, each in its own order) and, with `wholeLibrary`, the rest of
+ * the queue and of the library. A track in several of these is wanted once, at the first.
+ * Without `autoDownload` only the first two tiers are fetched, and the rest is only kept
+ * (`keep`). Pure: no storage, no network — the sync manager decides what of it to fetch or keep.
  */
 export function planWanted(input: {
   player: PlayerState | null;
@@ -219,6 +240,9 @@ export function planWanted(input: {
   // before the current one already played and are not coming back on their own
   const ahead = player && player.repeat !== "all" ? queue.slice(0, itemsAfterCurrent(player)) : queue;
   for (const id of ahead.slice(0, QUEUE_AHEAD)) add(id, 3);
+  // the list that plays comes whole, before the other playlists: its songs not on the device
+  // yet are the next to be missed
+  for (const id of player ? playingList(player, ahead, manifest) : []) add(id, 3);
   if (manifest) {
     const playlists = [...manifest.playlists].sort((a, b) => b.updatedAt - a.updatedAt);
     for (const playlist of playlists) for (const id of playlist.trackIds) add(id, 4);
@@ -956,7 +980,7 @@ export function prepareAround(state: PlayerState | null): void {
   }
   // re-plan only when what the plan reads changed: this runs on every player frame
   const signature = state
-    ? `${state.track?.id ?? ""}|${state.queueIndex}|${state.repeat}|${state.shuffle}|${queueIdsInPlayOrder(state).join(",")}`
+    ? `${state.track?.id ?? ""}|${state.queueIndex}|${state.repeat}|${state.shuffle}|${state.context ?? ""}|${queueIdsInPlayOrder(state).join(",")}`
     : "";
   if (signature === planSignature) return;
   planSignature = signature;

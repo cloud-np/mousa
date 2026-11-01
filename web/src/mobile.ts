@@ -8,6 +8,8 @@
  *   (#seek, data-action="toggle" …), only laid out differently, so nothing is duplicated;
  *   the chevron, Escape, a swipe down or the back button closes it (the sheet is in the URL,
  *   #now-playing, so back folds it away instead of leaving the app);
+ * - while music plays on the phone, back at the root does not close the app (which would stop
+ *   the music): it goes to Home, and on Home it stays;
  * - swiping sideways across the song (the mini player's, or the sheet's cover and title)
  *   goes to the next or previous song, which slides in as the finger moves;
  * - track rows get a "⋯" button and a long press that open an action sheet (play next, add
@@ -19,10 +21,12 @@
  * screens never see any of this: the CSS keeps it hidden and the handlers check isPhone().
  */
 import { coverUrl, type Track } from "./api.ts";
+import { GUARD, planPop, planSync, readEntry, rootBackStep, type BackEntry } from "./back-history.ts";
+import { handheld, isThisDevice } from "./device.ts";
 import { jobWorking } from "./imports.ts";
 import { MENU_TARGETS, openMenuFor } from "./menu.ts";
 import { pickAdjacent } from "./play-order.ts";
-import { getState, setState, subscribe, type AppState, type StateKey } from "./store.ts";
+import { getState, setState, subscribe, toast, type AppState, type StateKey } from "./store.ts";
 import { closeModal, esc, icon, setHtml } from "./ui.ts";
 
 const phoneQuery = window.matchMedia("(max-width: 767px)");
@@ -450,12 +454,29 @@ function dropTrackSwipe(): void {
  * #now-playing), closing one from the UI takes its entry off again, and going back closes
  * the topmost layer still open. Each entry records how many layers it sits on, which is how
  * a popstate knows how many to close.
+ *
+ * While music plays on this phone, a guard entry sits under the layers, so that back at the
+ * root does not leave: an installed app's window closes on a back with nothing left to go
+ * back to, and the music stops with it (Spotify's app goes to the background instead, which a
+ * page cannot do). The caught press steps out to Home, and on Home it stays, with a word on
+ * how to leave. With nothing playing, back at the root leaves as it always did.
+ * back-history.ts has the rules, and why the guard is never pushed twice.
  */
 const NP_HASH = "#now-playing";
+/** How long the guard outlasts the music (the gap between two songs) before it comes off. */
+const GUARD_RELEASE_MS = 1500;
+/** The "how to leave" hint on Home, at most this often. */
+const HINT_EVERY_MS = 60_000;
 /** A history.go() of ours is under way: the popstate it ends in is not the back button. */
 let unwinding = 0;
+/** That move is a forward onto the entry a back just left, to be the guard when it lands. */
+let regaining = false;
 /** Layers are being closed for a popstate: those closes must not move history again. */
 let reconciling = false;
+/** The music stopped here a moment ago: a guard in history stays until this runs out. */
+let releaseTimer = 0;
+let playedHere = false;
+let hintedAt = 0;
 
 function modalOpen(): boolean {
   return document.getElementById("modal")?.classList.contains("open") ?? false;
@@ -467,34 +488,96 @@ function openLayers(): number {
   return Number(npOpen) + Number(getState().queueOpen) + Number(modalOpen());
 }
 
-function layersInHistory(): number {
-  const depth = (history.state as { mousaLayers?: unknown } | null)?.mousaLayers;
-  return typeof depth === "number" && depth > 0 ? Math.floor(depth) : 0;
+/**
+ * Music comes out of this device, a phone or tablet (whatever its width: a phone on its side
+ * is wider than the phone layout). A computer's back button leaves the page as the user asked.
+ */
+function playingHere(): boolean {
+  const { player, autoplayBlocked } = getState();
+  return handheld && !!player?.track && player.isPlaying && isThisDevice(player.activeDevice) && !autoplayBlocked;
 }
 
-function layerState(depth: number): Record<string, unknown> {
+function currentEntry(): BackEntry {
+  return readEntry(history.state);
+}
+
+/** history.state for `entry`, keeping whatever else the state holds. */
+function entryState(entry: BackEntry): Record<string, unknown> {
   const state = history.state && typeof history.state === "object" ? (history.state as Record<string, unknown>) : {};
-  return { ...state, mousaLayers: depth };
+  return { ...state, mousaLayers: entry.layers, mousaGuard: entry.guard };
 }
 
 function layerUrl(sheet: boolean): string {
   return `${location.pathname}${location.search}${sheet ? NP_HASH : ""}`;
 }
 
-/** Bring history in line with what is open: an entry pushed per new layer, ours taken off for closed ones. */
+/** Move through history ourselves: the popstate it ends in is not the back button. */
+function unwind(move: () => void): void {
+  // the popstate ends it; the timer is for a browser that never sends one
+  unwinding = window.setTimeout(() => {
+    unwinding = 0;
+    regaining = false;
+    syncHistory();
+  }, 1000);
+  move();
+}
+
+/** The guard belongs in history: the music plays here, or stopped a moment ago (and it is there). */
+function guardWanted(have: BackEntry): boolean {
+  return playingHere() || (have.guard && releaseTimer !== 0);
+}
+
+/** Bring history in line with what is open and with the music (back-history.ts: planSync). */
 function syncHistory(): void {
   if (unwinding || reconciling) return;
-  const want = openLayers();
-  const have = layersInHistory();
-  if (want > have) {
-    for (let depth = have + 1; depth <= want; depth++) history.pushState(layerState(depth), "", layerUrl(npOpen));
-  } else if (want < have) {
-    // the popstate ends it; the timer is for a browser that never sends one
-    unwinding = window.setTimeout(() => {
-      unwinding = 0;
-      syncHistory();
-    }, 1000);
-    history.go(want - have);
+  const have = currentEntry();
+  const move = planSync(have, openLayers(), guardWanted(have));
+  if (move.kind === "push") {
+    for (const entry of move.entries) history.pushState(entryState(entry), "", layerUrl(npOpen && entry.layers > 0));
+  } else if (move.kind === "go") {
+    unwind(() => history.go(move.delta));
+  } else if (move.kind === "relabel") {
+    history.replaceState(entryState(move.entry), "", layerUrl(npOpen && move.entry.layers > 0));
+  }
+}
+
+/** A guard in history comes off GUARD_RELEASE_MS from now, unless the music plays by then. */
+function releaseGuardSoon(): void {
+  window.clearTimeout(releaseTimer);
+  releaseTimer = window.setTimeout(() => {
+    releaseTimer = 0;
+    syncHistory();
+  }, GUARD_RELEASE_MS);
+}
+
+/** The music started or stopped here: the guard goes in at once, and comes off a moment after. */
+function notePlaying(): void {
+  const playing = playingHere();
+  if (playing === playedHere) return;
+  playedHere = playing;
+  window.clearTimeout(releaseTimer);
+  releaseTimer = 0;
+  if (playing) syncHistory();
+  else releaseGuardSoon();
+}
+
+/** A back at the root, caught by the guard: step out of where the app is, or say how to leave. */
+function backAtRoot(): void {
+  const state = getState();
+  const step = rootBackStep({
+    dialog: modalOpen(),
+    queue: state.queueOpen,
+    view: state.view,
+    parent: SUB_VIEWS.has(state.view) ? "playlists" : null,
+  });
+  if (step.kind === "close-dialog") closeModal();
+  else if (step.kind === "close-queue") setState({ queueOpen: false });
+  else if (step.kind === "view") {
+    // the tab itself (or the sidebar's entry), so main.ts loads the view as for a tap
+    document.querySelector<HTMLElement>(`#nav [data-view="${step.view}"], #tabbar [data-view="${step.view}"]`)?.click();
+  } else if (Date.now() - hintedAt > HINT_EVERY_MS) {
+    hintedAt = Date.now();
+    toast("mousa stays open so the music keeps playing — go to your home screen to leave");
   }
 }
 
@@ -503,39 +586,61 @@ function followBackButton(): void {
     if (unwinding) {
       window.clearTimeout(unwinding);
       unwinding = 0;
+      // forward onto the entry a back just left: it is the guard from now on, whatever it held
+      if (regaining) {
+        regaining = false;
+        const here = currentEntry();
+        if (here.layers > 0 || !here.guard) history.replaceState(entryState(GUARD), "", layerUrl(false));
+      }
       // something may have opened or closed while our entries came off
       syncHistory();
       return;
     }
-    const have = layersInHistory();
+    const landed = currentEntry();
+    const openBefore = openLayers();
     reconciling = true;
     try {
       // back: close from the top until what is open matches the entry we are on
-      while (openLayers() > have) {
+      while (openLayers() > landed.layers) {
         if (modalOpen()) closeModal();
         else if (getState().queueOpen) setState({ queueOpen: false });
         else if (npOpen) closeNowPlaying();
         else break;
       }
       // forward onto the sheet's entry: it opens again
-      if (!npOpen && have > 0 && location.hash === NP_HASH) openNowPlaying();
+      if (!npOpen && landed.layers > 0 && location.hash === NP_HASH) openNowPlaying();
     } finally {
       reconciling = false;
     }
+    const step = planPop(landed, openBefore, playingHere());
+    if (step !== "follow") {
+      // on the app's own entry with the music playing, which the next back would close: forward
+      // again onto the entry just left — never a new one (back-history.ts)
+      regaining = true;
+      unwind(() => history.forward());
+      if (step === "catch") backAtRoot();
+      return;
+    }
     // forward past what cannot come back by itself (a dialog): the entry says what is open
-    if (layersInHistory() !== openLayers()) history.replaceState(layerState(openLayers()), "", layerUrl(npOpen));
+    const here = currentEntry();
+    if (here.layers !== openLayers()) history.replaceState(entryState({ ...here, layers: openLayers() }), "", layerUrl(npOpen));
+    // a guard the music no longer needs comes off
+    syncHistory();
   });
 
   // a reload on the sheet (or a link to it) opens it again; elsewhere the URL just loses it
-  const reloaded = layersInHistory();
+  const reloaded = currentEntry();
   const sheet = location.hash === NP_HASH;
   if (sheet && isPhone()) {
-    // our own entry, reloaded: the app's entry is right below it; a link opened as is gets one
-    history.replaceState(layerState(reloaded > 0 ? 1 : 0), "", layerUrl(reloaded > 0));
+    // our own entry, reloaded: the app's entry (or the guard) is right below it; a link opened
+    // as is gets one
+    history.replaceState(entryState({ layers: reloaded.layers > 0 ? 1 : 0, guard: reloaded.guard }), "", layerUrl(reloaded.layers > 0));
     openNowPlaying();
-  } else if (sheet || reloaded > 0) {
-    history.replaceState(layerState(0), "", layerUrl(false));
+  } else if (sheet || reloaded.layers > 0) {
+    history.replaceState(entryState({ layers: 0, guard: reloaded.guard }), "", layerUrl(false));
   }
+  // a guard from before the reload stays only if the music plays again
+  if (reloaded.guard) releaseGuardSoon();
 
   const modal = document.getElementById("modal");
   if (modal) new MutationObserver(() => syncHistory()).observe(modal, { attributes: true, attributeFilter: ["class"] });
@@ -631,6 +736,8 @@ export function installMobile(): void {
     // a new view under the sheet: the sheet steps aside (a tab was tapped through it)
     if (changed?.has("view") && npOpen) closeNowPlaying(true);
     if (changed?.has("queueOpen")) syncHistory();
+    // the back button's guard follows the music (it does on a phone held sideways, too)
+    if (has("player", "autoplayBlocked")) notePlaying();
   };
   subscribe(draw);
   draw(getState());

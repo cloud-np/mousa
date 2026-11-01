@@ -1257,6 +1257,7 @@ on("PUT", "/api/player/play", async ({ req, userId }) => {
   if (body.context !== undefined) options.context = body.context === null ? null : asString(body.context, "context");
   if (body.startIndex !== undefined && body.startIndex !== null) options.startIndex = asInt(body.startIndex, "startIndex");
   if (body.keepOrder !== undefined) options.keepOrder = asBool(body.keepOrder, "keepOrder");
+  if (body.queued !== undefined && body.queued !== null) options.queued = integerField(body.queued, "queued", 0);
   if (body.shuffle !== undefined && body.shuffle !== null) options.shuffle = asBool(body.shuffle, "shuffle");
   return json(player.play(userId, options, callerDevice(req)));
 });

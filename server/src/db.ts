@@ -177,7 +177,10 @@ CREATE TABLE IF NOT EXISTS player_states (
   active_device_id   TEXT,
   active_device_name TEXT,
   -- carry on with picked songs when the queue runs out (autoplay.ts)
-  autoplay           INTEGER NOT NULL DEFAULT 1
+  autoplay           INTEGER NOT NULL DEFAULT 1,
+  -- the queue indices the user queued ("Add to queue", "Play next") that have not started yet,
+  -- in the order they play: next, ahead of the rest of the list (player.ts keepQueuedNext)
+  queued_json        TEXT NOT NULL DEFAULT '[]'
 );
 
 -- Every playlist a download should land in. One job per video, but two imports that
@@ -244,6 +247,8 @@ CREATE TABLE IF NOT EXISTS import_job_tracks (
 );
 CREATE INDEX IF NOT EXISTS import_job_tracks_status_idx ON import_job_tracks(job_id, status, position);
 CREATE INDEX IF NOT EXISTS import_job_tracks_unplaced_idx ON import_job_tracks(video_id) WHERE placed = 0;
+-- "has another import settled this song already?" (imports.ts settledMatch)
+CREATE INDEX IF NOT EXISTS import_job_tracks_song_idx ON import_job_tracks(title, artist);
 
 -- ---------------------------------------------------------------- Connect Spotify
 -- One Spotify account per mousa account (Authorization Code + PKCE). The tokens never
@@ -346,11 +351,12 @@ function migrateDownloads(): void {
   addColumnIfMissing("downloads", "hint_album", "TEXT");
 }
 
-/** The active device (which one device plays the audio) and autoplay. Idempotent. */
+/** The active device (which one device plays the audio), autoplay and the user's queued songs. Idempotent. */
 function migratePlayer(): void {
   addColumnIfMissing("player_states", "active_device_id", "TEXT");
   addColumnIfMissing("player_states", "active_device_name", "TEXT");
   addColumnIfMissing("player_states", "autoplay", "INTEGER NOT NULL DEFAULT 1");
+  addColumnIfMissing("player_states", "queued_json", "TEXT NOT NULL DEFAULT '[]'");
 }
 
 /** SQLite has no "ADD COLUMN IF NOT EXISTS", so check first. */

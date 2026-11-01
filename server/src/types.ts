@@ -124,6 +124,12 @@ export interface PlayerState {
   playOrder: number[];
   /** Where the current item sits in `playOrder`; -1 when no track is loaded. */
   playOrderIndex: number;
+  /**
+   * The songs the user queued ("Add to queue", "Play next") that have not started yet, as
+   * queue indices in the order they play: right after the current item in `playOrder`, ahead
+   * of the rest of the list — Spotify's "Next in queue". Empty with nothing loaded.
+   */
+  queued: number[];
   /** Monotonic per account; bumps only on a real change, so older frames can be dropped. */
   updatedAt: number;
   sessionId: string;

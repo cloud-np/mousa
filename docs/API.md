@@ -171,6 +171,9 @@ Behaviour the implementation must follow:
 - `playlistId` must be one of the caller's playlists (`404 not_found` otherwise). A track
   that is already in the library is added to it immediately; a new download is added when
   it finishes.
+- Jobs start oldest first, except that the songs a playing playlist (an account whose player
+  is playing with `context: "playlist:{id}"`) is still waiting for go first: jobs that target
+  it, and the matched tracks of an import into it.
 - One job per video. Queueing a video that is already queued or running (two imports that
   share a song, say) adds another target playlist to the existing job; the finished track
   lands in **every** playlist that asked for it, at the position each one asked for.
@@ -404,9 +407,14 @@ Behaviour the implementation must follow:
   fetch, or the pasted text), creates or reuses the playlist, stores every track as `pending`
   and returns. Matching happens in the background; clients poll the job.
 - One batch at a time across the whole server (YouTube limits are per IP); runnable jobs are
-  served round-robin, oldest first.
+  served round-robin, oldest first — except that the import of a playlist someone is playing
+  goes first.
 - A batch is the next ≤ `batchSize` pending positions, in order, matched like
   `POST /api/import/spotify` (same matcher, same metadata hints for the downloaded files).
+  A track with the title and artist of one another import already settled (any job, any
+  account, a pick included) and a length within 4 s of it takes that match instead of a new
+  search while its audio is in the library or still downloading: a song two lists share is
+  downloaded once and placed in both.
 - A job's next batch starts only when **both** `MOUSA_IMPORT_PAUSE_MS` (default 15 000) has
   passed since its last batch **and** fewer than `batchSize / 2` of its downloads are still
   pending, so it matches the next 100 while the previous 100 finish downloading.
@@ -476,7 +484,7 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | --- | --- | --- | --- |
 | GET | `/api/player` | – | `PlayerState` |
 | GET | `/api/player/events` | – (`?device=<id>&deviceName=<name>`: the device that opens it; see [Devices](#devices-one-plays)) | `text/event-stream`: `hello` (`{"build":"…"}`) and `state` (a `PlayerState`) on open, `state` on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, `devices` when a device opens or closes the player, and `ping` every 15s (see below) |
-| PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume); optional `"shuffle":true\|false` sets the shuffle mode in the same change, optional `"keepOrder":true` says `trackIds` are already in play order (shuffle keeps them so) | `PlayerState` |
+| PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume); optional `"shuffle":true\|false` sets the shuffle mode in the same change, optional `"keepOrder":true` says `trackIds` are already in play order (shuffle keeps them so), optional `"queued":2` says that many `trackIds` right after the start are songs the user queued (they stay queued; the queue drawer's jump). Without `queued`, the songs already queued stay queued, right after the start | `PlayerState`; `400 invalid_field` for a `queued` that is not an integer ≥ 0 |
 | PUT | `/api/player/pause` | – or `{"positionMs":41250}`: where the caller's audio stopped, taken only from the device that plays | `PlayerState` |
 | PUT | `/api/player/toggle` | – or `{"positionMs":41250}` (as `pause`, when it pauses) | `PlayerState` |
 | PUT | `/api/player/transfer` | `{}` (to the calling device, "Listen here") or `{"deviceId":"…"}` (a connected device), optional `"play":true` to resume as well, optional `"positionMs"`: where the caller's audio is when it is the device that plays (the new device starts there) | `PlayerState` with the new `activeDevice`; `404 device_not_found` for a device that is not connected; `400` without a device |
@@ -490,11 +498,11 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | PUT | `/api/player/shuffle` | `{"enabled":true}` | `PlayerState` |
 | PUT | `/api/player/repeat` | `{"mode":"off\|all\|one"}` | `PlayerState` |
 | PUT | `/api/player/autoplay` | `{"enabled":true}` | `PlayerState` — on (the default), the queue never runs out: see *Autoplay* below |
-| POST | `/api/player/queue` | `{"trackId":12,"next":true}` (next=false → append), or `{"trackIds":[12,13],"next":true}` for several in that order (a playlist added to the queue; ids the library does not know are passed over) | `PlayerState`; `404 not_found` when no id is known; `400 queue_full` past 10 000 entries (nothing is added) |
+| POST | `/api/player/queue` | `{"trackId":12}` ("Add to queue": after the songs queued before it) or `{"trackId":12,"next":true}` ("Play next": in front of them), or `{"trackIds":[12,13],"next":true}` for several in that order (a playlist added to the queue; ids the library does not know are passed over). Either way they are queued: they play right after the current item, ahead of the rest of the list (see *Queued songs* below) | `PlayerState`; `404 not_found` when no id is known; `400 queue_full` past 10 000 entries (nothing is added) |
 | DELETE | `/api/player/queue/{index}` | – (`index` is a non-negative integer, else `400 invalid_field`; out of range is a no-op) | `PlayerState` |
 | POST | `/api/player/queue/clear` | – empties the queue and stops; `{"keepCurrent":true}` keeps the loaded track as the only entry, playing on where it is (the queue drawer's *Clear*) | `PlayerState` |
-| POST | `/api/player/queue/move` | `{"index":5,"before":2,"trackId":12}` — moves the entry at queue index 5 in front of the entry at index 2 in the **play order** (`"before":null`: after everything). Only upcoming entries move, and only among each other; `trackId` (optional) is the track the caller sees at `index` | `PlayerState` — under shuffle `playOrder` changes and `queue` stays, otherwise `queue` is reordered; the current item never moves. `400 invalid_field` for the current or a played entry; `409 queue_changed` when an index is gone or `trackId` no longer matches |
-| POST | `/api/player/queue/sort` | `{"by":"title"}` — `by`: `title`, `artist`, `album`, `added`, `duration` or `reverse`; `desc` (optional, `true`/`false`) sets the direction; by default A–Z, shortest first, and newest first for `added`. Sorts the upcoming entries only, as Spotify's sort orders a list: artist goes album by album, album by disc and track number; ties keep their order | `PlayerState` — as for `move`: under shuffle `playOrder` changes, otherwise `queue`; the current item never moves. `400 invalid_field` for an unknown `by` |
+| POST | `/api/player/queue/move` | `{"index":5,"before":2,"trackId":12}` — moves the entry at queue index 5 in front of the entry at index 2 in the **play order** (`"before":null`: after everything). Only upcoming entries move, and only among each other; `trackId` (optional) is the track the caller sees at `index`. Moved in front of a queued song it is queued from then on; further down the list it is not; in front of the first song after the queued ones it stays what it was | `PlayerState` — under shuffle `playOrder` changes and `queue` stays, otherwise `queue` is reordered; the current item never moves. `400 invalid_field` for the current or a played entry; `409 queue_changed` when an index is gone or `trackId` no longer matches |
+| POST | `/api/player/queue/sort` | `{"by":"title"}` — `by`: `title`, `artist`, `album`, `added`, `duration` or `reverse`; `desc` (optional, `true`/`false`) sets the direction; by default A–Z, shortest first, and newest first for `added`. Sorts the upcoming entries only, as Spotify's sort orders a list: artist goes album by album, album by disc and track number; ties keep their order. The queued songs are sorted among themselves and stay first | `PlayerState` — as for `move`: under shuffle `playOrder` changes, otherwise `queue`; the current item never moves. `400 invalid_field` for an unknown `by` |
 
 ```jsonc
 PlayerState {
@@ -514,6 +522,8 @@ PlayerState {
   "queueIndex": 0,
   "playOrder": [0, 3, 1, 2],             // queue indices in the order they play (identity without shuffle)
   "playOrderIndex": 0,                   // where the current item sits in playOrder; -1 when track is null
+  "queued": [3, 1],                      // the songs the user queued, not started yet: queue indices in the
+                                         // order they play, right after the current item ("Next in queue")
   "updatedAt": 1758000000000,            // monotonic per account, bumps only on a real change
   "sessionId": "uuid",                   // bumps when the queue is rebuilt
   "activeDevice": { "id": "…", "name": "iPhone" } | null, // the one device that plays the audio
@@ -589,10 +599,19 @@ Behaviour the implementation must follow:
   is not re-shuffled per transition), headed by the item current when it was built, and
   `next`/`previous` walk that order. It is dealt afresh each time shuffle is turned on and by a
   new `play` with `trackIds` — which, under shuffle and without `startIndex`, starts on a random
-  item; with `keepOrder` the order is the `trackIds`' own. Queue edits keep it in step: "play next" goes right after the current
-  item, an append goes to the end, and a removal leaves the rest of the order as it was.
-  `playOrder` lists only indices present in `queue`, and "Up Next" is
-  `playOrder.slice(playOrderIndex + 1)`.
+  item; with `keepOrder` the order is the `trackIds`' own. Queue edits keep it in step: queued
+  songs go right after the current item (in `playOrder`; in `queue` they go to the end), autoplay's picks go to the end,
+  and a removal leaves the rest of the order as it was. `playOrder` lists only indices present in
+  `queue`, and "Up Next" is `playOrder.slice(playOrderIndex + 1)`.
+- Queued songs (Spotify's "Next in queue"): what `POST /api/player/queue` adds is listed in
+  `queued` and plays right after the current item, ahead of the rest of the list, which then goes
+  on where it was. They are entries of `queue` like any other, kept next in `playOrder` after every
+  change: a queued entry that becomes current (or that playback moves past) leaves `queued`;
+  going back (`previous`) keeps them next after the song gone back to; turning shuffle on deals
+  the rest after them, turning it off moves them in after the current item in `queue`; autoplay
+  appends after them; a new `play` with `trackIds` keeps them, right after its start, unless it
+  says which of its own are queued (`queued`). With nothing loaded nothing is queued: adding to a
+  stopped queue loads the first added song (paused) where play starts.
 - Natural end (the ticker, 4s past `durationMs`, or `PUT /api/player/finished`; both apply the
   same rules): `repeat=one` restarts the item at 0; `repeat=all` advances and wraps; `repeat=off`
   advances, or at the end of the queue stops (`isPlaying=false`, position clamped to duration).

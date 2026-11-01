@@ -1,10 +1,11 @@
 /**
  * Download queue worker.
  *
- * Jobs are persisted so the queue survives a restart; N workers run at a time and
- * push progress into the `downloads` table, which the UI polls while anything is
- * active. A finished job inserts the track into the library and links it into every
- * playlist that asked for it (`download_targets`).
+ * Jobs are persisted so the queue survives a restart; N workers run at a time, oldest
+ * job first (the songs of a playlist someone is playing before the rest), and push
+ * progress into the `downloads` table, which the UI polls while anything is active. A
+ * finished job inserts the track into the library and links it into every playlist that
+ * asked for it (`download_targets`).
  *
  * Nothing in here may take the process down: a job that throws — including yt-dlp
  * being missing, which makes the spawn itself throw — is marked `error`, and the pump
@@ -259,7 +260,35 @@ export function clearJobs(status: DownloadStatus | "all"): number {
   return res.changes;
 }
 
+/** The playlists that are playing right now, on any account (their downloads go first). */
+export function playingPlaylistIds(): number[] {
+  const rows = db
+    .query("SELECT context FROM player_states WHERE is_playing = 1 AND context LIKE 'playlist:%'")
+    .all() as { context: string }[];
+  return rows.map((r) => Number(r.context.slice("playlist:".length))).filter((id) => Number.isInteger(id) && id > 0);
+}
+
+/**
+ * The next job to start: oldest first, except that the songs a playing playlist is still
+ * waiting for go ahead of everything else — jobs targeting it, and the matched tracks of an
+ * import into it (which carry no target: the import places them itself).
+ */
 function nextQueued(): DownloadJobRow | null {
+  const playing = playingPlaylistIds();
+  if (playing.length > 0) {
+    const marks = playing.map(() => "?").join(",");
+    const first = db
+      .query(
+        `SELECT d.* FROM downloads d
+          WHERE d.status = 'queued'
+            AND (EXISTS (SELECT 1 FROM download_targets dt WHERE dt.job_id = d.id AND dt.playlist_id IN (${marks}))
+                 OR EXISTS (SELECT 1 FROM import_job_tracks t JOIN import_jobs j ON j.id = t.job_id
+                             WHERE t.video_id = d.video_id AND t.placed = 0 AND t.status = 'matched' AND j.playlist_id IN (${marks})))
+          ORDER BY d.id ASC LIMIT 1`,
+      )
+      .get(...playing, ...playing) as DownloadJobRow | null;
+    if (first) return first;
+  }
   return db.query("SELECT * FROM downloads WHERE status = 'queued' ORDER BY id ASC LIMIT 1").get() as DownloadJobRow | null;
 }
 

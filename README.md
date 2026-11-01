@@ -32,7 +32,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | Volume adjustment | App-level volume lives in the shared player state; every client applies it and changing it on one moves the others. |
 | Playlist creation | Create, rename, delete, add/remove tracks, drag to reorder. A search field on each playlist narrows it to the songs whose title, artist or album has every word typed (case and accents ignored); a row still plays the whole playlist from that song. |
 | Random play | Shuffle deals a fresh random order each time it is turned on (and for every new list), starting on a random song; the order is stored, so going back doesn't re-shuffle. |
-| Queue | Server-side ordered queue, shown in the queue drawer (the player bar's queue button or <kbd>q</kbd>; on a phone, from Now Playing): what plays now, what is next and what has played. "Play next" and "Add to queue" for a song or a whole playlist, drag an upcoming song to another place, remove, jump to one, **Clear queue** (everything but the song that plays, which plays on), and a field that finds songs in the library to add. |
+| Queue | Server-side ordered queue, shown in the queue drawer (the player bar's queue button or <kbd>q</kbd>; on a phone, from Now Playing): what plays now, **Next in queue** (the songs you queued), **Next from** the playlist or album playing, and what has played. As in Spotify, "Add to queue" and "Play next" (a song or a whole playlist) play right after the current song, ahead of the rest of the list — shuffle, autoplay, sorting and starting another list keep them there — and then the list goes on where it was. Drag an upcoming song to another place (into the queued songs or out of them), remove, jump to one, **Clear queue** (everything but the song that plays, which plays on), and a field that finds songs in the library to add. |
 | Context menus | Right-click a song — a row, a card, an entry in the queue, the player bar's song — a playlist or a search result for Spotify's options: play next, add to queue, add to playlist (with a "Find a playlist" field and "New playlist"), remove from the playlist or the queue, play the artist, delete; for a playlist play, shuffle, play next, add to queue, rename, delete. The ⋯ buttons open the same menu, and on a phone a long press or ⋯ opens it as a sheet. Shift + right-click (and any text field or link) keeps the browser's own menu. |
 | Copy a Spotify list | Paste a playlist/album/track link → fuzzy match each track on YouTube → download. Also accepts Exportify CSV/JSON. Whole playlists (thousands of tracks) and Liked Songs import as a background job, 100 tracks at a time — see [Whole playlists](#whole-playlists). |
 | Search (YouTube Music) | Real YouTube Music search via its InnerTube API (≈0.6 s), songs + videos, with a yt-dlp fallback. Typeahead suggestions come from YouTube Music's own suggestion endpoint. |
@@ -41,8 +41,8 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | Lidarr library | Lidarr's root folder is scanned **read-only** alongside mousa's own downloads; a Lidarr webhook triggers a rescan after every import, upgrade or rename. |
 | Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. |
 | Theme | A Theme page (sidebar, or Your Library on a phone) changes the whole colour scheme — nine presets, dark and light, or every colour by hand (pick a background, a text colour and an accent and the shades between follow) — and adds background images, faded into the colours (strength, blur, and a fade towards the bottom, at the edges, or even). Stored per account, so it follows you to every device; up to 12 images per account, scaled down in the browser before upload. |
-| Phone and car | Installable PWA over HTTPS with a Spotify-style phone layout: swipe across the song (mini player or the Now Playing cover) to change track, and back closes Now Playing (it is `#now-playing` in the URL), the queue or a dialog instead of leaving the app. The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
-| Offline | Each device downloads the account's playlists (and the next songs in the queue first) in the background and plays them from its own storage — no request, no gap between tracks. With the server unreachable the app still opens and plays what is downloaded, skipping the rest. |
+| Phone and car | Installable PWA over HTTPS with a Spotify-style phone layout: swipe across the song (mini player or the Now Playing cover) to change track, and back closes Now Playing (it is `#now-playing` in the URL), the queue or a dialog instead of leaving the app; while music plays on the phone, back at the root goes to Home and stays there rather than closing the app (which would stop the music). The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
+| Offline | Each device downloads the account's playlists (the next songs in the queue and the playlist that is playing first, each song once) in the background and plays them from its own storage — no request, no gap between tracks. With the server unreachable the app still opens and plays what is downloaded, skipping the rest. |
 
 ## Requirements
 
@@ -532,8 +532,10 @@ Every device keeps its own copy of the account's music, so the phone and the PC 
 the same songs without anyone pressing "download":
 
 - **What is downloaded**, in this order: the next couple of songs in the queue (so the next
-  track starts instantly, from the device), the current one, the next ~25 in the queue, then
-  every song in the account's playlists. *Also download the whole library* adds the rest.
+  track starts instantly, from the device), the current one, the next ~25 in the queue, the
+  rest of the playlist (or album, or artist) that is playing, then every song in the
+  account's playlists. A song in several playlists is downloaded once. *Also download the
+  whole library* adds the rest.
   It runs in the background while the app is open, one file at a time, and picks up playlist
   changes made on other devices.
 - **Where:** the browser's own storage (IndexedDB) for that installed app — on iPhone the

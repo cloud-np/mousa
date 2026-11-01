@@ -550,8 +550,10 @@ function uniqueName(prefix: string): string {
   return `${prefix} ${Date.now().toString(36).slice(-5)}`;
 }
 
-/** The account's player as each section expects to find it: list order, no repeat, audible. */
+/** The account's player as each section expects to find it: nothing queued, list order, no repeat, audible. */
 async function resetPlayer(page: Page): Promise<void> {
+  // songs queued by an earlier run would stay queued into the lists started here
+  await page.api("/api/player/queue/clear", { method: "POST" });
   await page.api("/api/player/shuffle", PUT({ enabled: false }));
   await page.api("/api/player/repeat", PUT({ mode: "off" }));
   // the queues here end where the test says (autoplay itself is covered by bun test)
@@ -949,12 +951,23 @@ async function queue({ app, tracks }: Ctx): Promise<void> {
     upcoming.length >= 2 && (await app.playerIs(`JSON.stringify(s.queue.slice(s.queueIndex + 1).map((q) => q.track.id)) === ${JSON.stringify(moved)}`)),
   );
 
-  // "Add songs": the library's matches, one click each
+  // "Add songs": the library's matches, one click each — added to the queue, it plays next,
+  // ahead of the rest of the library (Spotify's "Next in queue")
   await app.type("#queue-add-input", tracks[0]!.title);
   await app.waitFor("document.querySelector('#queue .queue-add-results .add-row')", 5_000, "songs to add");
   await app.click("#queue .queue-add-results .add-row");
-  check("the drawer's search adds a song to the end", await app.playerIs(`s.queue.length === ${total + 1} && s.queue.at(-1).track.id === ${tracks[0]!.id}`));
+  const nextIs = (id: number) => `s.queue.find((q) => q.index === s.playOrder[s.playOrderIndex + 1])?.track.id === ${id}`;
+  check(
+    "a song added to the queue is listed under Next in queue, next after the one playing",
+    (await app.playerIs(`s.queue.length === ${total + 1} && ${nextIs(tracks[0]!.id)}`)) &&
+      (await app.is(
+        `[...document.querySelectorAll('#queue h3')].find((h) => /next in queue/i.test(h.textContent))?.nextElementSibling?.querySelector('.queue-row')?.dataset.track === '${tracks[0]!.id}'`,
+        4_000,
+      )),
+  );
   await app.type("#queue-add-input", "");
+  await app.click('#playerbar [data-action="next"]');
+  check("…and next plays it", (await app.playerIs(`s.track?.id === ${tracks[0]!.id} && s.queued.length === 0`)) && (await app.audioIs("!a.paused")));
 
   const target = await app.eval<number>(`return Number(document.querySelectorAll('#queue [data-action="jump-queue"]')[2]?.dataset.track)`);
   await app.clickNth('#queue [data-action="jump-queue"]', 2);
@@ -978,7 +991,7 @@ async function queue({ app, tracks }: Ctx): Promise<void> {
   await app.clickNth('#view [data-action="queue-next"]', 1);
   check("Play next on a row fills an empty queue with it", await app.playerIs(`s.queue.length === 1 && s.queue[0].track.id === ${ids[1]}`));
   await app.clickNth('#view [data-action="queue-add"]', 0);
-  check("Add to queue appends", await app.playerIs(`s.queue.length === 2 && s.queue[1].track.id === ${ids[0]}`));
+  check("Add to queue lines it up after the song loaded", await app.playerIs(`s.queue.length === 2 && s.queue[1].track.id === ${ids[0]}`));
   await app.clickNth('#view [data-action="queue-next"]', 2);
   check(
     "Play next goes right after the current song",
@@ -990,7 +1003,7 @@ async function queue({ app, tracks }: Ctx): Promise<void> {
   const menu = await app.is("!document.getElementById('ctxmenu').hidden && !!document.querySelector('#ctxmenu .ctx-menu [data-action=\"queue-add\"]')", 3_000);
   if (menu) await app.click('#ctxmenu [data-action="queue-add"]');
   check(
-    "a right-click on a song opens its menu, and Add to queue there appends it",
+    "a right-click on a song opens its menu, and Add to queue there queues it after the others",
     menu && (await app.playerIs(`s.queue.length === 4 && s.queue[3].track.id === ${ids[2]}`)) && (await app.is("document.getElementById('ctxmenu').hidden", 2_000)),
   );
 }
@@ -1151,7 +1164,7 @@ function measure(page: Page): Promise<any> {
  */
 async function mobile({ browser, tracks }: Ctx): Promise<void> {
   section("phone and tablet layouts");
-  const phone = new Page(browser, await browser.newPage(`${BASE}/`, { width: 390, height: 844, mobile: true }));
+  const phone = new Page(browser, await browser.newPage(`${BASE}/`, { width: 390, height: 844, mobile: true, userAgent: ANDROID_UA }));
   await phone.ready();
   const layout = await measure(phone);
   eqJson("phone: the bottom tabs are on screen", layout.tabs, ["home", "discover", "search", "playlists"]);
@@ -1215,6 +1228,25 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
   await settled();
   await phone.swipe("#playerbar .pb-left > .art", 0.9, 0.05);
   check("phone: at the end of the queue a swipe springs back", (await settled()) && (await phone.playerIs(`s.track?.id === ${ids[2]}`, 1_000)));
+
+  // back at the root while it plays here: an installed app would close (and the music stop),
+  // so the guard entry catches it — Search steps out to Home, and Home stays put. The page
+  // opened on about:blank: a back that got through would leave this document (and its mark).
+  // (The list above was started by a script, on no device: "Tap to listen here" brings it here,
+  // under the open sheet — the back that closes the sheet leaves the guard in its place.)
+  await phone.click("#playerbar .listen-here");
+  await phone.audioIs("!a.paused", 5_000);
+  await phone.eval("history.back(); window.__stayed = true;");
+  await phone.is(`!(${SHEET})`, 3_000);
+  await phone.click('#tabbar [data-view="search"]');
+  const playing = "!document.querySelector('audio').paused && window.__stayed === true";
+  await phone.eval("history.back()");
+  check("phone: while it plays, back at the root goes to Home instead of leaving, the music playing on", await phone.is(`document.body.dataset.view === 'home' && ${playing}`, 3_000));
+  await phone.eval("history.back()");
+  check(
+    "phone: …and on Home it stays in the app, saying how to leave",
+    (await phone.waitForToast("go to your home screen", 3_000)) && (await phone.is(`history.state?.mousaGuard === true && ${playing}`, 3_000)),
+  );
   await phone.api("/api/player/pause", PUT());
   await phone.close();
 

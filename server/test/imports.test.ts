@@ -737,6 +737,35 @@ echo '{"entries":[]}'
       expect(jobRow(job.id).status).toBe("done");
     });
 
+    test("a song another import settled is not searched for or downloaded again, and lands in both playlists", async () => {
+      retireAll();
+      matchImpl = toDownload;
+      const first = (await call("POST", "/api/import/jobs", { token: alice.token, body: { text: csv("shared", 3) } })).body.job;
+      await step();
+      db.query("UPDATE downloads SET status = 'error' WHERE video_id = ?").run(vidFor("shared 2"));
+
+      // YouTube would offer another upload of the same songs by now
+      matchImpl = (ref) => ({ ...toDownload(ref), match: candidate(vidFor(`${ref.title} again`), ref.title) });
+      const header = "Track Name,Artist Name(s),Album Name,Duration (ms)";
+      const text = [
+        header,
+        "shared 1,Artist shared,The Single,201500", // the same song, from its single: a second and a half longer
+        "shared 2,Artist shared,Album shared,200000", // settled, but its download failed: searched again
+        "shared 0,Artist shared,Album shared,260000", // same name, another length: another recording
+      ].join("\n");
+      const second = (await call("POST", "/api/import/jobs", { token: bob.token, body: { text } })).body.job;
+      matched.length = 0;
+      await step();
+      expect([...matched].sort((a, b) => a - b)).toEqual([1, 2]);
+      const jobsFor = (title: string) => db.query("SELECT video_id FROM downloads WHERE hint_title = ? ORDER BY id").all(title);
+      expect(jobsFor("shared 1")).toEqual([{ video_id: vidFor("shared 1") }]);
+
+      const id = arrive("shared 1");
+      await step();
+      expect(order(first.playlistId)).toContain(id);
+      expect(order(second.playlistId)).toEqual([id]);
+    });
+
     test("one batch at a time across the server; runnable jobs take turns, oldest first", async () => {
       retireAll();
       let open!: () => void;
@@ -770,6 +799,28 @@ echo '{"entries":[]}'
       expect(await processed()).toEqual([10, 5]);
       await step();
       expect(await processed()).toEqual([10, 10]);
+    });
+
+    test("the import of a playlist that is playing gets the batches first", async () => {
+      retireAll();
+      matchImpl = inLibrary;
+      const idle = (await call("POST", "/api/import/jobs", { token: alice.token, body: { text: csv("idle", 10) } })).body.job;
+      const heard = (await call("POST", "/api/import/jobs", { token: bob.token, body: { text: csv("heard", 10) } })).body.job;
+      db.query(
+        `INSERT INTO player_states (user_id, is_playing, context, session_id, updated_at) VALUES (?, 1, ?, 's', 0)
+         ON CONFLICT(user_id) DO UPDATE SET is_playing = 1, context = excluded.context`,
+      ).run(bob.id, `playlist:${heard.playlistId}`);
+      try {
+        const processed = () => [idle, heard].map((job) => imports.getImportJob(job === idle ? alice.id : bob.id, job.id)?.processed);
+        await step();
+        expect(processed()).toEqual([0, 5]);
+        await step();
+        expect(processed()).toEqual([0, 10]);
+        await step();
+        expect(processed()).toEqual([5, 10]);
+      } finally {
+        db.query("DELETE FROM player_states WHERE user_id = ?").run(bob.id);
+      }
     });
 
     test("batches wait while yt-dlp is unavailable", async () => {

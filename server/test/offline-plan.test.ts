@@ -163,6 +163,51 @@ describe("planWanted", () => {
     expect(plan.tiers[plan.ids.indexOf(90)]).toBe(4);
   });
 
+  test("the playlist that plays is wanted whole, before the other playlists, as it stands now", () => {
+    const queue = Array.from({ length: 60 }, (_, i) => i + 1);
+    const plan = planWanted({
+      player: player(queue, 10, { context: "playlist:1" }),
+      // 61 joined the playing playlist after it started (an import placing it); list 2 changed last
+      manifest: manifest([
+        { id: 1, updatedAt: 1, trackIds: [...queue, 61] },
+        { id: 2, updatedAt: 9, trackIds: [70, 5] },
+      ]),
+      settings: ON,
+    });
+    // past the QUEUE_AHEAD window: the rest of what is ahead, then what already played, then 61
+    const ahead = queue.slice(11);
+    expect(plan.ids).toEqual([12, 13, 11, ...ahead.slice(2), ...queue.slice(0, 10), 61, 70]);
+    expect(plan.tiers.filter((tier) => tier === 3)).toHaveLength(ahead.length - 2 + 10 + 1);
+    expect(plan.tiers[plan.ids.indexOf(70)]).toBe(4);
+  });
+
+  test("an artist (or album) plays whole too; a queue of the library keeps to QUEUE_AHEAD", () => {
+    const queue = Array.from({ length: 100 }, (_, i) => i + 1);
+    const artist = planWanted({ player: player(queue, 0, { context: "artist:Band" }), manifest: manifest([]), settings: ON });
+    expect([...artist.ids].sort((a, b) => a - b)).toEqual(queue);
+    // what it already played is not fetched again (autoplay appends random picks to the same queue)
+    const later = planWanted({ player: player(queue, 50, { context: "artist:Band" }), manifest: manifest([]), settings: ON });
+    expect([...later.ids].sort((a, b) => a - b)).toEqual(queue.slice(50));
+    for (const context of ["library", null]) {
+      const plan = planWanted({ player: player(queue, 0, { context }), manifest: manifest([]), settings: ON });
+      expect(plan.ids).toHaveLength(1 + QUEUE_AHEAD);
+    }
+  });
+
+  test("a song in the queue and in several playlists is wanted once, at its most urgent", () => {
+    const plan = planWanted({
+      player: player([1, 2, 3], 0, { context: "playlist:1" }),
+      manifest: manifest([
+        { id: 1, updatedAt: 1, trackIds: [1, 2, 3] },
+        { id: 2, updatedAt: 2, trackIds: [3, 4] },
+        { id: 3, updatedAt: 3, trackIds: [4, 3, 2] },
+      ]),
+      settings: ON,
+    });
+    expect(plan.ids).toEqual([2, 3, 1, 4]);
+    expect(plan.tiers).toEqual([1, 1, 2, 4]);
+  });
+
   test("near the end of a queue without repeat all, played items are not wanted again", () => {
     const queue = Array.from({ length: 40 }, (_, i) => i + 1);
     const plan = planWanted({ player: player(queue, 37), manifest: manifest([]), settings: ON });

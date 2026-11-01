@@ -342,7 +342,9 @@ export function shuffledOrder(n: number, start: number, random: () => number): n
  *
  * The start is `startIndex` when given (a list may hold a track twice), else `startTrackId`,
  * else the top — or anywhere when shuffling. `keepOrder`: the tracks are already in play order
- * (the queue drawer's jump), so shuffle leaves them as they are, as the server does.
+ * (the queue drawer's jump), so shuffle leaves them as they are, as the server does. `queued`:
+ * that many tracks after the start are songs the user queued, next in the play order, as the
+ * server keeps them.
  */
 export function buildLocalQueue(input: {
   base: PlayerState | null;
@@ -352,6 +354,7 @@ export function buildLocalQueue(input: {
   context: string | null;
   shuffle: boolean;
   keepOrder?: boolean;
+  queued?: number;
   sessionId: string;
   now: number;
   random: () => number;
@@ -366,12 +369,17 @@ export function buildLocalQueue(input: {
         : tracks.findIndex((t) => t.id === input.startTrackId);
   if (start < 0) start = input.shuffle ? Math.floor(input.random() * tracks.length) : 0;
   const queue = tracks.map((track, index) => ({ index, track }));
-  const playOrder =
+  const queued = queue.slice(start + 1, start + 1 + Math.max(0, input.queued ?? 0)).map((item) => item.index);
+  const dealt =
     input.shuffle && !input.keepOrder
       ? shuffledOrder(tracks.length, start, input.random)
       : input.shuffle
         ? [start, ...queue.map((item) => item.index).filter((index) => index !== start)]
         : queue.map((item) => item.index);
+  // the queued ones right after the start (already there unless shuffled)
+  const others = dealt.filter((index) => !queued.includes(index));
+  const after = others.indexOf(start) + 1;
+  const playOrder = [...others.slice(0, after), ...queued, ...others.slice(after)];
   const track = tracks[start] as Track;
   return {
     track,
@@ -388,6 +396,7 @@ export function buildLocalQueue(input: {
     queueIndex: start,
     playOrder,
     playOrderIndex: playOrder.indexOf(start),
+    ...(queued.length > 0 ? { queued } : {}),
     updatedAt: base?.updatedAt ?? 0,
     sessionId: input.sessionId,
   };

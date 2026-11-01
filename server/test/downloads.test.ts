@@ -59,22 +59,11 @@ const testEnv = {
   MOUSA_PORT: String(PORT),
   MOUSA_DOWNLOADS: "2",
 };
-// test files share one process: put these back afterwards, or a server token and fake
-// yt-dlp leak into every later file (and into the child processes they spawn)
-const savedEnv = Object.fromEntries(Object.keys(testEnv).map((key) => [key, process.env[key]]));
-afterAll(() => {
-  for (const [key, value] of Object.entries(savedEnv)) {
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-});
-Object.assign(process.env, testEnv);
-const config = await import("../src/config.ts");
-const inProcess = config.YTDLP === fakeYtdlp && config.DATA_DIR === dataDir && config.TOKEN === SERVER_TOKEN;
-
-if (!inProcess) {
-  if (isChild) throw new Error("server modules were loaded before the test could configure them");
-  test("download suite (re-run in a fresh process with its own config)", async () => {
+// test files share one process, and the server modules read their config once, on first
+// import: configured here, the server token and fake yt-dlp would reach every file loaded
+// after this one (whose requests then get a 401). The suite always runs in a process of its own.
+if (!isChild) {
+  test("download suite (in a fresh process with its own config)", async () => {
     const proc = Bun.spawn({
       cmd: [process.execPath, "test", import.meta.path],
       env: { ...process.env, MOUSA_DLTEST_CHILD: "1", MOUSA_DATA_DIR: root, MOUSA_MUSIC_DIR: musicDir },
@@ -86,6 +75,11 @@ if (!inProcess) {
     expect(code).toBe(0);
   }, 180_000);
 } else {
+  Object.assign(process.env, testEnv);
+  const config = await import("../src/config.ts");
+  if (config.YTDLP !== fakeYtdlp || config.DATA_DIR !== dataDir || config.TOKEN !== SERVER_TOKEN) {
+    throw new Error("server modules were loaded before the test could configure them");
+  }
   await suite();
 }
 
@@ -231,6 +225,44 @@ async function suite(): Promise<void> {
       const done = await waitFor("job to finish", () => (job(jobA!.id).status === "done" ? job(jobA!.id) : null));
       expect(order(first.id)).toEqual([done.track_id as number]);
       expect(order(second.id)).toEqual([done.track_id as number, existing]);
+    });
+
+    test("the songs a playing playlist waits for go ahead of older jobs", async () => {
+      const playing = playlists.createPlaylist("dl-play", { name: "playing" });
+      const other = playlists.createPlaylist("dl-play", { name: "other" });
+      // an import into the playing playlist: its matched tracks are queued with no target
+      db.query(
+        `INSERT INTO import_jobs (user_id, playlist_id, name, source, via, source_key, status, batch_size, created_at, updated_at)
+         VALUES ('dl-play', ?, 'import', 'pasted', 'pasted', 'dl-play', 'done', 5, 0, 0)`,
+      ).run(playing.id);
+      const importId = (db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id;
+      const imported = vid("p");
+      db.query("INSERT INTO import_job_tracks (job_id, position, title, status, video_id) VALUES (?, 0, 'imported', 'matched', ?)").run(
+        importId,
+        imported,
+      );
+
+      hold();
+      const busy = downloads.enqueueDownloads([{ videoId: vid("b") }, { videoId: vid("b") }]);
+      await waitFor("both workers to be busy", () => busy.every((b) => job(b.id).status === "running"));
+      const older = downloads.enqueueDownloads([
+        { videoId: vid("o"), playlistId: other.id, userId: "dl-play" },
+        { videoId: vid("o"), playlistId: other.id, userId: "dl-play" },
+      ]);
+      const wanted = downloads.enqueueDownloads([{ videoId: vid("p"), playlistId: playing.id, userId: "dl-play" }, { videoId: imported }]);
+      db.query("INSERT INTO player_states (user_id, is_playing, context, session_id, updated_at) VALUES ('dl-play', 1, ?, 's', 0)").run(
+        `playlist:${playing.id}`,
+      );
+      try {
+        release();
+        const all = [...older, ...wanted];
+        await waitFor("the queue to drain", () => all.every((j) => job(j.id).status === "done"));
+        const started = (jobs: typeof all) =>
+          jobs.map((j) => (db.query("SELECT started_at FROM downloads WHERE id = ?").get(j.id) as { started_at: number }).started_at);
+        expect(Math.max(...started(wanted))).toBeLessThanOrEqual(Math.min(...started(older)));
+      } finally {
+        db.query("DELETE FROM player_states WHERE user_id = 'dl-play'").run();
+      }
     });
 
     test("POST /api/downloads honours playlistId, for library tracks and new downloads", async () => {

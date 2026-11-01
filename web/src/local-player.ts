@@ -279,16 +279,24 @@ class Abandoned extends Error {}
 /** Before every request of a reconcile: still the account it started for? */
 type Alive = () => void;
 
-/** The device's queue as a fresh server queue: PUT /play in queue order, then the position. */
+/**
+ * The device's queue as a fresh server queue: PUT /play in queue order, then the position. The
+ * songs the user queued that follow the current one there stay queued — and only those: the
+ * server's own queued songs are in this queue already, or belong to one that replaced it.
+ */
 async function replay(local: PlayerState, server: PlayerState, alive: Alive): Promise<PlayerState> {
   const items = [...local.queue].sort((a, b) => a.index - b.index);
   const startIndex = Math.max(0, items.findIndex((item) => item.index === local.queueIndex));
+  const queued = new Set(local.queued ?? []);
+  let ahead = 0;
+  while (queued.has(items[startIndex + 1 + ahead]?.index ?? -1)) ahead++;
   alive();
   // the shuffle mode set offline goes in the same call (it used to be a round trip of its own)
   let next = await api.play({
     trackIds: items.map((item) => item.track.id),
     context: local.context,
     startIndex,
+    queued: ahead,
     ...(local.shuffle !== server.shuffle ? { shuffle: local.shuffle } : {}),
   });
   const positionMs = Math.round(audio.position(local));

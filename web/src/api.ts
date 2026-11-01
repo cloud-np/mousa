@@ -92,11 +92,17 @@ export interface QueueItem {
  * and every reader falls back to plain queue order.
  */
 export interface PlayerState
-  extends Omit<WirePlayerState, "track" | "queue" | "playOrder" | "playOrderIndex" | "activeDevice" | "devices" | "autoplay"> {
+  extends Omit<WirePlayerState, "track" | "queue" | "playOrder" | "playOrderIndex" | "queued" | "activeDevice" | "devices" | "autoplay"> {
   track: Track | null;
   queue: QueueItem[];
   playOrder?: number[];
   playOrderIndex?: number;
+  /**
+   * The songs the user queued, next after the current one (queue indices, in play order — see
+   * ui.ts queueInPlayOrder). Older servers and queues made up on the device leave it out; a state
+   * the device moved on by itself still lists the one it moved on to until the server answers.
+   */
+  queued?: number[];
   /** The device that plays the audio; older servers and offline snapshots may leave it out. */
   activeDevice?: DeviceInfo | null;
   /** The account's connected devices (also kept fresh by the SSE `devices` event). */
@@ -452,7 +458,9 @@ export const api = {
   /**
    * Start a list (or one track), or resume with no payload. `startIndex` left out under
    * shuffle starts on a random track; `shuffle` sets the mode in the same call; `keepOrder`
-   * says `trackIds` are already in play order, so shuffle does not reorder them.
+   * says `trackIds` are already in play order, so shuffle does not reorder them. `queued`: that
+   * many tracks after the start are songs the user queued; left out, the songs already queued
+   * stay queued, next after the start.
    */
   play: (
     payload: {
@@ -462,6 +470,7 @@ export const api = {
       startIndex?: number;
       shuffle?: boolean;
       keepOrder?: boolean;
+      queued?: number;
     } = {},
   ) => request<PlayerState>("/api/player/play", { method: "PUT", body: JSON.stringify(payload) }),
   /** `positionMs`: where this device's audio is, when it is the one playing (see audio.heardPositionIfPlayer). */

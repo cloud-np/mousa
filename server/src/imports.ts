@@ -6,9 +6,12 @@
  * Instead the whole source list is stored up front (one `import_job_tracks` row per
  * position, all `pending`) and a single worker works through it:
  *
- *  - One batch at a time across the whole server; runnable jobs take turns, oldest first.
+ *  - One batch at a time across the whole server; runnable jobs take turns, oldest first
+ *    — except that the import of a playlist someone is playing goes first.
  *  - A batch is the next `batch_size` pending positions, in order, matched with the
- *    importer's matcher and queued for download with the Spotify-side tags.
+ *    importer's matcher and queued for download with the Spotify-side tags. A song another
+ *    import already settled (settledMatch) takes that match instead of a new search, so a
+ *    song two lists share is downloaded once and lands in both.
  *  - A job's next batch waits for both the pause (MOUSA_IMPORT_PAUSE_MS) and its download
  *    backlog to drop under half a batch, so it matches the next 100 while the last 100
  *    are still downloading.
@@ -26,7 +29,7 @@
 import { existsSync } from "node:fs";
 import { IMPORT_BATCH_SIZE, IMPORT_PAUSE_MS } from "./config.ts";
 import { db, tx } from "./db.ts";
-import { enqueueDownloads, ytdlpAvailability } from "./downloads.ts";
+import { enqueueDownloads, playingPlaylistIds, ytdlpAvailability } from "./downloads.ts";
 import { getTrackByVideoId } from "./library.ts";
 import { matchTrack, type MatchResult } from "./matcher.ts";
 import {
@@ -42,6 +45,9 @@ import type { ImportJob, ImportJobStatus, ImportJobTrack, SearchResult, SpotifyT
 
 /** A track whose searches fail on their own (the rest of its batch fine) is given up after this many tries. */
 const MAX_TRACK_ATTEMPTS = 3;
+
+/** Two Spotify lengths of one song: an album track and its single differ by a second or two. */
+const SAME_SONG_MS = 4000;
 
 const ACTIVE: ImportJobStatus[] = ["running", "waiting", "paused"];
 
@@ -792,8 +798,13 @@ export async function importTick(): Promise<void> {
     const runnable = jobs.filter((job) => settle(job, now, ytdlp, counts.get(job.id) as Counts));
     if (runnable.length === 0) return;
     if (!batch) {
-      // round-robin, oldest first: the first job after the one served last
-      const next = runnable.find((job) => job.id > lastServed) ?? (runnable[0] as JobRow);
+      // the import of a playlist that is playing first (its songs are about to be missed),
+      // else round-robin, oldest first: the first job after the one served last
+      const playing = new Set(playingPlaylistIds());
+      const next =
+        runnable.find((job) => playing.has(job.playlist_id)) ??
+        runnable.find((job) => job.id > lastServed) ??
+        (runnable[0] as JobRow);
       lastServed = next.id;
       startBatch(next);
     }
@@ -826,6 +837,44 @@ function startBatch(job: JobRow): void {
 
 function currentStatus(jobId: number): ImportJobStatus | null {
   return (db.query("SELECT status FROM import_jobs WHERE id = ?").get(jobId) as { status: ImportJobStatus } | null)?.status ?? null;
+}
+
+/** Lengths of one song, within SAME_SONG_MS; an unknown length only agrees with another unknown one. */
+function sameLength(a: number | null, b: number | null): boolean {
+  return a === null || b === null ? a === b : Math.abs(a - b) <= SAME_SONG_MS;
+}
+
+/**
+ * The match an earlier import settled on for this same song — a track with this title and
+ * artist and (near enough) this length, in any job, a reviewer's pick included — while its
+ * audio is in the library or on its way. Searching again could land on another upload of it
+ * (YouTube's results drift, and a failed catalogue search falls back to plain videos): a
+ * second download and a second library copy of one song, so each playlist would hold a copy
+ * of its own. The matcher's cache only spans one batch.
+ */
+function settledMatch(row: TrackRow): MatchResult | null {
+  const earlier = db
+    .query(
+      `SELECT duration_ms, video_id, confidence, match_json, alternatives_json FROM import_job_tracks
+        WHERE title = ? AND artist = ? AND video_id IS NOT NULL AND status IN ('matched','already-in-library')
+        ORDER BY job_id DESC, position ASC`,
+    )
+    .all(row.title, row.artist) as Pick<TrackRow, "duration_ms" | "video_id" | "confidence" | "match_json" | "alternatives_json">[];
+  for (const other of earlier) {
+    const videoId = other.video_id as string;
+    if (!sameLength(other.duration_ms, row.duration_ms)) continue;
+    const pending = db.query("SELECT 1 AS x FROM downloads WHERE video_id = ? AND status IN ('queued','running')").get(videoId);
+    if (!pending && !getTrackByVideoId(videoId)) continue;
+    const match = parseJson<SearchResult | null>(other.match_json, null);
+    if (!match) continue;
+    return {
+      match: { ...match, videoId },
+      confidence: other.confidence,
+      alternatives: parseJson<SearchResult[]>(other.alternatives_json, []),
+      unmatched: false,
+    };
+  }
+  return null;
 }
 
 /** Store one track's match; a matched track not in the library is queued for download. */
@@ -891,7 +940,7 @@ async function runBatch(jobId: number): Promise<void> {
       }
       let result: MatchResult;
       try {
-        result = await options.match(rowRef(row), cache);
+        result = settledMatch(row) ?? (await options.match(rowRef(row), cache));
       } catch (err) {
         result = { match: null, confidence: 0, alternatives: [], unmatched: true, error: (err as Error)?.message ?? String(err) };
       }
