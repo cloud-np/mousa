@@ -3,6 +3,7 @@
  * (web/src/placement.ts) and what a typed filter matches (web/src/text-filter.ts).
  */
 import { describe, expect, test } from "bun:test";
+import { trackMenuEntries } from "../../web/src/track-menu.ts";
 import { placeAtPoint, placeBeside, placeUnder } from "../../web/src/placement.ts";
 import { filterWords, foldText, textMatches, trackMatches } from "../../web/src/text-filter.ts";
 
@@ -77,5 +78,17 @@ describe("the search inside a playlist", () => {
   test("the playlist names of a menu's Find field match the same way", () => {
     expect(textMatches("Café del Mar", filterWords("cafe mar"))).toBe(true);
     expect(textMatches("Workout", filterWords("chill"))).toBe(false);
+  });
+});
+
+describe("the song menu", () => {
+  const track = { id: 7, title: "Song", artist: "Band", album: "", readOnly: false } as Parameters<typeof trackMenuEntries>[0];
+  const actions = (stored: boolean) => trackMenuEntries(track, { stored }).map((e) => (e === "separator" ? e : e.action));
+
+  test("offers Remove download only for a song stored on this device, before Delete from library", () => {
+    expect(actions(false)).not.toContain("remove-download");
+    const stored = actions(true);
+    expect(stored).toContain("remove-download");
+    expect(stored.indexOf("remove-download")).toBeLessThan(stored.indexOf("delete-track"));
   });
 });

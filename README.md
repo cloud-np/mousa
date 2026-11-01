@@ -42,7 +42,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. Each account sees only the songs it added (downloaded, imported or put in a playlist) plus the Lidarr library; a song another account already has is added instantly, never downloaded twice. |
 | Theme | A Theme page (sidebar, or Your Library on a phone) changes the whole colour scheme — nine presets, dark and light, or every colour by hand (pick a background, a text colour and an accent and the shades between follow) — and adds background images, faded into the colours (strength, blur, and a fade towards the bottom, at the edges, or even). Stored per account, so it follows you to every device; up to 12 images per account, scaled down in the browser before upload. |
 | Phone and car | Installable PWA over HTTPS with a Spotify-style phone layout: swipe across the song (mini player or the Now Playing cover) to change track, and back closes Now Playing (it is `#now-playing` in the URL), the queue or a dialog instead of leaving the app; while music plays on the phone, back at the root goes to Home and stays there rather than closing the app (which would stop the music). The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
-| Offline | Each device downloads the account's playlists (the next songs in the queue and the playlist that is playing first, each song once) in the background and plays them from its own storage — no request, no gap between tracks. With the server unreachable the app still opens and plays what is downloaded, skipping the rest. |
+| Offline | Each device keeps the playlist songs it is about to play (the next ~25 in the queue) in its own storage and plays them from there — no request, no gap between tracks. Songs not played for two weeks are cleared, so the storage never fills up. With the server unreachable the app still opens and plays what is downloaded, skipping the rest. |
 
 ## Requirements
 
@@ -528,27 +528,31 @@ with Tailscale off (see below); anything else needs the connection.
 
 ### Offline: downloads on each device
 
-Every device keeps its own copy of the account's music, so the phone and the PC end up with
-the same songs without anyone pressing "download":
+A device's storage is a cache of what you are about to play, not a copy of the account:
 
-- **What is downloaded**, in this order: the next couple of songs in the queue (so the next
-  track starts instantly, from the device), the current one, the next ~25 in the queue, the
-  rest of the playlist (or album, or artist) that is playing, then every song in the
-  account's playlists. A song in several playlists is downloaded once. *Also download the
-  whole library* adds the rest.
-  It runs in the background while the app is open, one file at a time, and picks up playlist
-  changes made on other devices.
+- **What is downloaded:** only songs that are in one of your playlists, and of those only the
+  next couple of songs in the queue (so the next track starts instantly, from the device), the
+  current one, and the next ~25 in the queue. A playlist can hold thousands of songs, so it is
+  not downloaded whole; the songs come as the queue reaches them. A song queued from Home or
+  a search is downloaded too if it is in a playlist, and streams if it is not. It runs in the
+  background while the app is open, one file at a time.
 - **Where:** the browser's own storage (IndexedDB) for that installed app — on iPhone the
   Home Screen app's storage, separate from Safari's. *Account → Offline on this device* shows
   what is stored, the download in progress and the space left, and has switches for
-  automatic downloads, the whole library and pausing, plus *Keep downloads* (asks the browser
+  automatic downloads and pausing, plus *Keep downloads* (asks the browser
   not to clear them) and *Remove all downloads*.
 - **Offline:** when the server can't be reached (Tailscale off, the container restarting) a
   strip says so, the app opens from its last snapshot, and play/pause/next/previous work on
   the device, skipping songs that aren't downloaded. When the server answers again the
   device hands back what it played (track and position) and the server drives again.
   Search, imports and the server's Downloads view need the server.
-- Songs no longer in any playlist or the queue are removed from a device after three days.
+- **What is removed:** a playlist song you have not played on that device for 14 days (a
+  fresh download counts as played); it is downloaded again when it next comes up in the
+  queue. A song in no playlist at all goes after three days. The song playing now is never
+  removed, and when the device is short of space the song longest unplayed goes first.
+- **Remove download** (a song's menu) deletes it from that device now, and it is not downloaded
+  again until you play it again. With automatic downloads off nothing is downloaded, not
+  even the next song; what is stored still plays and is cleared by the same rules.
 
 Browsing the library or playlists **on the car screen** would need a native CarPlay app,
 which mousa does not provide: pick the music on the phone.
@@ -618,7 +622,7 @@ first, then shows the sign-in page.
   mousa never does.)
 * **Each account has its own library**: the songs it downloaded or put in a playlist. A song
   someone else downloaded does not show up (in Songs, artists, Home, search's "downloaded"
-  marks, autoplay or offline's whole library) until you ask for it too — which is instant, as
+  marks or autoplay) until you ask for it too — which is instant, as
   the file is already on the server and is never downloaded twice. Deleting a song another
   account also has only takes it out of yours. Songs from a scanned folder (Lidarr's) are in
   everyone's library. Playlists, queue, player state, history and play counts are per-account

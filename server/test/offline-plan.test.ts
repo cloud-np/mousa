@@ -6,7 +6,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { PlayerState, SyncManifest, Track } from "../../web/src/api.ts";
-import { bodyComplete, planWanted, QUEUE_AHEAD, queueIdsInPlayOrder, tidyStored, versionOf } from "../../web/src/offline.ts";
+import { bodyComplete, KEEP_FOR_MS, planWanted, QUEUE_AHEAD, queueIdsInPlayOrder, tidyStored, usedAt, versionOf } from "../../web/src/offline.ts";
 
 function track(id: number, over: Partial<Track> = {}): Track {
   return {
@@ -63,7 +63,7 @@ function manifest(playlists: { id: number; updatedAt: number; trackIds: number[]
   return { playlists: playlists.map((p) => ({ ...p, name: `List ${p.id}` })), tracks, libraryTrackIds };
 }
 
-const ON = { autoDownload: true, wholeLibrary: false };
+const ON = { autoDownload: true };
 
 describe("queueIdsInPlayOrder", () => {
   test("starts after the current item and wraps round to the ones before it", () => {
@@ -81,165 +81,140 @@ describe("queueIdsInPlayOrder", () => {
   });
 });
 
+/** Every id in one playlist, so queue songs count as playlist songs. */
+function inList(...ids: number[]): SyncManifest {
+  return manifest([{ id: 1, updatedAt: 1, trackIds: ids }]);
+}
+
 describe("planWanted", () => {
-  test("next two first, then the current track, the queue, the playlists", () => {
+  test("next two first, then the current track, then the queue ahead — playlist songs only", () => {
     const plan = planWanted({
       player: player([1, 2, 3, 4, 5], 1),
-      manifest: manifest([{ id: 1, updatedAt: 5, trackIds: [20, 3, 21] }]),
+      manifest: inList(2, 3, 4, 5, 20),
       settings: ON,
     });
-    // 1 played before the current item and repeat is off: not coming back, not wanted
-    expect(plan.ids).toEqual([3, 4, 2, 5, 20, 21]);
-    expect(plan.tiers).toEqual([1, 1, 2, 3, 4, 4]);
-    expect(plan.tracks.get(20)?.title).toBe("Track 20");
+    // 1 played before the current item and repeat is off: not coming back; 20 is in a playlist but not in the queue
+    expect(plan.ids).toEqual([3, 4, 2, 5]);
+    expect(plan.tiers).toEqual([1, 1, 2, 3]);
+    expect(plan.tracks.get(3)?.title).toBe("Track 3");
   });
 
-  test("playlists go most recently changed first, each in its own order", () => {
+  test("playlist tracks that are not in the queue are not fetched", () => {
+    const plan = planWanted({ player: null, manifest: inList(1, 2, 3), settings: ON });
+    expect(plan.ids).toEqual([]);
+    const playing = planWanted({ player: player([7, 8], 0), manifest: inList(1, 2, 3), settings: ON });
+    expect(playing.ids).toEqual([]);
+  });
+
+  test("a queue of songs that are in no playlist fetches nothing and keeps nothing", () => {
     const plan = planWanted({
-      player: null,
-      manifest: manifest([
-        { id: 1, updatedAt: 100, trackIds: [1, 2] },
-        { id: 2, updatedAt: 300, trackIds: [3, 1] },
-        { id: 3, updatedAt: 200, trackIds: [4] },
-      ]),
+      player: player([1, 2, 3, 4], 0, { context: "library" }),
+      manifest: inList(99),
       settings: ON,
     });
-    expect(plan.ids).toEqual([3, 1, 4, 2]);
-    expect(plan.tiers).toEqual([4, 4, 4, 4]);
+    expect(plan.ids).toEqual([]);
+    expect(plan.keep.size).toBe(0);
+  });
+
+  test("a playlist song queued from anywhere (library, search) is wanted; its neighbours in the queue are not", () => {
+    const plan = planWanted({
+      player: player([1, 2, 3, 4], 0, { context: "library" }),
+      manifest: inList(3),
+      settings: ON,
+    });
+    expect(plan.ids).toEqual([3]);
+    expect(plan.tiers).toEqual([1]);
+  });
+
+  test("the playing playlist is not downloaded whole: only the current song and the next QUEUE_AHEAD", () => {
+    const queue = Array.from({ length: 100 }, (_, i) => i + 1);
+    const plan = planWanted({
+      player: player(queue, 10, { context: "playlist:1" }),
+      manifest: inList(...queue, 500),
+      settings: ON,
+    });
+    const ahead = queue.slice(11, 11 + QUEUE_AHEAD);
+    expect(plan.ids).toEqual([12, 13, 11, ...ahead.slice(2)]);
+    expect(plan.tiers.filter((tier) => tier === 3)).toHaveLength(QUEUE_AHEAD - 2);
+    // neither the songs played before, nor those far ahead, nor a playlist song that is not queued
+    for (const id of [1, 10, 40, 100, 500]) expect(plan.keep.has(id)).toBe(false);
+  });
+
+  test("no manifest: nothing is known to be in a playlist, so nothing is fetched", () => {
+    const plan = planWanted({ player: player([1, 2, 3], 0), manifest: null, settings: ON });
+    expect(plan.ids).toEqual([]);
+    expect(plan.keep.size).toBe(0);
   });
 
   test("missing tracks are never wanted", () => {
     const gone = track(3, { missing: true });
     const plan = planWanted({
       player: player([1, 2, gone, 4], 0),
-      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [3, 5] }], [gone]),
+      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [1, 2, 3, 4] }], [gone]),
       settings: ON,
     });
     expect(plan.ids).not.toContain(3);
-    expect(plan.ids).toEqual([2, 4, 1, 5]);
+    expect(plan.ids).toEqual([2, 4, 1]);
   });
 
-  test("auto-download off fetches only the next two and the current track", () => {
+  test("auto-download off fetches nothing, not even the next song, but still says what would be kept", () => {
     const plan = planWanted({
       player: player([1, 2, 3, 4, 5], 0),
-      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [9] }]),
-      settings: { autoDownload: false, wholeLibrary: true },
+      manifest: inList(1, 2, 3, 4, 5),
+      settings: { autoDownload: false },
     });
-    expect(plan.ids).toEqual([2, 3, 1]);
-  });
-
-  test("auto-download off still keeps what it would fetch: the queue ahead and the playlists", () => {
-    const plan = planWanted({
-      player: player([1, 2, 3, 4, 5], 0),
-      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [9, 3] }]),
-      settings: { autoDownload: false, wholeLibrary: false },
-    });
-    expect([...plan.keep].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 9]);
-    expect(plan.tracks.has(9)).toBe(false);
+    expect(plan.ids).toEqual([]);
+    expect(plan.tiers).toEqual([]);
+    expect(plan.tracks.size).toBe(0);
+    expect([...plan.keep].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5]);
   });
 
   test("everything fetched is kept", () => {
-    const plan = planWanted({
-      player: player([1, 2, 3], 1),
-      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [7] }]),
-      settings: ON,
-    });
+    const plan = planWanted({ player: player([1, 2, 3], 1), manifest: inList(1, 2, 3, 7), settings: ON });
     for (const id of plan.ids) expect(plan.keep.has(id)).toBe(true);
     expect(plan.keep.size).toBe(plan.ids.length);
   });
 
-  test("a long queue: only the next QUEUE_AHEAD of it, then the playlists", () => {
-    const queue = Array.from({ length: 100 }, (_, i) => i + 1);
+  test("songs the user removed are not wanted, the current one included", () => {
     const plan = planWanted({
-      player: player(queue, 0),
-      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [90, 200] }]),
+      player: player([1, 2, 3, 4], 0),
+      manifest: inList(1, 2, 3, 4),
       settings: ON,
+      removed: new Set([1, 3]),
     });
-    const ahead = queue.slice(1, 1 + QUEUE_AHEAD); // after the current item, in play order
-    expect(plan.ids).toEqual([2, 3, 1, ...ahead.slice(2), 90, 200]);
-    expect(plan.tiers.filter((tier) => tier === 3)).toHaveLength(QUEUE_AHEAD - 2);
-    // in the queue but neither ahead nor in a playlist: neither fetched nor kept
-    expect(plan.keep.has(95)).toBe(false);
-    expect(plan.tiers[plan.ids.indexOf(90)]).toBe(4);
+    expect(plan.ids).toEqual([2, 4]);
+    expect(plan.keep.has(1)).toBe(false);
+    expect(plan.keep.has(3)).toBe(false);
+    // once the set no longer has it (a new play started), it is wanted again
+    const again = planWanted({ player: player([1, 2, 3, 4], 0), manifest: inList(1, 2, 3, 4), settings: ON, removed: new Set() });
+    expect(again.ids).toEqual([2, 3, 1, 4]);
   });
 
-  test("the playlist that plays is wanted whole, before the other playlists, as it stands now", () => {
-    const queue = Array.from({ length: 60 }, (_, i) => i + 1);
-    const plan = planWanted({
-      player: player(queue, 10, { context: "playlist:1" }),
-      // 61 joined the playing playlist after it started (an import placing it); list 2 changed last
-      manifest: manifest([
-        { id: 1, updatedAt: 1, trackIds: [...queue, 61] },
-        { id: 2, updatedAt: 9, trackIds: [70, 5] },
-      ]),
-      settings: ON,
-    });
-    // past the QUEUE_AHEAD window: the rest of what is ahead, then what already played, then 61
-    const ahead = queue.slice(11);
-    expect(plan.ids).toEqual([12, 13, 11, ...ahead.slice(2), ...queue.slice(0, 10), 61, 70]);
-    expect(plan.tiers.filter((tier) => tier === 3)).toHaveLength(ahead.length - 2 + 10 + 1);
-    expect(plan.tiers[plan.ids.indexOf(70)]).toBe(4);
-  });
-
-  test("an artist (or album) plays whole too; a queue of the library keeps to QUEUE_AHEAD", () => {
-    const queue = Array.from({ length: 100 }, (_, i) => i + 1);
-    const artist = planWanted({ player: player(queue, 0, { context: "artist:Band" }), manifest: manifest([]), settings: ON });
-    expect([...artist.ids].sort((a, b) => a - b)).toEqual(queue);
-    // what it already played is not fetched again (autoplay appends random picks to the same queue)
-    const later = planWanted({ player: player(queue, 50, { context: "artist:Band" }), manifest: manifest([]), settings: ON });
-    expect([...later.ids].sort((a, b) => a - b)).toEqual(queue.slice(50));
-    for (const context of ["library", null]) {
-      const plan = planWanted({ player: player(queue, 0, { context }), manifest: manifest([]), settings: ON });
-      expect(plan.ids).toHaveLength(1 + QUEUE_AHEAD);
-    }
-  });
-
-  test("a song in the queue and in several playlists is wanted once, at its most urgent", () => {
+  test("a song in several playlists and the queue is wanted once, at its most urgent", () => {
     const plan = planWanted({
       player: player([1, 2, 3], 0, { context: "playlist:1" }),
       manifest: manifest([
         { id: 1, updatedAt: 1, trackIds: [1, 2, 3] },
         { id: 2, updatedAt: 2, trackIds: [3, 4] },
-        { id: 3, updatedAt: 3, trackIds: [4, 3, 2] },
       ]),
       settings: ON,
     });
-    expect(plan.ids).toEqual([2, 3, 1, 4]);
-    expect(plan.tiers).toEqual([1, 1, 2, 4]);
+    expect(plan.ids).toEqual([2, 3, 1]);
+    expect(plan.tiers).toEqual([1, 1, 2]);
+    expect([...plan.inPlaylist].sort((a, b) => a - b)).toEqual([1, 2, 3, 4]);
   });
 
   test("near the end of a queue without repeat all, played items are not wanted again", () => {
     const queue = Array.from({ length: 40 }, (_, i) => i + 1);
-    const plan = planWanted({ player: player(queue, 37), manifest: manifest([]), settings: ON });
+    const plan = planWanted({ player: player(queue, 37), manifest: inList(...queue), settings: ON });
     // current 38, then only 39 and 40 lie ahead — 1..37 already played
     expect(plan.ids.sort((a, b) => a - b)).toEqual([38, 39, 40]);
-    const repeating = planWanted({ player: { ...player(queue, 37), repeat: "all" }, manifest: manifest([]), settings: ON });
+    const repeating = planWanted({ player: { ...player(queue, 37), repeat: "all" }, manifest: inList(...queue), settings: ON });
     expect(repeating.ids).toContain(1);
   });
 
-  test("the rest of a long queue comes with the whole library, before the library itself", () => {
-    const queue = Array.from({ length: 40 }, (_, i) => i + 1);
-    const plan = planWanted({
-      player: player(queue, 0),
-      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [35] }], [], [300, 2]),
-      settings: { autoDownload: true, wholeLibrary: true },
-    });
-    const rest = queue.slice(1 + QUEUE_AHEAD).filter((id) => id !== 35);
-    const tier5 = plan.ids.filter((_, i) => plan.tiers[i] === 5);
-    expect(tier5).toEqual([...rest, 300]);
-    expect(plan.tiers[plan.ids.indexOf(35)]).toBe(4);
-  });
-
-  test("the whole library only when asked for, after the playlists", () => {
-    const m = manifest([{ id: 1, updatedAt: 1, trackIds: [1] }], [], [7, 1, 8]);
-    expect(planWanted({ player: null, manifest: m, settings: ON }).ids).toEqual([1]);
-    const all = planWanted({ player: null, manifest: m, settings: { autoDownload: true, wholeLibrary: true } });
-    expect(all.ids).toEqual([1, 7, 8]);
-    expect(all.tiers).toEqual([4, 5, 5]);
-  });
-
   test("repeat all wraps the next-up tier round the end of the queue", () => {
-    const plan = planWanted({ player: player([1, 2, 3], 2, { repeat: "all" }), manifest: null, settings: ON });
+    const plan = planWanted({ player: player([1, 2, 3], 2, { repeat: "all" }), manifest: inList(1, 2, 3), settings: ON });
     expect(plan.ids.slice(0, 3)).toEqual([1, 2, 3]);
     expect(plan.tiers.slice(0, 3)).toEqual([1, 1, 2]);
   });
@@ -261,32 +236,68 @@ describe("planWanted", () => {
 
 describe("tidyStored", () => {
   const GRACE = 1000;
-  const meta = (id: number, unwantedSince: number | null = null) => ({ id, unwantedSince });
+  const DAY = 24 * 60 * 60_000;
+  const NOW = 100 * DAY;
+  type M = { id: number; unwantedSince: number | null; savedAt: number; lastPlayedAt?: number | null };
+  const meta = (id: number, over: Partial<M> = {}): M => ({ id, unwantedSince: null, savedAt: NOW, lastPlayedAt: null, ...over });
+  const options = { complete: true, now: NOW, current: null, graceMs: GRACE, keepForMs: KEEP_FOR_MS };
+  const lists = (keep: number[], inPlaylist: number[] = keep) => ({ keep: new Set(keep), inPlaylist: new Set(inPlaylist) });
 
-  test("stamps what left the keep set, clears what came back, deletes what stayed out past the grace", () => {
-    const tidy = tidyStored([meta(1), meta(2, 50), meta(3), meta(4, 100)], new Set([1, 2]), {
-      complete: true,
-      now: 1500,
-      current: null,
-      graceMs: GRACE,
-    });
-    expect(tidy).toEqual({ stamp: [3], clear: [2], expire: [4] });
+  test("KEEP_FOR_MS is 14 days", () => {
+    expect(KEEP_FOR_MS).toBe(14 * DAY);
   });
 
-  test("auto-download off: stored playlist tracks are kept, only the rest is stamped", () => {
+  test("a wanted track stays however old; its stale stamp is cleared", () => {
+    const old = meta(1, { savedAt: 0, unwantedSince: 5 });
+    expect(tidyStored([old], lists([1]), options)).toEqual({ stamp: [], clear: [1], expire: [] });
+  });
+
+  test("a playlist track used within 14 days stays; at 14 days it goes", () => {
+    const at = (age: number) => tidyStored([meta(1, { savedAt: NOW - age })], lists([], [1]), options);
+    expect(at(KEEP_FOR_MS - 1).expire).toEqual([]);
+    expect(at(KEEP_FOR_MS).expire).toEqual([1]);
+    expect(at(KEEP_FOR_MS + DAY).expire).toEqual([1]);
+    // an old playlist track needs no stamp: the 14 days are its grace
+    expect(at(KEEP_FOR_MS).stamp).toEqual([]);
+  });
+
+  test("use is the later of saved and last played", () => {
+    expect(usedAt({ savedAt: 10, lastPlayedAt: null })).toBe(10);
+    expect(usedAt({ savedAt: 10, lastPlayedAt: undefined })).toBe(10);
+    expect(usedAt({ savedAt: 10, lastPlayedAt: 99 })).toBe(99);
+    expect(usedAt({ savedAt: 99, lastPlayedAt: 10 })).toBe(99);
+    const played = meta(1, { savedAt: 0, lastPlayedAt: NOW - DAY });
+    expect(tidyStored([played], lists([], [1]), options).expire).toEqual([]);
+  });
+
+  test("a track in no playlist is stamped, then deleted after the grace", () => {
+    expect(tidyStored([meta(1)], lists([]), options)).toEqual({ stamp: [1], clear: [], expire: [] });
+    expect(tidyStored([meta(1, { unwantedSince: NOW - GRACE + 1 })], lists([]), options).expire).toEqual([]);
+    expect(tidyStored([meta(1, { unwantedSince: NOW - GRACE })], lists([]), options).expire).toEqual([1]);
+  });
+
+  test("a stamped track that is back in a playlist and in use is un-stamped", () => {
+    expect(tidyStored([meta(1, { unwantedSince: 5 })], lists([], [1]), options)).toEqual({ stamp: [], clear: [1], expire: [] });
+  });
+
+  test("a half-known plan stamps and deletes nothing, and the track playing now is never deleted", () => {
+    const old = meta(3, { savedAt: 0 });
+    const half = { ...options, complete: false };
+    expect(tidyStored([old, meta(4), meta(5, { unwantedSince: 0 })], lists([], [3]), half)).toEqual({ stamp: [], clear: [], expire: [] });
+    const playing = { ...options, current: 3 };
+    expect(tidyStored([old], lists([], [3]), playing).expire).toEqual([]);
+    expect(tidyStored([meta(4, { unwantedSince: 0 })], lists([]), { ...options, current: 4 }).expire).toEqual([]);
+  });
+
+  test("auto-download off: what the plan would keep stays, the rest follows the same rules", () => {
     const plan = planWanted({
       player: player([1, 2, 3], 0),
-      manifest: manifest([{ id: 1, updatedAt: 1, trackIds: [9] }]),
-      settings: { autoDownload: false, wholeLibrary: false },
+      manifest: inList(1, 2, 9),
+      settings: { autoDownload: false },
     });
-    const tidy = tidyStored([meta(9), meta(50)], plan.keep, { complete: true, now: 0, current: null, graceMs: GRACE });
+    const tidy = tidyStored([meta(2), meta(9, { savedAt: 0 }), meta(50)], plan, options);
+    expect(tidy.expire).toEqual([9]);
     expect(tidy.stamp).toEqual([50]);
-  });
-
-  test("a half-known plan stamps nothing, and the track playing now is never deleted", () => {
-    const options = { now: 5000, current: 4, graceMs: GRACE };
-    expect(tidyStored([meta(3), meta(4, 0)], new Set(), { ...options, complete: false })).toEqual({ stamp: [], clear: [], expire: [] });
-    expect(tidyStored([meta(3, 0), meta(4, 0)], new Set(), { ...options, complete: true }).expire).toEqual([3]);
   });
 });
 

@@ -12,36 +12,19 @@
  */
 import type { Playlist, SearchResult } from "../../server/src/types.ts";
 import { coverUrl, type Track } from "./api.ts";
+import { isCached } from "./offline.ts";
 import { placeAtPoint, placeBeside, placeUnder } from "./placement.ts";
 import { getState, subscribe } from "./store.ts";
 import { filterWords, textMatches } from "./text-filter.ts";
 import { defaultDesc, sortDirectionLabel, sortLabel, TRACK_SORT_KEYS } from "../../server/src/track-sort.ts";
 import { esc, icon } from "./ui.ts";
-
-interface MenuItem {
-  label: string;
-  icon: string;
-  /** the data-action main.ts runs, and its data-* attributes */
-  action: string;
-  data?: Record<string, string | number>;
-  danger?: boolean;
-  /** "Add to playlist": on wider screens the playlists open beside the menu instead */
-  playlists?: boolean;
-  /** a choice of several ("Sort by"): ticked when it is the one in use */
-  checked?: boolean;
-  /** a few words after the label, dimmed ("A–Z") */
-  hint?: string;
-}
-
-type MenuEntry = MenuItem | "separator";
+import { SEPARATOR, trackMenuEntries, type MenuEntry, type MenuItem, type TrackPlace } from "./track-menu.ts";
 
 interface Menu {
   /** what the phone's sheet shows on top: a cover, a title, a line under it */
   head: { art: string; title: string; sub: string };
   entries: MenuEntry[];
 }
-
-const SEPARATOR = "separator" as const;
 
 // ---------------------------------------------------------------- what is in each menu
 
@@ -51,36 +34,8 @@ function cover(url: string | null, name: string): string {
     : `<div class="art art-sm art-fallback">${esc(name.slice(0, 1).toUpperCase())}</div>`;
 }
 
-interface TrackPlace {
-  /** the row is in this playlist's page */
-  playlistId?: number;
-  /** the row is this entry of the queue (QueueItem.index) */
-  queueIndex?: number;
-  /** that entry is the one that plays */
-  current?: boolean;
-}
-
 function trackMenu(track: Track, place: TrackPlace = {}): Menu {
-  const id = track.id;
-  const entries: MenuEntry[] = [];
-  if (place.queueIndex !== undefined && !place.current) {
-    entries.push({ label: "Play", icon: "play", action: "jump-queue", data: { index: place.queueIndex, track: id } });
-  }
-  entries.push(
-    { label: "Play next", icon: "queue", action: "queue-next", data: { id } },
-    { label: "Add to queue", icon: "queueAdd", action: "queue-add", data: { id } },
-    SEPARATOR,
-    { label: "Add to playlist", icon: "plus", action: "add-to-playlist", data: { id }, playlists: true },
-  );
-  if (place.playlistId !== undefined) {
-    entries.push({ label: "Remove from this playlist", icon: "close", action: "remove-from-playlist", data: { id, playlist: place.playlistId } });
-  }
-  if (place.queueIndex !== undefined) {
-    entries.push({ label: "Remove from queue", icon: "close", action: "remove-queue", data: { index: place.queueIndex } });
-  }
-  if (track.artist) entries.push(SEPARATOR, { label: `Play ${track.artist}`, icon: "person", action: "play-artist", data: { artist: track.artist } });
-  // an external (read-only) library's tracks can be played, never deleted here
-  if (!track.readOnly) entries.push(SEPARATOR, { label: "Delete from library", icon: "trash", action: "delete-track", data: { id }, danger: true });
+  const entries = trackMenuEntries(track, place);
   return {
     head: { art: cover(coverUrl(track), track.title), title: track.title, sub: [track.artist || "Unknown artist", track.album].filter(Boolean).join(" · ") },
     entries,
@@ -208,13 +163,13 @@ function menuFor(target: Element): Menu | null {
   }
   if (target.closest('[data-action="now-playing-menu"], #playerbar .pb-left')) {
     const track = state.player?.track;
-    return track ? trackMenu(track) : null;
+    return track ? trackMenu(track, { stored: isCached(track.id) }) : null;
   }
   const queued = target.closest<HTMLElement>("#queue .queue-row[data-index]");
   if (queued) {
     const index = Number(queued.dataset.index);
     const item = state.player?.queue.find((q) => q.index === index);
-    return item ? trackMenu(item.track, { queueIndex: index, current: queued.classList.contains("current") }) : null;
+    return item ? trackMenu(item.track, { queueIndex: index, current: queued.classList.contains("current"), stored: isCached(item.track.id) }) : null;
   }
   const list = target.closest<HTMLElement>('[data-action="open-playlist"][data-id], [data-action="playlist-menu"][data-id]');
   if (list) {
@@ -234,7 +189,7 @@ function menuFor(target: Element): Menu | null {
     if (!track) return null;
     const page = row.closest<HTMLElement>("[data-playlist-id]");
     const playlist = page?.dataset.playlistId ?? row.dataset.playlist;
-    return trackMenu(track, { playlistId: playlist ? Number(playlist) : undefined });
+    return trackMenu(track, { playlistId: playlist ? Number(playlist) : undefined, stored: isCached(track.id) });
   }
   return null;
 }

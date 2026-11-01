@@ -75,7 +75,7 @@ import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "
 import { reconnectLive, startLive, wakeLive } from "./live.ts";
 import { localDb } from "./local-db.ts";
 import { installMediaSession, updateMediaSession } from "./media-session.ts";
-import { isCached, manifestPlaylist, prepareAround, requestSync, startOffline, warmTracks } from "./offline.ts";
+import { isCached, manifestPlaylist, prepareAround, removeDownload, requestSync, startOffline, warmTracks } from "./offline.ts";
 import { registerServiceWorker } from "./pwa.ts";
 import { installMobile, onTrackSwipe } from "./mobile.ts";
 import { installMenus } from "./menu.ts";
@@ -895,6 +895,7 @@ const ACTION_LABELS: Record<string, string> = {
   "sort-queue": "Sort",
   "save-playlist-sort": "Keep this order",
   "delete-track": "Delete",
+  "remove-download": "Remove download",
 };
 
 /** Actions that mean "make sound": they bless the audio element inside the user's gesture. */
@@ -1095,6 +1096,13 @@ document.addEventListener("click", (event) => {
         // the server also drops the track from every playlist and from the play history
         await Promise.all([refreshPlaylistData(), refreshRecent()]);
         toast("Track deleted", "ok");
+      });
+      break;
+
+    case "remove-download":
+      stopAnd(async () => {
+        await removeDownload(id as number);
+        toast("Removed from this device — it downloads again only if you play it", "ok");
       });
       break;
 

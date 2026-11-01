@@ -2,26 +2,33 @@
  * Offline downloads: keeps this device's copy of the account's music in step with the
  * server, and hands the audio engine local object URLs for what is stored.
  *
- * What the device keeps, most important first — "the wanted set" (planWanted): the next
- * two tracks in play order (so a track change never waits on the network), the current
- * track, what is playing (the next QUEUE_AHEAD of the queue, and the whole list when it is a
- * playlist, an album or an artist), every track in the account's playlists (the most
- * recently changed playlist first) and, only when asked for, the rest of the queue and the
- * whole library. Missing tracks never. Each track once, however many lists hold it: the
- * audio is stored by track id. Only a window of a library queue: a tap on a song in Home
- * makes a queue of the whole 1,000-row list, and fetching all of it would fill the phone with
- * music nobody chose to keep, long before the playlists' tracks came round.
- * With auto-download off only the first two tiers are fetched (a preload), but what the
- * plan would otherwise want and is already stored is kept: turning the switch off stops
- * downloading, it does not delete the downloads.
+ * The device's storage is a cache of what is about to be played, not a mirror of the account.
+ * Only songs that are in one of the account's playlists are ever downloaded — a song queued
+ * from Home or from a search that is in no playlist streams, and is never stored. Of those,
+ * "the wanted set" (planWanted) is small: the next two tracks in play order (so a track change
+ * never waits on the network), the current track and the next QUEUE_AHEAD of the queue. Not the
+ * rest of the playing playlist, not every playlist: one playlist holds more than 1,000 songs,
+ * several gigabytes that a phone cannot spare. Missing tracks never. Each track once, however
+ * many lists hold it: the audio is stored by track id.
+ *
+ * What is kept follows from use (tidyStored). A stored track stays while it is wanted, or while
+ * it is in a playlist and was used within the last KEEP_FOR_MS (14 days; used is the later of
+ * the day it was saved and the day a play of it last started on this device — AudioMeta
+ * `lastPlayedAt`). A playlist song not used for 14 days is deleted; it is downloaded again when
+ * it comes round in a queue. A stored song in no playlist at all is deleted after 72 hours
+ * (a playlist edit may be undone). Under storage pressure the least recently used song that is
+ * not wanted goes first. The song playing now is never deleted, and with an incomplete picture
+ * (no manifest or player state yet) nothing is.
+ * "Remove download" (removeDownload) deletes a song for good until the next time a play of it
+ * starts on this device: the removed ids are remembered here (device-wide, like the audio).
+ * With auto-download off nothing is downloaded, not even the next song; what is stored still
+ * plays, and expires by the same rules.
  *
  *  - Audio lives in IndexedDB (local-db.ts) as Blobs, shared by every account on the
  *    device. The stored set is mirrored in memory, so isCached() and objectUrlFor() answer
  *    synchronously — the audio engine swaps `src` in the same task (iOS background play).
  *  - One download at a time, in priority order, only while the server is reachable and
  *    the user has not paused it. A download that stops being wanted is abandoned at once.
- *  - A stored track that stops being wanted is kept for 72 hours (a playlist edit may be
- *    undone, a queue refilled) and then deleted — earlier when the space is needed.
  *  - The manifest (GET /api/sync/manifest) is kept as a per-account snapshot, so the plan
  *    holds and playlists open with the server out of reach.
  *  - Covers of stored tracks go to Cache Storage (`mousa-covers-v1`), where the service
@@ -31,14 +38,13 @@
 import { api, authHeaders, coverUrl, fetchWithTimeout, isNetworkError } from "./api.ts";
 import type { PlayerState, SyncManifest, Track } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+import { isThisDevice } from "./device.ts";
 import { localDb, type AudioMeta } from "./local-db.ts";
 import { pickAdjacent, playOrderIndexOf, playOrderOf, upcomingTrackIds } from "./play-order.ts";
 
 export interface OfflineSettings {
   /** download in the background at all (default true) */
   autoDownload: boolean;
-  /** also download library tracks that are in no playlist (default false) */
-  wholeLibrary: boolean;
   /** temporarily stop downloading (default false) */
   paused: boolean;
 }
@@ -66,16 +72,18 @@ export interface OfflineStats {
 // ---------------------------------------------------------------- tuning
 
 const SETTINGS_KEY = "mousa.offline.settings";
+/** Ids the user removed from this device, until a play of them starts again (device-wide). */
+const REMOVED_KEY = "mousa.offline.removed";
+/** The newest this many removed ids are remembered; a longer list would only grow storage. */
+const REMOVED_CAP = 2000;
+/** Playback that starts within this of the top of a track is a new play, not a resume. */
+const NEW_PLAY_MAX_POSITION_MS = 5_000;
 /** Shared with the service worker (web/public/sw.js), which serves covers from it. */
 const COVERS_CACHE = "mousa-covers-v1";
 const MANIFEST_SNAPSHOT = "manifest";
 /** Tracks after the current one that get an object URL and download first. */
 const UPCOMING = 2;
-/**
- * How much of the queue (in play order, after the current item) is wanted for being in the
- * queue. The rest is wanted only for being in a playlist, or with the whole library — unless
- * the queue is a list that plays whole (playingList).
- */
+/** How much of the queue (in play order, after the current item) is wanted: the rest streams. */
 export const QUEUE_AHEAD = 25;
 /** How far ahead prepareAround looks for stored tracks when the next ones are not stored. */
 const LOOKAHEAD = 200;
@@ -108,8 +116,10 @@ const GIVE_UP_MS = 30 * 60_000;
 const AUTH_HOLD_MS = 60_000;
 /** An object URL that left the window lives this long more: an <audio> element may hold it. */
 const REVOKE_DELAY_MS = 60_000;
-/** A stored track nobody wants any more is deleted after this long (or when space is needed). */
+/** A stored track that is in no playlist is deleted after this long (or when space is needed). */
 const UNWANTED_GRACE_MS = 72 * 60 * 60_000;
+/** A stored playlist track not used (saved or started playing) for this long is deleted. */
+export const KEEP_FOR_MS = 14 * 24 * 60 * 60_000;
 /** Never fill more than this share of the browser's quota. */
 const QUOTA_SHARE = 0.9;
 /** Size to plan room for when the server did not say. */
@@ -118,7 +128,7 @@ const FALLBACK_SIZE = 10 * 1024 * 1024;
 const PROGRESS_INTERVAL_MS = 250;
 const COVER_TIMEOUT_MS = 20_000;
 
-const DEFAULT_SETTINGS: OfflineSettings = { autoDownload: true, wholeLibrary: false, paused: false };
+const DEFAULT_SETTINGS: OfflineSettings = { autoDownload: true, paused: false };
 
 /** For files the server could not type: Safari will not play an untyped object URL. */
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -137,21 +147,22 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 // ---------------------------------------------------------------- planning (pure)
 
 export interface WantedPlan {
-  /** Track ids the device should fetch, most important first. No duplicates, never a missing track. */
-  ids: number[];
   /**
-   * Priority tier of each id, parallel to `ids`: 1 next up, 2 current, 3 what is playing (the
-   * queue ahead, and the whole list it came from — see playingList), 4 playlists, 5 the rest
-   * of the queue and the library (only with `wholeLibrary`).
+   * Track ids the device should fetch, most important first. No duplicates, never a missing
+   * track, never one outside the playlists. Empty with auto-download off.
    */
+  ids: number[];
+  /** Priority tier of each id, parallel to `ids`: 1 next up, 2 current, 3 the queue ahead. */
   tiers: number[];
   /** What is known about each wanted track (size, type, title, cover). */
   tracks: Map<number, Track>;
   /**
-   * Stored tracks that stay on the device: every id in `ids`, and — with auto-download off —
-   * what the plan would fetch with it on. A stored track outside it is on its way out.
+   * Stored tracks that are wanted: what `ids` would be with auto-download on. They are never
+   * deleted for being unused, so with auto-download off what is stored stays.
    */
   keep: Set<number>;
+  /** Every track id in any of the account's playlists: the ones worth storing at all. */
+  inPlaylist: Set<number>;
 }
 
 /**
@@ -181,35 +192,23 @@ function itemsAfterCurrent(state: PlayerState): number {
 }
 
 /**
- * The list that plays, when it is one to keep whole — a playlist, an album, an artist: all of
- * the queue still ahead (`ahead`, in play order) and, for a playlist, every song in it as the
- * manifest has it now — the ones already played, and the ones an import placed since it
- * started. Not what an album or artist queue already played: autoplay appends random picks
- * to the same queue. Nothing for the library (a tap in Home queues all of it) or a queue with
- * no list behind it: those keep to QUEUE_AHEAD.
- */
-function playingList(player: PlayerState, ahead: number[], manifest: SyncManifest | null): number[] {
-  const context = player.context;
-  if (!context || context === "library") return [];
-  const playlistId = /^playlist:(\d+)$/.exec(context)?.[1];
-  const playlist = playlistId ? manifest?.playlists.find((candidate) => candidate.id === Number(playlistId)) : undefined;
-  return playlist ? [...ahead, ...playlist.trackIds] : ahead;
-}
-
-/**
- * The wanted set for one moment: what is about to play, what plays now, the next
- * QUEUE_AHEAD of the queue and the rest of the list it plays (playingList), the playlists
- * (most recently changed first, each in its own order) and, with `wholeLibrary`, the rest of
- * the queue and of the library. A track in several of these is wanted once, at the first.
- * Without `autoDownload` only the first two tiers are fetched, and the rest is only kept
- * (`keep`). Pure: no storage, no network — the sync manager decides what of it to fetch or keep.
+ * The wanted set for one moment: of the tracks that are in a playlist (and not missing, and
+ * not removed by the user on this device), the next UPCOMING in play order, the current track
+ * and the next QUEUE_AHEAD of the queue. A track in several of these is wanted once, at the
+ * first. Without `autoDownload` nothing is fetched (`ids` is empty) and `keep` still says what
+ * would be. With no manifest nothing is known to be in a playlist, so nothing is wanted.
+ * `removed` are ids the user removed from the device: not wanted until a play of them starts
+ * again (the caller drops them from the set then). Pure: no storage, no network — the sync
+ * manager decides what of it to fetch or keep.
  */
 export function planWanted(input: {
   player: PlayerState | null;
   manifest: SyncManifest | null;
-  settings: Pick<OfflineSettings, "autoDownload" | "wholeLibrary">;
+  settings: Pick<OfflineSettings, "autoDownload">;
+  removed?: ReadonlySet<number>;
 }): WantedPlan {
   const { player, manifest, settings } = input;
+  const removed = input.removed ?? new Set<number>();
   // the player's copy of a track is the freshest; the manifest knows the rest
   const known = new Map<number, Track>();
   for (const track of manifest?.tracks ?? []) known.set(track.id, track);
@@ -218,71 +217,73 @@ export function planWanted(input: {
     if (player.track) known.set(player.track.id, player.track);
   }
 
-  const plan: WantedPlan = { ids: [], tiers: [], tracks: new Map(), keep: new Set() };
+  const plan: WantedPlan = { ids: [], tiers: [], tracks: new Map(), keep: new Set(), inPlaylist: new Set() };
+  for (const playlist of manifest?.playlists ?? []) for (const id of playlist.trackIds) plan.inPlaylist.add(id);
   const add = (id: number, tier: number): void => {
-    if (plan.keep.has(id)) return;
+    if (plan.keep.has(id) || !plan.inPlaylist.has(id) || removed.has(id)) return;
     const track = known.get(id);
     if (!track || track.missing) return;
     plan.keep.add(id);
-    // auto-download off: the preload is fetched, the rest only kept if it is already here
-    if (!settings.autoDownload && tier > 2) return;
+    if (!settings.autoDownload) return;
     plan.tracks.set(id, track);
     plan.ids.push(id);
     plan.tiers.push(tier);
   };
 
-  const queue = player ? queueIdsInPlayOrder(player) : [];
   if (player) {
     for (const id of upcomingTrackIds(player, UPCOMING)) add(id, 1);
     if (player.track) add(player.track.id, 2);
-  }
-  // what plays from here on: round the end only with repeat all — with repeat off, the items
-  // before the current one already played and are not coming back on their own
-  const ahead = player && player.repeat !== "all" ? queue.slice(0, itemsAfterCurrent(player)) : queue;
-  for (const id of ahead.slice(0, QUEUE_AHEAD)) add(id, 3);
-  // the list that plays comes whole, before the other playlists: its songs not on the device
-  // yet are the next to be missed
-  for (const id of player ? playingList(player, ahead, manifest) : []) add(id, 3);
-  if (manifest) {
-    const playlists = [...manifest.playlists].sort((a, b) => b.updatedAt - a.updatedAt);
-    for (const playlist of playlists) for (const id of playlist.trackIds) add(id, 4);
-  }
-  if (settings.wholeLibrary) {
-    for (const id of queue.slice(QUEUE_AHEAD)) add(id, 5);
-    for (const id of manifest?.libraryTrackIds ?? []) add(id, 5);
+    // what plays from here on: round the end only with repeat all — with repeat off, the items
+    // before the current one already played and are not coming back on their own
+    const queue = queueIdsInPlayOrder(player);
+    const ahead = player.repeat !== "all" ? queue.slice(0, itemsAfterCurrent(player)) : queue;
+    for (const id of ahead.slice(0, QUEUE_AHEAD)) add(id, 3);
   }
   return plan;
 }
 
 /** What markUnwanted does to the stored tracks (pure: see tidyStored). */
 export interface StoredTidy {
-  /** stored tracks that just left the plan: stamp them unwanted now */
+  /** stored tracks in no playlist: start the grace period now */
   stamp: number[];
-  /** stamped tracks that are back in the plan: clear the stamp */
+  /** stamped tracks that are wanted or back in a playlist and in use: clear the stamp */
   clear: number[];
-  /** unwanted for longer than the grace period: delete */
+  /** to delete: in no playlist past the grace period, or in a playlist but unused for KEEP_FOR_MS */
   expire: number[];
 }
 
+/** When a stored track was last used: saved, or a play of it started on this device. */
+export function usedAt(meta: Pick<AudioMeta, "savedAt" | "lastPlayedAt">): number {
+  return Math.max(meta.savedAt, meta.lastPlayedAt ?? 0);
+}
+
 /**
- * Which stored tracks to stamp unwanted, un-stamp, or delete. Only the plan's `keep` set
- * protects a track (not what it fetches): with auto-download off the playlists' tracks
- * already here stay. `complete` false (the plan does not know the queue or the playlists
- * yet) stamps nothing, so a half-known plan never starts the clock on the downloads; the
- * track playing now is never deleted.
+ * Which stored tracks to stamp, un-stamp, or delete. A wanted track (`keep`) stays. A track in
+ * a playlist stays while it was used within `keepForMs` — the 14 days are its grace, so it
+ * needs no stamp — and is deleted after. A track in no playlist is stamped, and deleted once
+ * the stamp is `graceMs` old. `complete` false (the plan does not know the queue or the
+ * playlists yet) stamps and deletes nothing, so a half-known plan never starts a clock or
+ * costs a download; the track playing now is never deleted.
  */
 export function tidyStored(
-  metas: Iterable<Pick<AudioMeta, "id" | "unwantedSince">>,
-  keep: ReadonlySet<number>,
-  options: { complete: boolean; now: number; current: number | null; graceMs: number },
+  metas: Iterable<Pick<AudioMeta, "id" | "unwantedSince" | "savedAt" | "lastPlayedAt">>,
+  plan: { keep: ReadonlySet<number>; inPlaylist: ReadonlySet<number> },
+  options: { complete: boolean; now: number; current: number | null; graceMs: number; keepForMs: number },
 ): StoredTidy {
   const tidy: StoredTidy = { stamp: [], clear: [], expire: [] };
   for (const meta of metas) {
-    if (keep.has(meta.id)) {
-      if (meta.unwantedSince !== null) tidy.clear.push(meta.id);
+    const stamped = meta.unwantedSince !== null;
+    if (plan.keep.has(meta.id)) {
+      if (stamped) tidy.clear.push(meta.id);
+    } else if (plan.inPlaylist.has(meta.id)) {
+      if (options.now - usedAt(meta) < options.keepForMs) {
+        if (stamped) tidy.clear.push(meta.id);
+      } else if (options.complete && meta.id !== options.current) {
+        tidy.expire.push(meta.id);
+      }
     } else if (options.complete) {
-      if (meta.unwantedSince === null) tidy.stamp.push(meta.id);
-      else if (options.now - meta.unwantedSince >= options.graceMs && meta.id !== options.current) tidy.expire.push(meta.id);
+      if (!stamped) tidy.stamp.push(meta.id);
+      else if (options.now - (meta.unwantedSince as number) >= options.graceMs && meta.id !== options.current) tidy.expire.push(meta.id);
     }
   }
   return tidy;
@@ -340,6 +341,12 @@ let revision = 0;
 
 let settings: OfflineSettings | null = null;
 
+/** Ids the user removed from this device (oldest first), loaded from REMOVED_KEY on first use. */
+let removedIds: Set<number> | null = null;
+/** The track whose play last started here, and whether this device was playing at the last frame. */
+let playStartedFor: number | null = null;
+let wasPlayingHere = false;
+
 let manifest: SyncManifest | null = null;
 let manifestTrackMap: Map<number, Track> | null = null;
 let manifestFetchedAt = 0;
@@ -364,7 +371,7 @@ function keptOpen(trackId: number): boolean {
 let planSignature = "";
 
 function emptyPlan(): WantedPlan {
-  return { ids: [], tiers: [], tracks: new Map(), keep: new Set() };
+  return { ids: [], tiers: [], tracks: new Map(), keep: new Set(), inPlaylist: new Set() };
 }
 
 let plan: WantedPlan = emptyPlan();
@@ -493,7 +500,7 @@ function readSettings(): OfflineSettings {
       const saved = JSON.parse(raw) as Partial<OfflineSettings> | null;
       const pick = (key: keyof OfflineSettings): boolean =>
         typeof saved?.[key] === "boolean" ? (saved[key] as boolean) : DEFAULT_SETTINGS[key];
-      return { autoDownload: pick("autoDownload"), wholeLibrary: pick("wholeLibrary"), paused: pick("paused") };
+      return { autoDownload: pick("autoDownload"), paused: pick("paused") };
     }
   } catch {
     /* storage blocked, or not ours to read: the defaults */
@@ -509,7 +516,7 @@ export function offlineSettings(): OfflineSettings {
 export function setOfflineSettings(patch: Partial<OfflineSettings>): void {
   const before = offlineSettings();
   const next = { ...before };
-  for (const key of ["autoDownload", "wholeLibrary", "paused"] as const) {
+  for (const key of ["autoDownload", "paused"] as const) {
     if (typeof patch[key] === "boolean") next[key] = patch[key] as boolean;
   }
   settings = next;
@@ -521,6 +528,67 @@ export function setOfflineSettings(patch: Partial<OfflineSettings>): void {
   if (next.paused && !before.paused) abortDownload("paused");
   replan();
   requestSync("settings");
+}
+
+// ---------------------------------------------------------------- removed by the user
+
+function removed(): Set<number> {
+  if (removedIds) return removedIds;
+  removedIds = new Set();
+  try {
+    const raw = localStorage.getItem(REMOVED_KEY);
+    const saved = raw ? (JSON.parse(raw) as unknown) : null;
+    if (Array.isArray(saved)) for (const id of saved.slice(-REMOVED_CAP)) if (Number.isInteger(id)) removedIds.add(id as number);
+  } catch {
+    /* storage blocked, or not ours to read: nothing removed */
+  }
+  return removedIds;
+}
+
+function saveRemoved(): void {
+  const ids = removed();
+  // the oldest go first, so a set kept for years does not grow without bound
+  while (ids.size > REMOVED_CAP) ids.delete(ids.values().next().value as number);
+  try {
+    localStorage.setItem(REMOVED_KEY, JSON.stringify([...ids]));
+  } catch {
+    /* kept for this run only */
+  }
+}
+
+/** Remember that the user removed these from the device: they are not downloaded again until played. */
+function markRemoved(trackIds: Iterable<number>): void {
+  const ids = removed();
+  for (const id of trackIds) {
+    ids.delete(id); // re-added last: the newest stay when the cap trims
+    ids.add(id);
+  }
+  saveRemoved();
+}
+
+/**
+ * A play of the current track just started on this device (the track changed, or playback
+ * began again from the top): it is used now, and a removal of it is over. Called on every
+ * player frame; it acts once per play. Returns whether the removed set changed.
+ */
+function noteNewPlay(state: PlayerState | null): boolean {
+  const playingHere = !!state?.track && state.isPlaying && isThisDevice(state.activeDevice);
+  const was = wasPlayingHere;
+  wasPlayingHere = playingHere;
+  if (!playingHere || !state?.track) return false;
+  const id = state.track.id;
+  // a resume after a pause is the same play; a restart from the top is a new one
+  if (id === playStartedFor && (was || state.positionMs > NEW_PLAY_MAX_POSITION_MS)) return false;
+  playStartedFor = id;
+  const meta = stored.get(id);
+  if (meta) {
+    const next = { ...meta, lastPlayedAt: Date.now() };
+    stored.set(id, next);
+    void localDb.putAudioMeta(next).catch(() => undefined);
+  }
+  if (!removed().delete(id)) return false;
+  saveRemoved();
+  return true;
 }
 
 // ---------------------------------------------------------------- lifecycle
@@ -666,7 +734,7 @@ async function sync(): Promise<void> {
   if (due && isReachable()) {
     manifestFetchedAt = Date.now();
     try {
-      const fresh = await api.syncManifest(offlineSettings().wholeLibrary);
+      const fresh = await api.syncManifest();
       if (epoch !== accountEpoch) return;
       if (isManifest(fresh)) {
         setManifest(fresh);
@@ -686,7 +754,7 @@ async function sync(): Promise<void> {
  * wanted (or that blocks a more urgent one), mark what nobody wants, and get going.
  */
 function replan(): void {
-  plan = accountId ? planWanted({ player, manifest, settings: offlineSettings() }) : emptyPlan();
+  plan = accountId ? planWanted({ player, manifest, settings: offlineSettings(), removed: removed() }) : emptyPlan();
   wantedSet = new Set(plan.ids);
   storageFull = false; // a new plan tries again: space may have been freed meanwhile
   // the rest of a cut-short download is only worth holding on to while the track is wanted
@@ -721,19 +789,19 @@ function needsDownload(id: number): boolean {
 // ---------------------------------------------------------------- eviction
 
 /**
- * Stamp stored tracks that left the plan's keep set (and clear the stamp of those back in
- * it); delete the ones unwanted for longer than the grace period. Only with the full
- * picture: no manifest yet (fresh account, offline) or no player state would make every
- * playlist track look unwanted.
+ * Apply tidyStored to the stored tracks: stamp the ones in no playlist, clear the stamp of
+ * those wanted or in use again, delete the expired. Only with the full picture: no manifest
+ * yet (fresh account, offline) or no player state would make every playlist track look unused.
  */
 function markUnwanted(): void {
   if (!accountId || !storedLoaded) return;
   const now = Date.now();
-  const { stamp, clear, expire } = tidyStored(stored.values(), plan.keep, {
+  const { stamp, clear, expire } = tidyStored(stored.values(), plan, {
     complete: playerKnown && manifest !== null,
     now,
     current: currentTrackId(),
     graceMs: UNWANTED_GRACE_MS,
+    keepForMs: KEEP_FOR_MS,
   });
   for (const id of clear) stored.set(id, { ...(stored.get(id) as AudioMeta), unwantedSince: null });
   for (const id of stamp) stored.set(id, { ...(stored.get(id) as AudioMeta), unwantedSince: now });
@@ -761,12 +829,17 @@ async function deleteStored(id: number): Promise<void> {
   void refreshEstimate();
 }
 
-/** Free at least `bytes` by deleting unwanted tracks, the longest-unwanted first. Returns what was freed. */
+/**
+ * Free at least `bytes` by deleting tracks that are not wanted, the least recently used first
+ * (the one playing now never). Returns what was freed. Only with the full picture: without a
+ * manifest or player state nothing is known to be unwanted.
+ */
 async function evictUnwanted(bytes: number): Promise<number> {
+  if (!playerKnown || manifest === null) return 0;
   const current = currentTrackId();
   const victims = [...stored.values()]
-    .filter((meta) => meta.unwantedSince !== null && meta.id !== current && !plan.keep.has(meta.id))
-    .sort((a, b) => (a.unwantedSince ?? 0) - (b.unwantedSince ?? 0));
+    .filter((meta) => meta.id !== current && !plan.keep.has(meta.id))
+    .sort((a, b) => usedAt(a) - usedAt(b));
   let freed = 0;
   for (const victim of victims) {
     if (freed >= bytes) break;
@@ -794,8 +867,8 @@ async function refreshEstimate(): Promise<{ quota: number; usage: number } | nul
 }
 
 /**
- * Is there room for `bytes` more within QUOTA_SHARE of the quota? Unwanted tracks make
- * room if needed. Without an estimate the answer is yes, and a QuotaExceededError from
+ * Is there room for `bytes` more within QUOTA_SHARE of the quota? Tracks that are not
+ * wanted make room if needed. Without an estimate the answer is yes, and a QuotaExceededError from
  * the write says otherwise.
  */
 async function makeRoom(bytes: number): Promise<boolean> {
@@ -951,6 +1024,7 @@ function dropObjectUrl(trackId: number, now: boolean): void {
 export function prepareAround(state: PlayerState | null): void {
   player = state;
   playerKnown = true;
+  const removalEnded = noteNewPlay(state);
   const next = new Set<number>();
   if (state?.track) next.add(state.track.id);
   if (state) {
@@ -982,7 +1056,7 @@ export function prepareAround(state: PlayerState | null): void {
   const signature = state
     ? `${state.track?.id ?? ""}|${state.queueIndex}|${state.repeat}|${state.shuffle}|${state.context ?? ""}|${queueIdsInPlayOrder(state).join(",")}`
     : "";
-  if (signature === planSignature) return;
+  if (signature === planSignature && !removalEnded) return;
   planSignature = signature;
   replan();
 }
@@ -1239,13 +1313,16 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
     chunks = [];
 
     const previous = stored.get(track.id);
+    const savedAt = Date.now();
     const meta: AudioMeta = {
       id: track.id,
       version,
       size: blob.size,
       mime,
-      savedAt: Date.now(),
+      savedAt,
       unwantedSince: null,
+      // a song saved while it plays was used now; a new file for a known song keeps its history
+      lastPlayedAt: track.id === currentTrackId() && wasPlayingHere ? savedAt : (previous?.lastPlayedAt ?? null),
     };
     try {
       await localDb.putAudio(meta, blob);
@@ -1392,11 +1469,27 @@ export async function evictBroken(trackId: number): Promise<void> {
 }
 
 /**
- * Delete every downloaded file on this device. Settings are left alone: with auto-download
- * on, what the plan wants starts downloading again. The current track's object URL stays
- * alive until the track changes, so what plays now carries on.
+ * Delete one downloaded song from this device (the "Remove download" menu item). It is not
+ * downloaded again until a play of it starts on this device — also not for the play it is
+ * removed in the middle of. Its object URL stays alive until the track changes, so it plays on
+ * if it is the one playing.
+ */
+export async function removeDownload(trackId: number): Promise<void> {
+  markRemoved([trackId]);
+  if (inflight?.track.id === trackId) abortDownload("removed");
+  if (partial?.trackId === trackId) partial = null;
+  await deleteStored(trackId);
+  replan();
+}
+
+/**
+ * Delete every downloaded file on this device. Settings are left alone. What was stored is
+ * remembered as removed (see removeDownload), so it does not come straight back; the rest of
+ * what the plan wants starts downloading again. The current track's object URL stays alive
+ * until the track changes, so what plays now carries on.
  */
 export async function removeAllDownloads(): Promise<void> {
+  markRemoved(inflight ? [...stored.keys(), inflight.track.id] : stored.keys());
   storeEpoch++;
   abortDownload("removed");
   partial = null;

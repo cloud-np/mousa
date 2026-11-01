@@ -92,7 +92,7 @@ export function renderOfflinePanel(): void {
   confirmingRemove = false;
   host.innerHTML = `
     <h3 class="small">${icon("offlinePin")}<span>Offline on this device</span></h3>
-    <p class="small muted">Songs saved here keep playing when the server is out of reach.</p>
+    <p class="small muted">Songs saved here keep playing when the server is out of reach. Only songs from your playlists are downloaded, as they play or come up next, and each is removed after 2 weeks without a play. To remove one now, right-click it (press and hold on a phone) and choose Remove download.</p>
     <div id="offline-stats" class="offline-stats"></div>
     <div id="offline-current" class="offline-current"></div>
     <div id="offline-controls" class="offline-controls"></div>`;
@@ -139,8 +139,10 @@ function statsHtml(stats: OfflineStats, settings: OfflineSettings): string {
       : stats.wantedCount > 0
         ? "Everything is downloaded"
         : settings.autoDownload && !stats.blockedReason
-          ? "Songs in your playlists are saved here as they are added"
-          : "";
+          ? "Playlist songs download as they play or come up next"
+          : !settings.autoDownload
+            ? "Nothing new is downloaded; songs stream. What is here stays until it expires"
+            : "";
   const blocked = blockedLabel(stats.blockedReason, settings);
   const status = [
     todo ? `<span>${esc(todo)}</span>` : "",
@@ -151,7 +153,7 @@ function statsHtml(stats: OfflineStats, settings: OfflineSettings): string {
     ${status ? `<div class="offline-status small muted">${status}</div>` : ""}
     ${
       stats.blockedReason === "storage_full"
-        ? `<p class="small muted">Remove some downloads, turn off “whole library”, or free up space on this device.</p>`
+        ? `<p class="small muted">Remove some downloads, or free up space on this device. Songs download again as they play or come up next.</p>`
         : ""
     }`;
 }
@@ -183,7 +185,7 @@ function paintCurrent(host: HTMLElement | null, current: OfflineStats["downloadi
   }
 }
 
-const SETTING_KEYS = ["autoDownload", "wholeLibrary", "paused"] as const;
+const SETTING_KEYS = ["autoDownload", "paused"] as const;
 
 function switchRow(key: keyof OfflineSettings, label: string, hint: string, on: boolean, disabled = false): string {
   return `
@@ -195,15 +197,8 @@ function switchRow(key: keyof OfflineSettings, label: string, hint: string, on: 
 
 function controlsHtml(stats: OfflineStats, settings: OfflineSettings): string {
   const switches = [
-    switchRow("autoDownload", "Download playlists automatically", "Every song in your playlists, kept up to date", settings.autoDownload),
-    switchRow(
-      "wholeLibrary",
-      "Also download the whole library",
-      "Songs that are in no playlist too — takes more space",
-      settings.wholeLibrary,
-      !settings.autoDownload,
-    ),
-    switchRow("paused", "Pause downloads", "What is already here stays and still plays", settings.paused),
+    switchRow("autoDownload", "Download songs automatically", "Songs from your playlists as they come up, kept 2 weeks after you last play them", settings.autoDownload),
+    switchRow("paused", "Pause downloads", "Stops new downloads for now; what is here stays and still plays", settings.paused),
   ].join("");
 
   // null: the browser cannot say (or keep) it, so there is nothing to offer
@@ -213,11 +208,11 @@ function controlsHtml(stats: OfflineStats, settings: OfflineSettings): string {
       : "";
 
   const count = `${stats.cachedCount} downloaded song${stats.cachedCount === 1 ? "" : "s"}`;
+  const freed = fmtBytes(stats.cachedBytes);
   const remove = confirmingRemove
     ? `<div class="offline-confirm">
          <div class="small">
-           Remove all ${count} from this device? Your music on the server stays.
-           ${settings.autoDownload && !settings.paused ? "They download again unless you pause downloads." : ""}
+           Remove all ${count} from this device and free ${freed}? Your music on the server stays. A song downloads again only when you play it again.
          </div>
          <div class="row gap">
            <button class="btn small danger" data-action="offline-remove-confirm">Remove</button>
@@ -273,13 +268,15 @@ document.addEventListener("click", (event) => {
       confirmingRemove = false;
       refreshOfflinePanel();
       break;
-    case "offline-remove-confirm":
+    case "offline-remove-confirm": {
       confirmingRemove = false;
       removing = true;
+      // taken first: once removed there is nothing left to measure
+      const freedBytes = offlineStats().cachedBytes;
       refreshOfflinePanel();
       void removeAllDownloads()
         .then(
-          () => toast("Removed every download from this device", "ok"),
+          () => toast(`Removed every download, freeing ${fmtBytes(freedBytes)}`, "ok"),
           (err) => toast(`Remove downloads: ${(err as Error).message}`, "error"),
         )
         .finally(() => {
@@ -287,6 +284,7 @@ document.addEventListener("click", (event) => {
           refreshOfflinePanel();
         });
       break;
+    }
   }
 });
 

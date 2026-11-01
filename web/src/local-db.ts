@@ -19,8 +19,13 @@ export interface AudioMeta {
   size: number;
   mime: string;
   savedAt: number;
-  /** When the track stopped being wanted (left every playlist and the queue); null while wanted. */
+  /** When the track was found to be in no playlist (the 72 h grace starts); null otherwise. */
   unwantedSince: number | null;
+  /**
+   * When a play of the track last started on this device. Rows saved before this field existed
+   * lack it (read as null); it is an extra property of the stored object, so no schema change.
+   */
+  lastPlayedAt?: number | null;
 }
 
 const DB_NAME = "mousa";

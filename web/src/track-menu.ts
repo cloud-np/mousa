@@ -1,0 +1,59 @@
+/** The song context menu's entries, kept apart from menu.ts so a test can import them without the DOM. */
+import type { Track } from "./api.ts";
+
+export interface MenuItem {
+  label: string;
+  icon: string;
+  /** the data-action main.ts runs, and its data-* attributes */
+  action: string;
+  data?: Record<string, string | number>;
+  danger?: boolean;
+  /** "Add to playlist": on wider screens the playlists open beside the menu instead */
+  playlists?: boolean;
+  /** a choice of several ("Sort by"): ticked when it is the one in use */
+  checked?: boolean;
+  /** a few words after the label, dimmed ("A–Z") */
+  hint?: string;
+}
+
+export type MenuEntry = MenuItem | "separator";
+
+export const SEPARATOR = "separator" as const;
+
+export interface TrackPlace {
+  /** the row is in this playlist's page */
+  playlistId?: number;
+  /** the row is this entry of the queue (QueueItem.index) */
+  queueIndex?: number;
+  /** that entry is the one that plays */
+  current?: boolean;
+  /** the song's audio is stored on this device, so it can be removed from it */
+  stored?: boolean;
+}
+
+/** What a song's menu offers, in order; pure so a test can check it. */
+export function trackMenuEntries(track: Track, place: TrackPlace = {}): MenuEntry[] {
+  const id = track.id;
+  const entries: MenuEntry[] = [];
+  if (place.queueIndex !== undefined && !place.current) {
+    entries.push({ label: "Play", icon: "play", action: "jump-queue", data: { index: place.queueIndex, track: id } });
+  }
+  entries.push(
+    { label: "Play next", icon: "queue", action: "queue-next", data: { id } },
+    { label: "Add to queue", icon: "queueAdd", action: "queue-add", data: { id } },
+    SEPARATOR,
+    { label: "Add to playlist", icon: "plus", action: "add-to-playlist", data: { id }, playlists: true },
+  );
+  if (place.playlistId !== undefined) {
+    entries.push({ label: "Remove from this playlist", icon: "close", action: "remove-from-playlist", data: { id, playlist: place.playlistId } });
+  }
+  if (place.queueIndex !== undefined) {
+    entries.push({ label: "Remove from queue", icon: "close", action: "remove-queue", data: { index: place.queueIndex } });
+  }
+  if (track.artist) entries.push(SEPARATOR, { label: `Play ${track.artist}`, icon: "person", action: "play-artist", data: { artist: track.artist } });
+  // frees space on this device only: the song stays in the library (and downloads again if played)
+  if (place.stored) entries.push(SEPARATOR, { label: "Remove download", icon: "cloudOff", action: "remove-download", data: { id } });
+  // an external (read-only) library's tracks can be played, never deleted here
+  if (!track.readOnly) entries.push(SEPARATOR, { label: "Delete from library", icon: "trash", action: "delete-track", data: { id }, danger: true });
+  return entries;
+}
