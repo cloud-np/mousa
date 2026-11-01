@@ -14,15 +14,14 @@
  * email counts as allowed (auth.ts authorizeEmail). Passwords are never logged.
  */
 import { parseSeedUsers, SEED_USERS, type SeedAccount } from "./config.ts";
-import { createPasswordAccount, ensureAuthTables } from "./auth.ts";
+import { createPasswordAccount, ensureAuthTables, MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH } from "./auth.ts";
 import { db } from "./db.ts";
 import { log } from "./util.ts";
 
 export { parseSeedUsers, type SeedAccount };
 
-/** Password length limits for seeded accounts: @cloud-np/auth's (8..128). */
-export const MIN_PASSWORD_LENGTH = 8;
-export const MAX_PASSWORD_LENGTH = 128;
+/** Password length limits for seeded accounts: the same as sign-in's (auth.ts). */
+export { MAX_PASSWORD_LENGTH, MIN_PASSWORD_LENGTH };
 
 export class SeedError extends Error {}
 
@@ -39,7 +38,7 @@ export function defaultName(email: string): string {
 
 /**
  * Create the account if it does not exist. Returns "exists" — without touching it — when
- * it does. Throws SeedError for an unusable email or a password outside 8..128 characters.
+ * it does. Throws SeedError for an unusable email or a password outside 4..128 characters.
  */
 export async function ensureAccount(account: SeedAccount): Promise<"created" | "exists"> {
   const email = account.email.trim();

@@ -228,7 +228,7 @@ function authErrorOf(res: { error?: { message?: string; code?: string } | null }
   const code = res.error?.code ?? "";
   const message = res.error?.message ?? fallback;
   if (code === "PASSWORD_TOO_SHORT" || /password too short/i.test(message)) {
-    return "Password must be at least 8 characters.";
+    return "Password must be at least 4 characters.";
   }
   if (/already exists/i.test(message)) {
     return "That email is already registered — sign in instead.";

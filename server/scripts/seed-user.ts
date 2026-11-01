@@ -9,7 +9,7 @@
  * verified, server-side, with Better Auth's own password hashing; the email needs no
  * MOUSA_ALLOWED_EMAILS entry (running this command is the authorization) and counts as allowed
  * from then on. An account that already exists is left unchanged (its password is not reset).
- * The password must be 8 to 128 characters. The name defaults to the part of the email
+ * The password must be 4 to 128 characters. The name defaults to the part of the email
  * before the @.
  *
  * It works on the database the server is configured to use (MOUSA_DATA_DIR), so run it with

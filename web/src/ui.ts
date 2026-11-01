@@ -1565,7 +1565,7 @@ export function renderSignInPage(mode: "signin" | "signup" = "signin", needsToke
       <form class="form-col" id="gate-form" onsubmit="return false" novalidate>
         ${signingUp ? `<input id="account-name" type="text" placeholder="Your name" autocomplete="name" />` : ""}
         <input id="account-email" type="email" placeholder="you@example.com" autocomplete="${signingUp ? "email" : "username"}" autocapitalize="off" spellcheck="false" />
-        <input id="account-password" type="password" placeholder="${signingUp ? "Password (at least 8 characters)" : "Password"}" autocomplete="${signingUp ? "new-password" : "current-password"}" />
+        <input id="account-password" type="password" placeholder="${signingUp ? "Password (at least 4 characters)" : "Password"}" autocomplete="${signingUp ? "new-password" : "current-password"}" />
         <button class="btn ${config.googleEnabled ? "" : "primary "}block" data-action="${signingUp ? "sign-up-email" : "sign-in-email"}">${signingUp ? "Create account" : "Sign in"}</button>
       </form>
       <div class="modal-switch small muted">
@@ -1665,7 +1665,7 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
             ? `<div class="form-col">
                  <input id="account-name" type="text" placeholder="Your name" autocomplete="name" />
                  <input id="account-email" type="email" placeholder="you@example.com" autocomplete="email" />
-                 <input id="account-password" type="password" placeholder="Password (at least 8 characters)" autocomplete="new-password" />
+                 <input id="account-password" type="password" placeholder="Password (at least 4 characters)" autocomplete="new-password" />
                  <button class="btn primary block" data-action="sign-up-email">Create account</button>
                </div>
                <div class="modal-switch small muted">

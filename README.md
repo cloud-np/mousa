@@ -458,7 +458,7 @@ account, named after the part of the email before the `@`, created on the server
 Auth (its admin `createUser`, so the password is hashed by Better Auth itself). Entries are
 comma-separated and each is split on its **first** `:`, so a password may contain `:` (but not
 `,`). An account that already exists is **left alone**: its password is never reset, so
-someone who changed theirs keeps it. Passwords need 8 to 128 characters; another length is
+someone who changed theirs keeps it. Passwords need 4 to 128 characters; another length is
 skipped with a log line. The log names the seeded emails, never a password. Keep the real
 values in the gitignored `.env` files only.
 

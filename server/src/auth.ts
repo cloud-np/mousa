@@ -495,6 +495,13 @@ export function clientAddress(headers: Headers, peer?: string | null): string | 
 /** The anonymous plugin's endpoint (POST /api/auth/sign-in/anonymous), as hooks see it. */
 const ANONYMOUS_SIGN_IN_PATH = "/sign-in/anonymous";
 
+/**
+ * Password length limits. @cloud-np/auth sets 8..128; the group wants short passwords too
+ * (trusted friends over the tailnet), so mousaAuthPlugin lowers the minimum.
+ */
+export const MIN_PASSWORD_LENGTH = 4;
+export const MAX_PASSWORD_LENGTH = 128;
+
 /** Better Auth settings mousa needs that createCloudAuth() has no option for. */
 const MOUSA_ADVANCED = {
   // X-Forwarded-Host/Proto from a proxy in front (tailscale serve) decide the base URL,
@@ -516,7 +523,8 @@ const MOUSA_ADVANCED = {
  *  - init(): the `advanced` settings above. Better Auth merges plugin options into its own,
  *    but derives the cookie names/flags, the origin-check switch and the rate limiter before
  *    plugins run, so those are recomputed onto the context here too. MOUSA_AUTH_RATE_LIMIT=0
- *    (test suites only; ignored in production) switches the rate limiter off.
+ *    (test suites only; ignored in production) switches the rate limiter off. It also sets
+ *    the password length limits above, which Better Auth's routes read off the context.
  *  - a before-hook that refuses guest sign-in while sign-in is required.
  */
 const mousaAuthPlugin = {
@@ -526,9 +534,11 @@ const mousaAuthPlugin = {
       ...context.options,
       advanced: { ...context.options.advanced, ...MOUSA_ADVANCED },
     };
+    const lengths = { minPasswordLength: MIN_PASSWORD_LENGTH, maxPasswordLength: MAX_PASSWORD_LENGTH };
     return {
-      options: { advanced: options.advanced },
+      options: { advanced: options.advanced, emailAndPassword: { ...context.options.emailAndPassword!, ...lengths } },
       context: {
+        password: { ...context.password, config: { ...context.password.config, ...lengths } },
         authCookies: getCookies(options),
         createAuthCookie: createCookieGetter(options),
         skipOriginCheck: false,

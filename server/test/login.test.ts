@@ -444,7 +444,7 @@ async function scenario(which: "default" | "token"): Promise<void> {
     test("boot seeding creates missing accounts once, verified and real, and never logs a password", async () => {
       const passwordA = "colon:inside:pass-1";
       const passwordB = "plain-password-2";
-      const raw = `seed-a-${which}@example.com:${passwordA},seed-b-${which}@example.com:${passwordB},short-${which}@example.com:short,garbage`;
+      const raw = `seed-a-${which}@example.com:${passwordA},seed-b-${which}@example.com:${passwordB},short-${which}@example.com:abc,garbage`;
       const lines: string[] = [];
       const original = console.log;
       console.log = (...args: unknown[]) => lines.push(args.map(String).join(" "));
@@ -458,7 +458,7 @@ async function scenario(which: "default" | "token"): Promise<void> {
       expect(first.failed).toBe(2); // the short password and the entry with no ':'
       const logged = lines.join("\n");
       expect(logged).toContain("seeded 2 account(s)");
-      for (const secret of [passwordA, passwordB, "example.com:short", "garbage"]) {
+      for (const secret of [passwordA, passwordB, "example.com:abc", "garbage"]) {
         expect({ secret, logged: logged.includes(secret) }).toEqual({ secret, logged: false });
       }
       expect(db.query("SELECT COUNT(*) AS n FROM user WHERE email = ?").get(`short-${which}@example.com`)).toEqual({ n: 0 });
@@ -501,9 +501,9 @@ async function scenario(which: "default" | "token"): Promise<void> {
       };
       const email = `cli-${which}@example.com`;
 
-      const short = run(email, "1234567");
+      const short = run(email, "123");
       expect(short.code).toBe(1);
-      expect(short.out).toContain("at least 8 characters");
+      expect(short.out).toContain("at least 4 characters");
       expect(db.query("SELECT COUNT(*) AS n FROM user WHERE email = ?").get(email)).toEqual({ n: 0 });
 
       const created = run(email, "cli-pass:word-1", "Cli", "Person");

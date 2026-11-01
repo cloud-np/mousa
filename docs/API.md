@@ -781,7 +781,7 @@ With `MOUSA_TOKEN` set, the token is the gate and accounts say who you are:
   server token still signs in (or, in guest mode, starts its own guest session and can
   sign in to link it).
 
-Both sign-in methods are available: `emailAndPassword` (classic password login, 8–128
+Both sign-in methods are available: `emailAndPassword` (classic password login, 4–128
 characters, verified email required — seeded accounts are verified) and
 `socialProviders.google` only when `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET` are set, for
 allowlisted emails only. `GET /api/me` reports
