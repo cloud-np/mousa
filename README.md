@@ -39,7 +39,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | Recently played | Per-account play history, newest first, shown on Home. Replaying a track moves it to the front instead of adding a duplicate. |
 | Discover | A Spotify-style page of shelves that scroll sideways: *Jump back in*, *Your top artists*, *Your playlists*, *Forgotten favourites* and a daily *Rediscover* from your own library (works offline), plus *Because you listened to …* radios, YouTube Music's home feed, new releases, charts and moods & genres. YouTube picks download (or download and play) with one tap; an album or playlist downloads whole, into a new playlist if you like. If YouTube Music is unreachable its shelves just stay away. |
 | Lidarr library | Lidarr's root folder is scanned **read-only** alongside mousa's own downloads; a Lidarr webhook triggers a rescan after every import, upgrade or rename. |
-| Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. |
+| Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. Each account sees only the songs it added (downloaded, imported or put in a playlist) plus the Lidarr library; a song another account already has is added instantly, never downloaded twice. |
 | Theme | A Theme page (sidebar, or Your Library on a phone) changes the whole colour scheme — nine presets, dark and light, or every colour by hand (pick a background, a text colour and an accent and the shades between follow) — and adds background images, faded into the colours (strength, blur, and a fade towards the bottom, at the edges, or even). Stored per account, so it follows you to every device; up to 12 images per account, scaled down in the browser before upload. |
 | Phone and car | Installable PWA over HTTPS with a Spotify-style phone layout: swipe across the song (mini player or the Now Playing cover) to change track, and back closes Now Playing (it is `#now-playing` in the URL), the queue or a dialog instead of leaving the app; while music plays on the phone, back at the root goes to Home and stays there rather than closing the app (which would stop the music). The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
 | Offline | Each device downloads the account's playlists (the next songs in the queue and the playlist that is playing first, each song once) in the background and plays them from its own storage — no request, no gap between tracks. With the server unreachable the app still opens and plays what is downloaded, skipping the rest. |
@@ -374,7 +374,7 @@ shell and its static files, `/api/health`, `/api/me`, better-auth's own `/api/au
 created. The layers:
 
 1. **Accounts** (required) — one email + password account per person, so playlists, queue,
-   volume and play history are per person while the music library is shared. Accounts use
+   volume, play history and the library are per person. Accounts use
    the fleet's shared Better Auth setup, [`@cloud-np/auth`](#accounts-shared-auth-closed-sign-up),
    with **sign-up closed** and an **email allowlist**: there is no *Create account*, and
    the owner creates each account with [`MOUSA_SEED_USERS` or `bun run seed:user`](#seeding-accounts).
@@ -616,8 +616,13 @@ first, then shows the sign-in page.
   [Google is configured](#google-sign-in-optional), and lets in allowlisted emails only. (A
   *Create account* form exists in the client for a server that reports `signUpEnabled: true`;
   mousa never does.)
-* The **music library itself is shared** — the audio files belong to the machine, not to an
-  account. Only playlists, queue, player state, history and play counts are per-account.
+* **Each account has its own library**: the songs it downloaded or put in a playlist. A song
+  someone else downloaded does not show up (in Songs, artists, Home, search's "downloaded"
+  marks, autoplay or offline's whole library) until you ask for it too — which is instant, as
+  the file is already on the server and is never downloaded twice. Deleting a song another
+  account also has only takes it out of yours. Songs from a scanned folder (Lidarr's) are in
+  everyone's library. Playlists, queue, player state, history and play counts are per-account
+  as well.
 
 **With `MOUSA_REQUIRE_LOGIN=0` (guest mode)** accounts get out of the way instead: the
 browser takes an **anonymous account on first load**, so playlists, queue, volume and play

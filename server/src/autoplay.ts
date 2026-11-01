@@ -12,6 +12,7 @@
  */
 import { existsSync } from "node:fs";
 import { db } from "./db.ts";
+import { inLibraryOf } from "./library.ts";
 
 export interface AutoplayRequest {
   userId: string;
@@ -28,8 +29,8 @@ export type AutoplayPicker = (request: AutoplayRequest) => number[];
 const RECENT_PLAYS = 200;
 
 /**
- * Random songs from the library, skipping what is queued and, while there is enough else,
- * what the account played lately. Only songs whose audio is on disk qualify.
+ * Random songs from the account's library, skipping what is queued and, while there is
+ * enough else, what the account played lately. Only songs whose audio is on disk qualify.
  */
 export const randomPicker: AutoplayPicker = ({ userId, count, exclude }) => {
   if (count <= 0) return [];
@@ -46,8 +47,8 @@ export const randomPicker: AutoplayPicker = ({ userId, count, exclude }) => {
   for (const avoidRecent of [true, false]) {
     // oversample so the exclusions and missing files still leave enough
     const rows = db
-      .query("SELECT id, file_path FROM tracks WHERE missing = 0 ORDER BY RANDOM() LIMIT ?")
-      .all(count * 4 + exclude.size + (avoidRecent ? recent.size : 0)) as { id: number; file_path: string }[];
+      .query(`SELECT id, file_path FROM tracks t WHERE t.missing = 0 AND ${inLibraryOf("t")} ORDER BY RANDOM() LIMIT ?`)
+      .all(userId, count * 4 + exclude.size + (avoidRecent ? recent.size : 0)) as { id: number; file_path: string }[];
     for (const { id, file_path } of rows) {
       if (picked.length >= count) return picked;
       if (taken.has(id) || exclude.has(id) || (avoidRecent && recent.has(id))) continue;

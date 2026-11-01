@@ -970,6 +970,36 @@ export function upsertTrack(input: InsertTrackInput): ExportTrack {
   return toTrack(row);
 }
 
+// ---------------------------------------------------------------- whose library
+
+/**
+ * SQL: the track `alias` is in the library of the account bound to its one `?`. A song a scan
+ * found (source 'local': Lidarr, files dropped in the music folder) is everyone's; a downloaded
+ * one belongs to the accounts in library_tracks — or, with nobody there, to everyone.
+ */
+export function inLibraryOf(alias: string): string {
+  return `(${alias}.source = 'local'
+    OR EXISTS (SELECT 1 FROM library_tracks lt WHERE lt.track_id = ${alias}.id AND lt.user_id = ?)
+    OR NOT EXISTS (SELECT 1 FROM library_tracks lt WHERE lt.track_id = ${alias}.id))`;
+}
+
+/** Put songs in an account's library: it downloaded them, imported them or added them to a playlist. */
+export function addToLibrary(userId: string | null | undefined, trackIds: number[]): void {
+  if (!userId || trackIds.length === 0) return;
+  const insert = db.query(
+    "INSERT OR IGNORE INTO library_tracks (user_id, track_id, added_at) SELECT ?, id, ? FROM tracks WHERE id = ?",
+  );
+  const now = Date.now();
+  tx(() => {
+    for (const id of trackIds) insert.run(userId, now, id);
+  });
+}
+
+/** Is this track in the account's library? */
+export function inLibrary(userId: string, trackId: number): boolean {
+  return !!db.query(`SELECT 1 AS x FROM tracks t WHERE t.id = ? AND ${inLibraryOf("t")}`).get(trackId, userId);
+}
+
 export function getTrack(id: number): ExportTrack | null {
   const row = db.query("SELECT * FROM tracks WHERE id = ?").get(id) as TrackRow | null;
   return row ? toTrack(row) : null;
@@ -1006,6 +1036,8 @@ export type TrackSort = "added" | "title" | "artist" | "album" | "plays" | "dura
 export const TRACK_SORTS: readonly TrackSort[] = ["added", "title", "artist", "album", "plays", "duration"];
 
 export interface ListTracksOptions {
+  /** Only this account's library (inLibraryOf); left out, every track. */
+  userId?: string;
   q?: string;
   sort?: TrackSort;
   order?: "asc" | "desc";
@@ -1026,6 +1058,10 @@ export function listTracks(options: ListTracksOptions = {}): { tracks: ExportTra
   // a missing file stays in playlists, but is not part of the browsable library
   const where: string[] = ["missing = 0"];
   const params: (string | number)[] = [];
+  if (options.userId !== undefined) {
+    where.push(inLibraryOf("tracks"));
+    params.push(options.userId);
+  }
   if (options.q?.trim()) {
     where.push("(title LIKE ? OR artist LIKE ? OR album LIKE ? OR album_artist LIKE ?)");
     const like = `%${options.q.trim()}%`;
@@ -1056,10 +1092,32 @@ export function listTracks(options: ListTracksOptions = {}): { tracks: ExportTra
 /**
  * Remove a track. A file in a read-only library folder is refused outright: the row is
  * all we could delete, and the next scan would only bring it back under a new id.
+ *
+ * With `userId`, from that account's library: a downloaded song other accounts have too
+ * only leaves this one's library and playlists ("removed"; the file stays), and one that is
+ * not in its library is not found.
  */
-export function deleteTrack(id: number, deleteFilesFromDisk: boolean): "deleted" | "not_found" | "read_only" {
+export function deleteTrack(
+  id: number,
+  deleteFilesFromDisk: boolean,
+  userId?: string,
+): "deleted" | "removed" | "not_found" | "read_only" {
   const track = getTrack(id);
   if (!track) return "not_found";
+  if (userId !== undefined) {
+    if (!inLibrary(userId, id)) return "not_found";
+    const local = (db.query("SELECT source FROM tracks WHERE id = ?").get(id) as { source: string }).source === "local";
+    const others = db.query("SELECT 1 AS x FROM library_tracks WHERE track_id = ? AND user_id <> ? LIMIT 1").get(id, userId);
+    if (!local && others) {
+      tx(() => {
+        const mine = "SELECT id FROM playlists WHERE user_id = ?";
+        db.query(`UPDATE playlists SET updated_at = ? WHERE id IN (SELECT playlist_id FROM playlist_tracks WHERE track_id = ? AND playlist_id IN (${mine}))`).run(Date.now(), id, userId);
+        db.query(`DELETE FROM playlist_tracks WHERE track_id = ? AND playlist_id IN (${mine})`).run(id, userId);
+        db.query("DELETE FROM library_tracks WHERE track_id = ? AND user_id = ?").run(id, userId);
+      });
+      return "removed";
+    }
+  }
   if (track.readOnly) return "read_only";
   tx(() => {
     db.query("DELETE FROM playlist_tracks WHERE track_id = ?").run(id);
@@ -1105,16 +1163,16 @@ export function recordPlay(userId: string, id: number): void {
 }
 
 /**
- * Machine-level library size, plus the playlist count *for one account*.
- *
- * The library is shared but playlists are per-account, so counting them globally would
- * report playlists the caller cannot see (including legacy rows owned by nobody).
- * Tracks whose file is missing are not counted.
+ * The size of one account's library, and its playlist count. Tracks whose file is missing
+ * are not counted.
  */
 export function stats(userId: string): { tracks: number; playlists: number; bytes: number; totalDurationMs: number } {
   const t = db
-    .query("SELECT COUNT(*) AS n, COALESCE(SUM(file_size),0) AS b, COALESCE(SUM(duration_ms),0) AS d FROM tracks WHERE missing = 0")
-    .get() as {
+    .query(
+      `SELECT COUNT(*) AS n, COALESCE(SUM(file_size),0) AS b, COALESCE(SUM(duration_ms),0) AS d FROM tracks t
+        WHERE t.missing = 0 AND ${inLibraryOf("t")}`,
+    )
+    .get(userId) as {
     n: number;
     b: number;
     d: number;
@@ -1123,14 +1181,15 @@ export function stats(userId: string): { tracks: number; playlists: number; byte
   return { tracks: t.n, playlists: p.n, bytes: t.b, totalDurationMs: t.d };
 }
 
-/** Artists with their track and album counts (tracks whose file is missing left out). */
-export function artists(): { name: string; trackCount: number; albumCount: number }[] {
+/** The artists in one account's library, with their track and album counts (tracks whose file is missing left out). */
+export function artists(userId: string): { name: string; trackCount: number; albumCount: number }[] {
   const rows = db
     .query(
       `SELECT artist AS name, COUNT(*) AS trackCount, COUNT(DISTINCT COALESCE(album,'')) AS albumCount
-         FROM tracks WHERE artist <> '' AND missing = 0 GROUP BY artist COLLATE NOCASE ORDER BY artist COLLATE NOCASE`,
+         FROM tracks t WHERE artist <> '' AND missing = 0 AND ${inLibraryOf("t")}
+        GROUP BY artist COLLATE NOCASE ORDER BY artist COLLATE NOCASE`,
     )
-    .all() as { name: string; trackCount: number; albumCount: number }[];
+    .all(userId) as { name: string; trackCount: number; albumCount: number }[];
   return rows;
 }
 
@@ -1140,7 +1199,8 @@ export function artists(): { name: string; trackCount: number; albumCount: numbe
  * `recordPlay` has always written per-account history — and signing in merges one
  * account's history into the other's — but nothing ever read it back, so the "recently
  * played" that the schema comment promises existed only in the database. Tracks whose
- * file is missing are skipped: they could not be played from here.
+ * file is missing are skipped: they could not be played from here — and so are songs no
+ * longer in the account's library.
  */
 export function recentlyPlayed(userId: string, limit = 20): ExportTrack[] {
   const bounded = wholeNumber(limit, 20, 1, 100);
@@ -1148,11 +1208,11 @@ export function recentlyPlayed(userId: string, limit = 20): ExportTrack[] {
     .query(
       `SELECT t.* FROM user_track_plays p
          JOIN tracks t ON t.id = p.track_id
-        WHERE p.user_id = ? AND p.play_count > 0 AND t.missing = 0
+        WHERE p.user_id = ? AND p.play_count > 0 AND t.missing = 0 AND ${inLibraryOf("t")}
         ORDER BY COALESCE(p.last_played_at, 0) DESC, p.track_id DESC
         LIMIT ?`,
     )
-    .all(userId, bounded) as TrackRow[];
+    .all(userId, userId, bounded) as TrackRow[];
   return rows.map(toTrack);
 }
 

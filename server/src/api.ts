@@ -12,6 +12,7 @@ import {
   getTrack,
   getTrackByVideoId,
   getTracksByIds,
+  inLibraryOf,
   listTracks,
   recentlyPlayed,
   scanLibrary,
@@ -247,10 +248,11 @@ function trackIdParam(raw: string | undefined): number {
   return id;
 }
 
-on("GET", "/api/tracks", ({ url }) => {
+on("GET", "/api/tracks", ({ url, userId }) => {
   const sortParam = url.searchParams.get("sort") ?? "added";
   const sort = TRACK_SORTS.includes(sortParam as TrackSort) ? (sortParam as TrackSort) : "added";
   const result = listTracks({
+    userId,
     q: url.searchParams.get("q") ?? undefined,
     sort,
     order: url.searchParams.get("order") === "asc" ? "asc" : url.searchParams.get("order") === "desc" ? "desc" : undefined,
@@ -260,7 +262,7 @@ on("GET", "/api/tracks", ({ url }) => {
   return json(result);
 });
 
-on("GET", "/api/artists", () => json({ artists: listArtists() }));
+on("GET", "/api/artists", ({ userId }) => json({ artists: listArtists(userId) }));
 
 /**
  * This account's play history — the read side of what `recordPlay` has always written.
@@ -296,7 +298,7 @@ on("GET", "/api/me", async ({ req, url }) => {
   });
 });
 
-on("GET", "/api/stats", ({ userId }) => json({ ...libraryStats(userId), downloadsActive: activeCount() }));
+on("GET", "/api/stats", ({ userId }) => json({ ...libraryStats(userId), downloadsActive: activeCount(userId) }));
 
 // ---------------------------------------------------------------- device tokens
 
@@ -351,8 +353,8 @@ on("GET", "/api/tracks/:id", ({ params }) => {
   return json(track);
 });
 
-on("DELETE", "/api/tracks/:id", ({ params, url }) => {
-  const result = deleteTrack(trackIdParam(params.id), url.searchParams.get("files") === "true");
+on("DELETE", "/api/tracks/:id", ({ params, url, userId }) => {
+  const result = deleteTrack(trackIdParam(params.id), url.searchParams.get("files") === "true", userId);
   if (result === "not_found") fail(404, "not_found", "track not found");
   if (result === "read_only") {
     fail(409, "read_only", "this track lives in a read-only library folder; remove it there (e.g. in Lidarr)");
@@ -474,16 +476,16 @@ on("GET", "/api/tracks/:id/cover", ({ req, params }) => {
 
 // ---------------------------------------------------------------- search
 
-/** Mark which search hits are already in the library. */
-function annotate(results: SearchResult[]): SearchResult[] {
+/** Mark which search hits are already in the caller's library. */
+function annotate(results: SearchResult[], userId: string): SearchResult[] {
   if (results.length === 0) return results;
   const ids = results.map((r) => r.videoId);
   const placeholders = ids.map(() => "?").join(",");
   const rows = db
     // a missing (temporarily absent) file is not "downloaded": offering the download again
     // lets it re-link to the same row
-    .query(`SELECT id, video_id FROM tracks WHERE missing = 0 AND video_id IN (${placeholders})`)
-    .all(...ids) as { id: number; video_id: string }[];
+    .query(`SELECT id, video_id FROM tracks t WHERE missing = 0 AND ${inLibraryOf("t")} AND video_id IN (${placeholders})`)
+    .all(userId, ...ids) as { id: number; video_id: string }[];
   const byVideo = new Map(rows.map((r) => [r.video_id, r.id]));
   return results.map((r) => {
     const trackId = byVideo.get(r.videoId) ?? null;
@@ -491,7 +493,7 @@ function annotate(results: SearchResult[]): SearchResult[] {
   });
 }
 
-on("GET", "/api/search", async ({ url }) => {
+on("GET", "/api/search", async ({ url, userId }) => {
   const query = url.searchParams.get("q") ?? "";
   // "?limit=abc" is NaN, which would clamp to NaN and slice nothing: an absent or
   // unreadable limit falls through to searchYtMusic's default (MOUSA_SEARCH_LIMIT)
@@ -499,7 +501,7 @@ on("GET", "/api/search", async ({ url }) => {
   const limit = Number.isFinite(requested) ? Math.min(40, Math.max(1, Math.trunc(requested))) : undefined;
   if (!query.trim()) return json({ query, results: [] });
   const results = await searchYtMusic(query, limit);
-  return json({ query, results: annotate(results) });
+  return json({ query, results: annotate(results, userId) });
 });
 
 on("GET", "/api/suggest", async ({ url }) => {
@@ -521,21 +523,21 @@ on("GET", "/api/discover/youtube", async ({ userId }) => json(await youtubeShelv
 const YT_PLAYLIST_ID = /^[A-Za-z0-9_-]{2,120}$/;
 
 /** The tracks of a YouTube Music album, playlist or radio, marked with what is already downloaded. */
-on("GET", "/api/discover/list", async ({ url }) => {
+on("GET", "/api/discover/list", async ({ url, userId }) => {
   const playlistId = (url.searchParams.get("playlistId") ?? "").trim();
   if (!YT_PLAYLIST_ID.test(playlistId)) fail(400, "invalid_field", "playlistId must be a YouTube playlist id");
   const rawVideo = url.searchParams.get("videoId");
   const videoId = rawVideo ? videoIdOf(rawVideo, "videoId") : null;
-  const items = await youtubeList(playlistId, videoId);
+  const items = await youtubeList(playlistId, videoId, userId);
   if (!items) fail(502, "youtube_unavailable", "YouTube Music could not be reached");
   return json({ playlistId, items });
 });
 
 /** A moods & genres page: shelves of YouTube Music playlists. */
-on("GET", "/api/discover/mood", async ({ url }) => {
+on("GET", "/api/discover/mood", async ({ url, userId }) => {
   const params = (url.searchParams.get("params") ?? "").trim();
   if (!/^[A-Za-z0-9_%=-]{4,300}$/.test(params)) fail(400, "invalid_field", "params must be a moods & genres id");
-  const page = await moodPage(params);
+  const page = await moodPage(params, userId);
   if (!page) fail(502, "youtube_unavailable", "YouTube Music could not be reached");
   return json(page);
 });
@@ -601,25 +603,30 @@ on("POST", "/api/downloads", async ({ req, userId }) => {
     if (!status.available) status = await checkYtdlp();
     if (!status.available) fail(503, "ytdlp_unavailable", status.error ?? "yt-dlp is not available on this server");
   }
+  // songs already on the server need no job: they go straight into the caller's library
+  const inLibrary = items.flatMap((item) => {
+    const track = getTrackByVideoId(item.videoId);
+    return track ? [{ videoId: item.videoId, trackId: track.id }] : [];
+  });
   const jobs = enqueueDownloads(items);
-  return json({ jobs });
+  return json({ jobs, inLibrary });
 });
 
-on("GET", "/api/downloads", ({ url }) => {
+on("GET", "/api/downloads", ({ url, userId }) => {
   const status = (url.searchParams.get("status") ?? "all") as DownloadStatus | "all";
-  return json({ jobs: listJobs(status), active: activeCount() });
+  return json({ jobs: listJobs(userId, status), active: activeCount(userId) });
 });
 
-on("DELETE", "/api/downloads/:id", ({ params }) => {
-  const ok = cancelJob(Number(params.id));
+on("DELETE", "/api/downloads/:id", ({ params, userId }) => {
+  const ok = cancelJob(Number(params.id), userId);
   if (!ok) fail(404, "not_found", "download not found");
   return json({ deleted: true });
 });
 
-on("POST", "/api/downloads/clear", async ({ req }) => {
+on("POST", "/api/downloads/clear", async ({ req, userId }) => {
   const body = await readJson(req);
   const status = (body.status as DownloadStatus | "all" | undefined) ?? "all";
-  return json({ cleared: clearJobs(status) });
+  return json({ cleared: clearJobs(userId, status) });
 });
 
 // ---------------------------------------------------------------- playlists

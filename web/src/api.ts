@@ -388,7 +388,11 @@ export const api = {
 
   downloads: (status = "all") => request<{ jobs: DownloadJob[]; active: number }>(`/api/downloads?status=${status}`),
   download: (payload: { videoIds?: (string | { videoId: string; title?: string; artist?: string; thumbnailUrl?: string })[]; query?: string; playlistId?: number }) =>
-    request<{ jobs: DownloadJob[] }>("/api/downloads", { method: "POST", body: JSON.stringify(payload) }),
+    // `inLibrary`: songs already on the server, added to this account's library at once (no job)
+    request<{ jobs: DownloadJob[]; inLibrary?: { videoId: string; trackId: number }[] }>("/api/downloads", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   cancelDownload: (id: number) => request<{ deleted: boolean }>(`/api/downloads/${id}`, { method: "DELETE" }),
   clearDownloads: (status = "all") =>
     request<{ cleared: number }>("/api/downloads/clear", { method: "POST", body: JSON.stringify({ status }) }),

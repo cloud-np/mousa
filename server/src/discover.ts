@@ -17,7 +17,7 @@
  */
 import { DISCOVER_CACHE_TTL_MS } from "./config.ts";
 import { db, toTrack, type ExportTrack, type TrackRow } from "./db.ts";
-import { recentlyPlayed } from "./library.ts";
+import { inLibraryOf, recentlyPlayed } from "./library.ts";
 import { listPlaylists } from "./playlists.ts";
 import type { Playlist } from "./types.ts";
 import { log, parseDurationText } from "./util.ts";
@@ -109,36 +109,36 @@ function topArtists(userId: string): { artists: ArtistCard[]; fromPlays: boolean
     .query(
       `SELECT t.artist AS name, SUM(p.play_count) AS plays
          FROM user_track_plays p JOIN tracks t ON t.id = p.track_id
-        WHERE p.user_id = ? AND p.play_count > 0 AND t.missing = 0 AND t.artist <> ''
+        WHERE p.user_id = ? AND p.play_count > 0 AND t.missing = 0 AND t.artist <> '' AND ${inLibraryOf("t")}
         GROUP BY t.artist COLLATE NOCASE
         ORDER BY plays DESC, MAX(p.last_played_at) DESC
         LIMIT 12`,
     )
-    .all(userId) as { name: string; plays: number }[];
+    .all(userId, userId) as { name: string; plays: number }[];
   const fromPlays = played.length >= 2;
   const rows = fromPlays
     ? played
     : (db
         .query(
-          `SELECT artist AS name, 0 AS plays FROM tracks
-            WHERE artist <> '' AND missing = 0
+          `SELECT artist AS name, 0 AS plays FROM tracks t
+            WHERE artist <> '' AND missing = 0 AND ${inLibraryOf("t")}
             GROUP BY artist COLLATE NOCASE ORDER BY COUNT(*) DESC, artist COLLATE NOCASE LIMIT 12`,
         )
-        .all() as { name: string; plays: number }[]);
-  const count = db.query("SELECT COUNT(*) AS n FROM tracks WHERE artist = ? COLLATE NOCASE AND missing = 0");
+        .all(userId) as { name: string; plays: number }[]);
+  const count = db.query(`SELECT COUNT(*) AS n FROM tracks t WHERE artist = ? COLLATE NOCASE AND missing = 0 AND ${inLibraryOf("t")}`);
   // the artist's picture: the art of their most played track that has any
   const pic = db.query(
-    `SELECT * FROM tracks WHERE artist = ? COLLATE NOCASE AND missing = 0
+    `SELECT * FROM tracks t WHERE artist = ? COLLATE NOCASE AND missing = 0 AND ${inLibraryOf("t")}
         AND (cover_path IS NOT NULL OR thumbnail_url IS NOT NULL)
       ORDER BY play_count DESC, cover_path IS NULL, id DESC LIMIT 1`,
   );
   const artists = rows.map((row) => {
-    const art = pic.get(row.name) as TrackRow | null;
+    const art = pic.get(row.name, userId) as TrackRow | null;
     const track = art ? toTrack(art) : null;
     return {
       name: row.name,
       plays: row.plays,
-      trackCount: (count.get(row.name) as { n: number }).n,
+      trackCount: (count.get(row.name, userId) as { n: number }).n,
       artTrackId: track?.id ?? null,
       artUrl: track?.artUrl ?? null,
       thumbnailUrl: track?.thumbnailUrl ?? null,
@@ -178,11 +178,11 @@ function forgottenFavourites(userId: string, now: number): ExportTrack[] {
   const rows = db
     .query(
       `SELECT t.* FROM user_track_plays p JOIN tracks t ON t.id = p.track_id
-        WHERE p.user_id = ? AND p.play_count >= 2 AND t.missing = 0
+        WHERE p.user_id = ? AND p.play_count >= 2 AND t.missing = 0 AND ${inLibraryOf("t")}
           AND COALESCE(p.last_played_at, 0) < ?
         ORDER BY p.play_count DESC, p.last_played_at DESC LIMIT ?`,
     )
-    .all(userId, now - 30 * DAY_MS, SHELF_SIZE) as TrackRow[];
+    .all(userId, userId, now - 30 * DAY_MS, SHELF_SIZE) as TrackRow[];
   return rows.map(toTrack);
 }
 
@@ -196,11 +196,11 @@ function rediscover(userId: string, now: number, exclude: Set<number>): ExportTr
     .query(
       `SELECT t.* FROM tracks t
          LEFT JOIN user_track_plays p ON p.track_id = t.id AND p.user_id = ?
-        WHERE t.missing = 0 AND (p.track_id IS NULL OR COALESCE(p.last_played_at, 0) < ?)
+        WHERE t.missing = 0 AND ${inLibraryOf("t")} AND (p.track_id IS NULL OR COALESCE(p.last_played_at, 0) < ?)
         ORDER BY ((t.id * 2654435761) + ?) % 1000003
         LIMIT ?`,
     )
-    .all(userId, now - 60 * DAY_MS, seed, SHELF_SIZE + exclude.size) as TrackRow[];
+    .all(userId, userId, now - 60 * DAY_MS, seed, SHELF_SIZE + exclude.size) as TrackRow[];
   return rows
     .map(toTrack)
     .filter((t) => !exclude.has(t.id))
@@ -647,13 +647,13 @@ async function seedVideoId(track: ExportTrack): Promise<string | null> {
   return cached(`seed:${track.id}`, SEED_TTL_MS, () => seedSearch(`${track.artist} ${track.title}`.trim()));
 }
 
-/** Library tracks by video id (missing files left out), to mark what is already downloaded. */
-export function annotateItems(items: YtItem[]): YtItem[] {
+/** The account's library tracks by video id (missing files left out), to mark what is already downloaded. */
+export function annotateItems(items: YtItem[], userId: string): YtItem[] {
   const ids = [...new Set(items.map((i) => i.videoId).filter((v): v is string => !!v))];
   if (ids.length === 0) return items;
   const rows = db
-    .query(`SELECT id, video_id FROM tracks WHERE missing = 0 AND video_id IN (${ids.map(() => "?").join(",")})`)
-    .all(...ids) as { id: number; video_id: string }[];
+    .query(`SELECT id, video_id FROM tracks t WHERE missing = 0 AND ${inLibraryOf("t")} AND video_id IN (${ids.map(() => "?").join(",")})`)
+    .all(userId, ...ids) as { id: number; video_id: string }[];
   const byVideo = new Map(rows.map((r) => [r.video_id, r.id]));
   return items.map((item) => {
     const trackId = item.videoId ? (byVideo.get(item.videoId) ?? null) : null;
@@ -676,8 +676,8 @@ async function radioShelves(userId: string): Promise<Shelf[]> {
   // nothing played yet: the newest download stands in
   if (seeds.length === 0) {
     const row = db
-      .query("SELECT * FROM tracks WHERE missing = 0 AND video_id IS NOT NULL ORDER BY added_at DESC LIMIT 1")
-      .get() as TrackRow | null;
+      .query(`SELECT * FROM tracks t WHERE missing = 0 AND video_id IS NOT NULL AND ${inLibraryOf("t")} ORDER BY added_at DESC LIMIT 1`)
+      .get(userId) as TrackRow | null;
     if (row) seeds.push(toTrack(row));
   }
   const shelves = await Promise.all(
@@ -774,21 +774,21 @@ export async function youtubeShelves(userId: string): Promise<{ shelves: Shelf[]
     }),
   ]);
   const shelves = [...radio, ...feed].map((shelf) =>
-    shelf.layout === "youtube" ? { ...shelf, items: annotateItems(shelf.items) } : shelf,
+    shelf.layout === "youtube" ? { ...shelf, items: annotateItems(shelf.items, userId) } : shelf,
   );
   return { shelves, error: shelves.length === 0 ? (lastError ?? "YouTube Music returned nothing") : null };
 }
 
 /** The tracks of a YouTube album, playlist or radio (`videoId` seeds a radio). Null: unreachable. */
-export async function youtubeList(playlistId: string, videoId: string | null): Promise<YtItem[] | null> {
+export async function youtubeList(playlistId: string, videoId: string | null, userId: string): Promise<YtItem[] | null> {
   const ttl = playlistId.startsWith("RDAMVM") ? RADIO_TTL_MS : DISCOVER_CACHE_TTL_MS;
   const key = videoId && playlistId.startsWith("RDAMVM") ? `radio:${videoId}` : `list:${playlistId}`;
   const items = await cached(key, ttl, () => watchList(playlistId, videoId));
-  return items ? annotateItems(items) : null;
+  return items ? annotateItems(items, userId) : null;
 }
 
 /** A moods & genres page: its title and shelves of playlists. Null: unreachable. */
-export async function moodPage(params: string): Promise<{ title: string | null; shelves: Shelf[] } | null> {
+export async function moodPage(params: string, userId: string): Promise<{ title: string | null; shelves: Shelf[] } | null> {
   const page = await cached(`mood:${params}`, DISCOVER_CACHE_TTL_MS, async () => {
     const data = await browse("FEmusic_moods_and_genres_category", params);
     if (!data) return null;
@@ -806,7 +806,7 @@ export async function moodPage(params: string): Promise<{ title: string | null; 
         source: "youtube" as const,
         order: i,
         layout: "youtube" as const,
-        items: annotateItems(s.items.slice(0, 30)),
+        items: annotateItems(s.items.slice(0, 30), userId),
       })),
   };
 }

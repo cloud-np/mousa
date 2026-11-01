@@ -16,6 +16,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 
 const SERVER_TOKEN = "dltest-server-token";
 const PORT = 18823;
@@ -90,6 +91,7 @@ async function suite(): Promise<void> {
   const downloads = await import("../src/downloads.ts");
   const playlists = await import("../src/playlists.ts");
   const library = await import("../src/library.ts");
+  const autoplay = await import("../src/autoplay.ts");
   const { handleApi } = await import("../src/api.ts");
 
   const BASE = `http://localhost:${PORT}`;
@@ -434,6 +436,194 @@ async function suite(): Promise<void> {
       const handle = listed.body.tokens[0].id as string;
       expect((await call("DELETE", `/api/device-tokens/${handle}`, { token: deviceToken })).status).toBe(200);
       expect((await call("GET", "/api/playlists", { token: deviceToken })).status).toBe(401);
+    });
+  });
+
+  describe("one library per account", () => {
+    const accounts: { id: string; token: string }[] = [];
+    const as = (i: number) => ({ token: accounts[i]!.token });
+    const trackIds = async (i: number, path = "/api/tracks?limit=2000") =>
+      ((await call("GET", path, as(i))).body.tracks as { id: number }[]).map((t) => t.id);
+
+    beforeAll(async () => {
+      for (const name of ["Owner", "Friend"]) {
+        const user = await authModule.createPasswordAccount(
+          { email: `lib-${name.toLowerCase()}-${Date.now()}@example.com`, password: "password12345", name },
+          { operator: true },
+        );
+        accounts.push({ id: user.id, token: authModule.createDeviceToken(user.id, "test") });
+      }
+    });
+
+    test("a song one account downloads is in its library only, until the other asks for it too", async () => {
+      const videoId = vid("o");
+      const queued = await call("POST", "/api/downloads", { ...as(0), body: { videoIds: [{ videoId, title: "Mine", artist: "Solo Artist" }] } });
+      const jobId = queued.body.jobs[0].id as number;
+      const trackId = (await waitFor("owner's download", () => (job(jobId).status === "done" ? job(jobId) : null))).track_id as number;
+
+      expect(await trackIds(0)).toContain(trackId);
+      expect(await trackIds(1)).not.toContain(trackId);
+      const stats = async (i: number) => (await call("GET", "/api/stats", as(i))).body.tracks as number;
+      const friendBefore = await stats(1);
+      const manifest = async (i: number) => (await call("GET", "/api/sync/manifest?library=1", as(i))).body.libraryTrackIds as number[];
+      expect(await manifest(0)).toContain(trackId);
+      expect(await manifest(1)).not.toContain(trackId);
+      // the downloads list is the account's own
+      const jobsOf = async (i: number) => ((await call("GET", "/api/downloads", as(i))).body.jobs as { id: number }[]).map((j) => j.id);
+      expect(await jobsOf(0)).toContain(jobId);
+      expect(await jobsOf(1)).not.toContain(jobId);
+      // and someone else's song is not the other's to delete
+      expect((await call("DELETE", `/api/tracks/${trackId}?files=true`, as(1))).status).toBe(404);
+
+      // the friend downloads the same song: no second download, it is in their library at once
+      const again = await call("POST", "/api/downloads", { ...as(1), body: { videoIds: [videoId] } });
+      expect(again.body).toEqual({ jobs: [], inLibrary: [{ videoId, trackId }] });
+      expect(await trackIds(1)).toContain(trackId);
+      expect(await stats(1)).toBe(friendBefore + 1);
+      expect((db.query("SELECT COUNT(*) AS n FROM downloads WHERE video_id = ?").get(videoId) as { n: number }).n).toBe(1);
+
+      // the friend deletes it: gone from their library and playlists, the file stays for the owner
+      const list = await call("POST", "/api/playlists", { ...as(1), body: { name: "friend's list" } });
+      playlists.addTracksToPlaylist(accounts[1]!.id, list.body.id as number, [trackId]);
+      const filePath = library.getTrack(trackId)!.filePath;
+      expect((await call("DELETE", `/api/tracks/${trackId}?files=true`, as(1))).body).toEqual({ deleted: true });
+      expect(await trackIds(1)).not.toContain(trackId);
+      expect(order(list.body.id as number)).toEqual([]);
+      expect(existsSync(filePath)).toBe(true);
+      expect(await trackIds(0)).toContain(trackId);
+
+      // the last account that has it deletes it for real
+      expect((await call("DELETE", `/api/tracks/${trackId}?files=true`, as(0))).status).toBe(200);
+      expect(library.getTrack(trackId)).toBeNull();
+      expect(existsSync(filePath)).toBe(false);
+    });
+
+    test("artists and Discover's marks count only the caller's songs", async () => {
+      const mine = libraryTrack();
+      const artist = `Only Mine ${mine}`;
+      db.query("UPDATE tracks SET artist = ? WHERE id = ?").run(artist, mine);
+      library.addToLibrary(accounts[0]!.id, [mine]);
+      const artists = async (i: number) => ((await call("GET", "/api/artists", as(i))).body.artists as { name: string }[]).map((a) => a.name);
+      expect(await artists(0)).toContain(artist);
+      expect(await artists(1)).not.toContain(artist);
+      // a YouTube item (search needs the network; Discover's marks are the same query)
+      const { annotateItems } = await import("../src/discover.ts");
+      const item = {
+        type: "song" as const,
+        title: "x",
+        subtitle: "",
+        artist,
+        thumbnailUrl: null,
+        videoId: library.getTrack(mine)!.videoId,
+        playlistId: null,
+        durationMs: 0,
+        downloaded: false,
+        trackId: null,
+      };
+      expect(annotateItems([item], accounts[0]!.id)[0]).toMatchObject({ downloaded: true, trackId: mine });
+      expect(annotateItems([item], accounts[1]!.id)[0]).toMatchObject({ downloaded: false, trackId: null });
+    });
+
+    test("a song both accounts queue while it downloads lands in both libraries", async () => {
+      const videoId = vid("q");
+      hold();
+      const [first] = downloads.enqueueDownloads([{ videoId, userId: accounts[0]!.id }]);
+      const [second] = downloads.enqueueDownloads([{ videoId, userId: accounts[1]!.id }]);
+      expect(second!.id).toBe(first!.id);
+      release();
+      const trackId = (await waitFor("shared job", () => (job(first!.id).status === "done" ? job(first!.id) : null))).track_id as number;
+      expect(await trackIds(0)).toContain(trackId);
+      expect(await trackIds(1)).toContain(trackId);
+      // the joined job is in both lists; clearing it on the friend's side leaves the owner's
+      const jobsOf = async (i: number) => ((await call("GET", "/api/downloads?status=done", as(i))).body.jobs as { id: number }[]).map((j) => j.id);
+      expect(await jobsOf(1)).toContain(first!.id);
+      await call("POST", "/api/downloads/clear", { ...as(1), body: { status: "done" } });
+      expect(await jobsOf(1)).not.toContain(first!.id);
+      expect(await jobsOf(0)).toContain(first!.id);
+    });
+
+    test("songs from a scanned folder are everyone's, in anyone's playlist too", async () => {
+      const videoId = vid("l");
+      const filePath = join(musicDir, `${videoId}.flac`);
+      writeFileSync(filePath, "x");
+      const shared = library.upsertTrack({
+        videoId,
+        title: "Shared",
+        rawTitle: "Shared",
+        artist: "Scanned",
+        album: null,
+        durationMs: 1000,
+        filePath,
+        fileName: "shared.flac",
+        fileSize: 1,
+        mime: "audio/flac",
+        thumbnailUrl: null,
+        coverPath: null,
+        channel: null,
+        source: "local",
+      }).id;
+      const list = playlists.createPlaylist(accounts[1]!.id, { name: "with a shared song", trackIds: [shared] });
+      expect(order(list.id)).toEqual([shared]);
+      expect(await trackIds(0)).toContain(shared);
+      expect(await trackIds(1)).toContain(shared);
+    });
+
+    test("autoplay picks from the account's own library", () => {
+      const mine = libraryTrack();
+      library.addToLibrary(accounts[0]!.id, [mine]);
+      const { randomPicker } = autoplay;
+      expect(randomPicker({ userId: accounts[1]!.id, count: 5000, exclude: new Set() })).not.toContain(mine);
+      expect(randomPicker({ userId: accounts[0]!.id, count: 5000, exclude: new Set() })).toContain(mine);
+    });
+
+    test("a database from before gives each account the songs it downloaded and has in its playlists", () => {
+      const dataDir2 = join(root, "v2-data");
+      mkdirSync(dataDir2, { recursive: true });
+      const old = new Database(join(dataDir2, "mousa.db"));
+      old.exec(`CREATE TABLE tracks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT, title TEXT NOT NULL, raw_title TEXT,
+        artist TEXT NOT NULL DEFAULT '', album TEXT, duration_ms INTEGER NOT NULL DEFAULT 0,
+        file_path TEXT NOT NULL UNIQUE, file_name TEXT NOT NULL, file_size INTEGER NOT NULL DEFAULT 0,
+        mime TEXT NOT NULL DEFAULT 'audio/mp4', thumbnail_url TEXT, cover_path TEXT, channel TEXT,
+        source TEXT NOT NULL DEFAULT 'youtube', added_at INTEGER NOT NULL,
+        play_count INTEGER NOT NULL DEFAULT 0, last_played_at INTEGER)`);
+      old.exec(`CREATE TABLE downloads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, video_id TEXT NOT NULL, title TEXT NOT NULL DEFAULT '',
+        artist TEXT NOT NULL DEFAULT '', thumbnail_url TEXT, status TEXT NOT NULL DEFAULT 'queued',
+        progress REAL NOT NULL DEFAULT 0, speed TEXT, eta TEXT, error TEXT, track_id INTEGER,
+        playlist_id INTEGER, position INTEGER, user_id TEXT, created_at INTEGER NOT NULL,
+        started_at INTEGER, finished_at INTEGER)`);
+      old.exec(`CREATE TABLE playlists (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id TEXT, name TEXT NOT NULL,
+        description TEXT, cover_url TEXT, source TEXT NOT NULL DEFAULT 'user', source_url TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
+      old.exec(`CREATE TABLE playlist_tracks (playlist_id INTEGER NOT NULL, track_id INTEGER NOT NULL,
+        position INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (playlist_id, track_id))`);
+      for (const [id, source] of [[1, "youtube"], [2, "youtube"], [3, "local"], [4, "youtube"]] as const) {
+        old.query("INSERT INTO tracks (id, title, file_path, file_name, source, added_at) VALUES (?, 't', ?, 'f', ?, 1)").run(id, `/m/${id}`, source);
+      }
+      old.exec(`INSERT INTO downloads (video_id, status, track_id, user_id, created_at, finished_at) VALUES
+        ('a', 'done', 1, 'alice', 1, 2), ('b', 'done', 2, 'bob', 1, 2), ('c', 'queued', NULL, 'bob', 3, NULL)`);
+      old.exec("INSERT INTO playlists (id, user_id, name, created_at, updated_at) VALUES (1, 'bob', 'p', 1, 1)");
+      old.exec("INSERT INTO playlist_tracks VALUES (1, 1, 0, 5), (1, 3, 1, 5)");
+      old.exec("PRAGMA user_version = 2");
+      old.close();
+      for (let run = 0; run < 2; run++) {
+        const proc = Bun.spawnSync([process.execPath, "-e", `await import(${JSON.stringify(join(import.meta.dir, "../src/db.ts"))})`], {
+          env: { ...process.env, MOUSA_DATA_DIR: dataDir2, MOUSA_MUSIC_DIR: join(root, "v2-music") },
+          stderr: "pipe",
+        });
+        expect(proc.exitCode).toBe(0);
+      }
+      const migrated = new Database(join(dataDir2, "mousa.db"));
+      expect(migrated.query("SELECT user_id, track_id FROM library_tracks ORDER BY user_id, track_id").all()).toEqual([
+        { user_id: "alice", track_id: 1 },
+        { user_id: "bob", track_id: 1 },
+        { user_id: "bob", track_id: 2 },
+        { user_id: "bob", track_id: 3 },
+      ]);
+      expect(migrated.query("SELECT user_id FROM download_requesters").all()).toEqual([{ user_id: "bob" }]);
+      expect((migrated.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(3);
+      migrated.close();
     });
   });
 

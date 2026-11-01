@@ -330,6 +330,11 @@ export function transferOwnership(fromUserId: string, toUserId: string): void {
          last_played_at = MAX(COALESCE(last_played_at, 0), COALESCE(excluded.last_played_at, 0))`,
     ).run(toUserId, fromUserId);
     db.query("DELETE FROM user_track_plays WHERE user_id = ?").run(fromUserId);
+    // the guest's library and the downloads it asked for join the account's
+    db.query("UPDATE OR IGNORE library_tracks SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
+    db.query("DELETE FROM library_tracks WHERE user_id = ?").run(fromUserId);
+    db.query("UPDATE OR IGNORE download_requesters SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
+    db.query("DELETE FROM download_requesters WHERE user_id = ?").run(fromUserId);
 
     // Keep the guest's queue only if the target has nothing queued. A row alone means
     // nothing: GET /api/player creates one with an empty queue, so any account that has

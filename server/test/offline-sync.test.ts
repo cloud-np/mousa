@@ -12,7 +12,8 @@ import { join } from "node:path";
 import { DATA_DIR } from "../src/config.ts";
 import { db } from "../src/db.ts";
 import { handleApi } from "../src/api.ts";
-import { ensureAuthTables } from "../src/auth.ts";
+import { ensureAuthTables, LOCAL_USER_ID } from "../src/auth.ts";
+import { inLibraryOf } from "../src/library.ts";
 import { createPlaylist, getPlaylist, getPlaylistTracks, reorderPlaylist, syncManifest } from "../src/playlists.ts";
 
 // requests without a session still look one up, which needs better-auth's tables
@@ -92,7 +93,7 @@ describe("GET /api/sync/manifest", () => {
     expect(manifest.libraryTrackIds).toBeUndefined();
   });
 
-  test("?library=1 adds every present library track, newest first", async () => {
+  test("?library=1 adds every present track in the caller's library, newest first", async () => {
     const later = Date.now() + 60_000;
     const older = addTrack("older", { addedAt: later });
     const newer = addTrack("newer", { addedAt: later + 1000 });
@@ -108,7 +109,10 @@ describe("GET /api/sync/manifest", () => {
     expect(res.status).toBe(200);
     const manifest = (await res.json()) as { tracks: { id: number }[]; libraryTrackIds: number[] };
     const library = manifest.libraryTrackIds;
-    const present = (db.query("SELECT COUNT(*) AS n FROM tracks WHERE missing = 0").get() as { n: number }).n;
+    // signed out (MOUSA_REQUIRE_LOGIN=0): the local account, which does not see the songs the
+    // test above put in other accounts' playlists
+    const present = (db.query(`SELECT COUNT(*) AS n FROM tracks t WHERE missing = 0 AND ${inLibraryOf("t")}`).get(LOCAL_USER_ID) as { n: number }).n;
+    expect(present).toBeLessThan((db.query("SELECT COUNT(*) AS n FROM tracks WHERE missing = 0").get() as { n: number }).n);
     expect(library).toHaveLength(present);
     expect(library).not.toContain(absent);
     expect(library.indexOf(newer)).toBeLessThan(library.indexOf(older));

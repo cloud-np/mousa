@@ -4,8 +4,9 @@
  * Jobs are persisted so the queue survives a restart; N workers run at a time, oldest
  * job first (the songs of a playlist someone is playing before the rest), and push
  * progress into the `downloads` table, which the UI polls while anything is active. A
- * finished job inserts the track into the library and links it into every playlist that
- * asked for it (`download_targets`).
+ * finished job inserts the track into the library — in the library of every account that
+ * asked for it (`download_requesters`) — and links it into every playlist that asked for it
+ * (`download_targets`).
  *
  * Nothing in here may take the process down: a job that throws — including yt-dlp
  * being missing, which makes the spawn itself throw — is marked `error`, and the pump
@@ -14,7 +15,7 @@
  */
 import { MAX_PARALLEL_DOWNLOADS, YTDLP } from "./config.ts";
 import { db, tx } from "./db.ts";
-import { getTrackByVideoId, upsertTrack } from "./library.ts";
+import { addToLibrary, getTrackByVideoId, upsertTrack } from "./library.ts";
 import { addTracksToPlaylist } from "./playlists.ts";
 import { downloadAudio, type DownloadHandle } from "./ytdlp.ts";
 import { log } from "./util.ts";
@@ -38,7 +39,7 @@ export interface EnqueueInput {
   hintAlbum?: string | null;
   playlistId?: number | null;
   position?: number | null;
-  /** Who queued it — decides whose playlist the finished track lands in. */
+  /** Who queued it — decides whose library (and playlist) the finished track lands in. */
   userId?: string;
 }
 
@@ -160,11 +161,18 @@ function addTarget(jobId: number, target: Target): void {
   ).run(jobId, target.userId, target.playlistId, target.position);
 }
 
+/** One more account that wants this job's song in its library. */
+function addRequester(jobId: number, userId: string | undefined): void {
+  if (userId) db.query("INSERT OR IGNORE INTO download_requesters (job_id, user_id) VALUES (?, ?)").run(jobId, userId);
+}
+
 /**
  * Add jobs to the queue, skipping ones that are already queued or in the library.
  *
- * A video that is already queued gets one more target instead of a second job, so two
- * playlist imports that share a song both end up with it.
+ * A song already on the server goes straight into the caller's library (and playlist): no
+ * second download of it, whoever downloaded it first. A video that is already queued gets one
+ * more requester and target instead of a second job, so two playlist imports that share a
+ * song both end up with it.
  */
 export function enqueueDownloads(items: EnqueueInput[]): DownloadJob[] {
   const jobs: DownloadJob[] = [];
@@ -175,7 +183,8 @@ export function enqueueDownloads(items: EnqueueInput[]): DownloadJob[] {
 
     const existing = getTrackByVideoId(item.videoId);
     if (existing) {
-      // already have the audio: just link it into the target playlist
+      // already have the audio: just add it to the caller's library and target playlist
+      addToLibrary(item.userId, [existing.id]);
       if (target) addTracksToPlaylist(target.userId, target.playlistId, [existing.id], target.position);
       continue;
     }
@@ -184,6 +193,7 @@ export function enqueueDownloads(items: EnqueueInput[]): DownloadJob[] {
       .query("SELECT * FROM downloads WHERE video_id = ? AND status IN ('queued','running') ORDER BY id ASC LIMIT 1")
       .get(item.videoId) as DownloadJobRow | null;
     if (pending) {
+      addRequester(pending.id, item.userId);
       if (target) addTarget(pending.id, target);
       jobs.push(toDownloadJob(pending));
       continue;
@@ -211,6 +221,7 @@ export function enqueueDownloads(items: EnqueueInput[]): DownloadJob[] {
         item.hintAlbum ?? null,
       );
       const id = (db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id;
+      addRequester(id, item.userId);
       if (target) addTarget(id, target);
       return db.query("SELECT * FROM downloads WHERE id = ?").get(id) as DownloadJobRow;
     });
@@ -219,26 +230,44 @@ export function enqueueDownloads(items: EnqueueInput[]): DownloadJob[] {
   return jobs;
 }
 
-export function listJobs(status: DownloadStatus | "all" = "all", limit = 300): DownloadJob[] {
+/** SQL: the job `d` is one the account bound to its two `?` asked for. */
+const ASKED_BY = "(d.user_id = ? OR EXISTS (SELECT 1 FROM download_requesters r WHERE r.job_id = d.id AND r.user_id = ?))";
+
+/** The jobs one account asked for, newest first. */
+export function listJobs(userId: string, status: DownloadStatus | "all" = "all", limit = 300): DownloadJob[] {
   const rows =
     status === "all"
-      ? (db.query("SELECT * FROM downloads ORDER BY id DESC LIMIT ?").all(limit) as DownloadJobRow[])
+      ? (db.query(`SELECT * FROM downloads d WHERE ${ASKED_BY} ORDER BY id DESC LIMIT ?`).all(userId, userId, limit) as DownloadJobRow[])
       : (db
-          .query("SELECT * FROM downloads WHERE status = ? ORDER BY id DESC LIMIT ?")
-          .all(status, limit) as DownloadJobRow[]);
+          .query(`SELECT * FROM downloads d WHERE d.status = ? AND ${ASKED_BY} ORDER BY id DESC LIMIT ?`)
+          .all(status, userId, userId, limit) as DownloadJobRow[]);
   return rows.map(toDownloadJob);
 }
 
-export function activeCount(): number {
-  const row = db
-    .query("SELECT COUNT(*) AS n FROM downloads WHERE status IN ('queued','running')")
-    .get() as { n: number };
+/** Queued and running jobs: the whole server's, or one account's. */
+export function activeCount(userId?: string): number {
+  const row = (
+    userId === undefined
+      ? db.query("SELECT COUNT(*) AS n FROM downloads WHERE status IN ('queued','running')").get()
+      : db.query(`SELECT COUNT(*) AS n FROM downloads d WHERE d.status IN ('queued','running') AND ${ASKED_BY}`).get(userId, userId)
+  ) as { n: number };
   return row.n;
 }
 
-export function cancelJob(id: number): boolean {
+/**
+ * Cancel a queued or running job, or dismiss a finished one. With `userId`, only a job that
+ * account asked for; a finished job someone else started only leaves this account's list.
+ */
+export function cancelJob(id: number, userId?: string): boolean {
   const row = db.query("SELECT * FROM downloads WHERE id = ?").get(id) as DownloadJobRow | null;
   if (!row) return false;
+  if (userId !== undefined) {
+    if (!db.query(`SELECT 1 AS x FROM downloads d WHERE d.id = ? AND ${ASKED_BY}`).get(id, userId, userId)) return false;
+    if (row.user_id !== userId && row.status !== "running" && row.status !== "queued") {
+      db.query("DELETE FROM download_requesters WHERE job_id = ? AND user_id = ?").run(id, userId);
+      return true;
+    }
+  }
   if (row.status === "running") {
     running.get(id)?.cancel();
     db.query("UPDATE downloads SET status = 'canceled', finished_at = ? WHERE id = ?").run(Date.now(), id);
@@ -252,12 +281,22 @@ export function cancelJob(id: number): boolean {
   return true;
 }
 
-export function clearJobs(status: DownloadStatus | "all"): number {
-  const res =
-    status === "all"
-      ? db.query("DELETE FROM downloads WHERE status IN ('done','error','canceled')").run()
-      : db.query("DELETE FROM downloads WHERE status = ?").run(status);
-  return res.changes;
+/**
+ * Clear finished jobs from one account's list: the ones it started are deleted, the ones it
+ * only joined leave its list.
+ */
+export function clearJobs(userId: string, status: DownloadStatus | "all"): number {
+  const which = status === "all" ? "status IN ('done','error','canceled')" : "status = ?";
+  const args = status === "all" ? [] : [status];
+  return tx(() => {
+    const joined = db
+      .query(
+        `DELETE FROM download_requesters WHERE user_id = ?
+           AND job_id IN (SELECT id FROM downloads WHERE ${which} AND (user_id IS NULL OR user_id <> ?))`,
+      )
+      .run(userId, ...args, userId).changes;
+    return joined + db.query(`DELETE FROM downloads WHERE ${which} AND user_id = ?`).run(...args, userId).changes;
+  });
 }
 
 /** The playlists that are playing right now, on any account (their downloads go first). */
@@ -368,6 +407,8 @@ async function runJob(row: DownloadJobRow): Promise<void> {
       channel: result.meta.channel,
       source: "youtube",
     });
+    const askedBy = db.query("SELECT user_id FROM download_requesters WHERE job_id = ?").all(id) as { user_id: string }[];
+    for (const userId of [row.user_id, ...askedBy.map((r) => r.user_id)]) addToLibrary(userId, [track.id]);
     for (const target of jobTargets(id)) {
       try {
         addTracksToPlaylist(target.userId, target.playlistId, [track.id], target.position);

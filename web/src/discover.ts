@@ -357,8 +357,10 @@ async function download(items: YtItem[], options: { playlistId?: number } = {}):
   const wanted = items.filter((item) => item.videoId && (options.playlistId !== undefined || !item.downloaded));
   const ready = new Map<string, number>();
   if (wanted.length === 0) return { queued: 0, ready };
-  const { jobs } = await api.download({ videoIds: wanted.map(downloadPayload), playlistId: options.playlistId });
+  const { jobs, inLibrary = [] } = await api.download({ videoIds: wanted.map(downloadPayload), playlistId: options.playlistId });
   for (const job of jobs) if (job.status === "done" && job.trackId !== null) ready.set(job.videoId, job.trackId);
+  // on the server already (another account downloaded it): in this library now
+  for (const entry of inLibrary) ready.set(entry.videoId, entry.trackId);
   void refreshDownloads().catch(() => undefined);
   return { queued: jobs.length - ready.size, ready };
 }

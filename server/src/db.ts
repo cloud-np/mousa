@@ -155,6 +155,18 @@ CREATE TABLE IF NOT EXISTS user_track_plays (
   PRIMARY KEY (user_id, track_id)
 );
 
+-- Whose library a song is in: the accounts that downloaded it, imported it or put it in a
+-- playlist of theirs. A downloaded song shows only to them; a song a scan found (source
+-- 'local': Lidarr, files dropped in the music folder) shows to everyone whatever is here
+-- (library.ts inLibraryOf).
+CREATE TABLE IF NOT EXISTS library_tracks (
+  user_id  TEXT NOT NULL,
+  track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  added_at INTEGER NOT NULL,
+  PRIMARY KEY (user_id, track_id)
+);
+CREATE INDEX IF NOT EXISTS library_tracks_track_idx ON library_tracks(track_id);
+
 -- Per-user player state (queue, position, volume, shuffle, repeat).
 CREATE TABLE IF NOT EXISTS player_states (
   user_id       TEXT PRIMARY KEY,
@@ -195,6 +207,14 @@ CREATE TABLE IF NOT EXISTS download_targets (
   PRIMARY KEY (job_id, playlist_id)
 );
 CREATE INDEX IF NOT EXISTS download_targets_user_idx ON download_targets(user_id);
+-- Every account that asked for a download (the job's own user_id is the first; one that asks
+-- while it is queued joins here), so the finished song lands in each one's library.
+CREATE TABLE IF NOT EXISTS download_requesters (
+  job_id  INTEGER NOT NULL REFERENCES downloads(id) ON DELETE CASCADE,
+  user_id TEXT NOT NULL,
+  PRIMARY KEY (job_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS download_requesters_user_idx ON download_requesters(user_id);
 
 -- ---------------------------------------------------------------- whole-playlist imports
 -- A persistent background job per imported list (imports.ts). The whole source list is
@@ -300,34 +320,56 @@ db.exec(SCHEMA);
 
 // ---------------------------------------------------------------- migrations
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /**
  * Schema migrations, tracked with PRAGMA user_version.
  *
  * v1 -> v2: accounts arrive. Playlists, play history, play counts and player state become
- * per-user (better-auth's string user ids). The music library itself stays shared, since
- * the audio files belong to the machine.
+ * per-user (better-auth's string user ids). The audio files stay one shared store.
+ *
+ * v2 -> v3: each account has a library of its own (library_tracks): every song goes to the
+ * accounts that downloaded it (the job and the playlists it was for) and to the accounts
+ * that have it in a playlist. Songs nobody added stay everyone's.
  */
 function migrate(): void {
   const current = (db.query("PRAGMA user_version").get() as { user_version: number }).user_version;
   if (current >= SCHEMA_VERSION) return;
 
   tx(() => {
-    // These steps are all idempotent, and a database created before this migration is
-    // still at user_version 0 while already holding the v1 tables — so they run
-    // unconditionally rather than being gated on the recorded version.
-    addColumnIfMissing("playlists", "user_id", "TEXT");
-    addColumnIfMissing("play_history", "user_id", "TEXT");
-    addColumnIfMissing("downloads", "user_id", "TEXT");
-    // The old single-row player state is a transient playback position; per-user state
-    // replaces it wholesale, so there is nothing worth migrating.
-    db.exec("DROP TABLE IF EXISTS player_state");
-    db.exec("DROP TABLE IF EXISTS users");
-    db.exec("DROP TABLE IF EXISTS sessions");
+    if (current < 2) {
+      // These steps are all idempotent, and a database created before this migration is
+      // still at user_version 0 while already holding the v1 tables — so they run
+      // whenever v2 is not recorded.
+      addColumnIfMissing("playlists", "user_id", "TEXT");
+      addColumnIfMissing("play_history", "user_id", "TEXT");
+      addColumnIfMissing("downloads", "user_id", "TEXT");
+      // The old single-row player state is a transient playback position; per-user state
+      // replaces it wholesale, so there is nothing worth migrating.
+      db.exec("DROP TABLE IF EXISTS player_state");
+      db.exec("DROP TABLE IF EXISTS users");
+      db.exec("DROP TABLE IF EXISTS sessions");
+    }
+    if (current < 3) {
+      db.exec(`
+        INSERT OR IGNORE INTO library_tracks (user_id, track_id, added_at)
+          SELECT d.user_id, d.track_id, COALESCE(d.finished_at, d.created_at)
+            FROM downloads d JOIN tracks t ON t.id = d.track_id
+           WHERE d.user_id IS NOT NULL;
+        INSERT OR IGNORE INTO library_tracks (user_id, track_id, added_at)
+          SELECT dt.user_id, d.track_id, COALESCE(d.finished_at, d.created_at)
+            FROM download_targets dt JOIN downloads d ON d.id = dt.job_id JOIN tracks t ON t.id = d.track_id;
+        INSERT OR IGNORE INTO library_tracks (user_id, track_id, added_at)
+          SELECT p.user_id, pt.track_id, pt.added_at
+            FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id JOIN tracks t ON t.id = pt.track_id
+           WHERE p.user_id IS NOT NULL;
+        INSERT OR IGNORE INTO download_requesters (job_id, user_id)
+          SELECT id, user_id FROM downloads WHERE user_id IS NOT NULL AND status IN ('queued','running');
+      `);
+    }
     db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
   });
-  log("db", `schema migrated to v${SCHEMA_VERSION} (user data now per-account)`);
+  log("db", `schema migrated to v${SCHEMA_VERSION} (one library per account)`);
 }
 
 /**

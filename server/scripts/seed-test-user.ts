@@ -55,6 +55,9 @@ function removeUser(email: string): boolean {
     db.query("DELETE FROM playlists WHERE user_id = ?").run(user.id);
     db.query("DELETE FROM play_history WHERE user_id = ?").run(user.id);
     db.query("DELETE FROM user_track_plays WHERE user_id = ?").run(user.id);
+    // its library: a song only it had becomes everyone's again (library.ts inLibraryOf)
+    db.query("DELETE FROM library_tracks WHERE user_id = ?").run(user.id);
+    db.query("DELETE FROM download_requesters WHERE user_id = ?").run(user.id);
     db.query("DELETE FROM player_states WHERE user_id = ?").run(user.id);
     db.query("DELETE FROM device_tokens WHERE user_id = ?").run(user.id);
     // whole-playlist imports (their tracks cascade, but say so rather than rely on it)

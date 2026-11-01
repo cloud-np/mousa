@@ -69,23 +69,32 @@ QueueItem { "index": "int", "track": Track }
 SearchResult {                // a YouTube result that is NOT a library track yet
   "videoId": "string", "title": "string", "rawTitle": "string", "artist": "string",
   "channel": "string | null", "durationMs": 214000, "thumbnailUrl": "string|null",
-  "downloaded": false, "trackId": "int | null", "viewCount": "int | null",
+  "downloaded": false, "trackId": "int | null",  // set when it is in the caller's library
+  "viewCount": "int | null",
   "score": "number"
 }
 ```
 
 ## Library
 
+Each account has a library of its own: the songs it downloaded (search, Discover, imports)
+or put in one of its playlists. A song another account downloaded is not listed, counted,
+marked as downloaded or picked by autoplay for it — until it asks for that song too, which
+needs no second download (`POST /api/downloads` adds it at once). Songs a scan found in a
+folder (`source: "local"`: Lidarr's folder, files dropped in the music folder) are in every
+account's library. Playlists, queues and `GET /api/tracks/{id}` (and its stream and cover)
+still reach any track, so nothing an account already has stops playing.
+
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/health` | – | `{"ok":true,"version":"1.0.0","build":"3f2a…","musicDir":"...","ytdlp":true,"activeDownloads":2,"scan":ScanState}` — `scan.scanning` tells a client whether the library it just read is complete; `build` names the web client the server hands out (as the stream's `hello`) |
-| GET | `/api/tracks` | `?q=&sort=added\|title\|artist\|album\|plays\|duration&order=asc\|desc&limit=500&offset=0` | `{"tracks":[Track],"total":42}` — `missing` tracks are left out. `sort=album`: by album (then album artist), and inside an album by disc, then track number. `sort=artist` orders each artist's albums the same way. `limit` is 1..2000; a non-numeric `limit`/`offset` falls back to the default and fractions are truncated |
-| GET | `/api/artists` | – | `{"artists":[{"name":"...","trackCount":9,"albumCount":2}]}` (`missing` tracks not counted) |
-| GET | `/api/recent` | `?limit=20` | `{"tracks":[Track]}` — this account's play history, newest first, one entry per track, `missing` tracks left out |
+| GET | `/api/tracks` | `?q=&sort=added\|title\|artist\|album\|plays\|duration&order=asc\|desc&limit=500&offset=0` | `{"tracks":[Track],"total":42}` — the caller's library; `missing` tracks are left out. `sort=album`: by album (then album artist), and inside an album by disc, then track number. `sort=artist` orders each artist's albums the same way. `limit` is 1..2000; a non-numeric `limit`/`offset` falls back to the default and fractions are truncated |
+| GET | `/api/artists` | – | `{"artists":[{"name":"...","trackCount":9,"albumCount":2}]}` — in the caller's library (`missing` tracks not counted) |
+| GET | `/api/recent` | `?limit=20` | `{"tracks":[Track]}` — this account's play history, newest first, one entry per track, `missing` tracks and songs no longer in its library left out |
 | GET | `/api/tracks/{id}` | – | `Track` (also for a `missing` one) |
-| DELETE | `/api/tracks/{id}` | `?files=true` also unlinks the audio file and a cached cover no other track uses | `{"deleted":true}`; `409 read_only` for a `readOnly` track (remove it in Lidarr instead — the next scan would bring the row back) |
+| DELETE | `/api/tracks/{id}` | `?files=true` also unlinks the audio file and a cached cover no other track uses | `{"deleted":true}`. A downloaded song another account has too only leaves the caller's library and playlists (the file stays); otherwise the track goes for everyone. `404 not_found` for a song not in the caller's library; `409 read_only` for a `readOnly` track (remove it in Lidarr instead — the next scan would bring the row back) |
 | POST | `/api/library/scan` | `?async=1` answers `202 {"accepted":true,"scan":ScanState}` at once and scans in the background | `ScanReport` — rescans MUSIC_DIR and every library folder. A scan asked for while one runs is queued to run once more afterwards (every request meanwhile shares that re-run), never dropped |
-| GET | `/api/stats` | – | `{"tracks":42,"playlists":4,"bytes":123456789,"downloadsActive":1}` (`missing` tracks not counted) |
+| GET | `/api/stats` | – | `{"tracks":42,"playlists":4,"bytes":123456789,"downloadsActive":1}` — the caller's library, playlists and downloads (`missing` tracks not counted) |
 
 ```jsonc
 ScanReport {
@@ -148,10 +157,10 @@ ScanState {
 | --- | --- | --- | --- |
 | GET | `/api/search` | `?q=daft+punk+instant&limit=20` — searches **YouTube Music** (`https://music.youtube.com` / yt-dlp `ytsearch`) | `{"query":"...","results":[SearchResult]}` |
 | GET | `/api/suggest` | `?q=daft` | `{"suggestions":["daft punk","daft punk instant crush"]}` (best-effort, may be empty) |
-| POST | `/api/downloads` | `{"videoIds":["a5uQ..."],"playlistId":null}` or `{"query":"..."}` (downloads the top match). `videoIds` entries are 11-character YouTube ids or `{"videoId","title","artist","thumbnailUrl"}` objects | `{"jobs":[DownloadJob]}` — tracks already in the library produce no job |
-| GET | `/api/downloads` | `?status=queued\|running\|done\|error\|all` (default `all`) | `{"jobs":[DownloadJob],"active":1}` |
-| DELETE | `/api/downloads/{id}` | cancels a queued job or dismisses a finished one | `{"deleted":true}` |
-| POST | `/api/downloads/clear` | `{"status":"done\|error\|all"}` | `{"cleared":7}` |
+| POST | `/api/downloads` | `{"videoIds":["a5uQ..."],"playlistId":null}` or `{"query":"..."}` (downloads the top match). `videoIds` entries are 11-character YouTube ids or `{"videoId","title","artist","thumbnailUrl"}` objects | `{"jobs":[DownloadJob],"inLibrary":[{"videoId":"a5uQ...","trackId":12}]}` — a song already on the server (whoever downloaded it) produces no job: it goes into the caller's library at once and is listed in `inLibrary` |
+| GET | `/api/downloads` | `?status=queued\|running\|done\|error\|all` (default `all`) | `{"jobs":[DownloadJob],"active":1}` — the jobs the caller asked for |
+| DELETE | `/api/downloads/{id}` | cancels a queued job or dismisses a finished one (one another account started only leaves the caller's list) | `{"deleted":true}`; `404` for a job the caller did not ask for |
+| POST | `/api/downloads/clear` | `{"status":"done\|error\|all"}` | `{"cleared":7}` — from the caller's list |
 
 ```jsonc
 DownloadJob {
@@ -176,7 +185,8 @@ Behaviour the implementation must follow:
   it, and the matched tracks of an import into it.
 - One job per video. Queueing a video that is already queued or running (two imports that
   share a song, say) adds another target playlist to the existing job; the finished track
-  lands in **every** playlist that asked for it, at the position each one asked for.
+  lands in **every** playlist that asked for it, at the position each one asked for, and in
+  the library of every account that asked for it.
 - A malformed video id is `400 invalid_field` — nothing is handed to yt-dlp.
 - When yt-dlp is not available, a request that would need a download is refused with
   `503 ytdlp_unavailable` (the message says how to fix it). `GET /api/health` reports
@@ -260,7 +270,7 @@ What a device downloads to play this account's music without the server.
 
 | Method | Path | Query | Returns |
 | --- | --- | --- | --- |
-| GET | `/api/sync/manifest` | `?library=1` also includes the whole library | `SyncManifest` |
+| GET | `/api/sync/manifest` | `?library=1` also includes the account's whole library | `SyncManifest` |
 
 ```jsonc
 SyncManifest {
@@ -268,8 +278,9 @@ SyncManifest {
                   "trackIds": [12, 7, 40] }],       // playlist order
   "tracks": [Track],              // each track the playlists reference, once — the same objects
                                   // GET /api/playlists/{id} returns, `missing` included
-  "libraryTrackIds": [40, 12, 9]  // only with ?library=1: every track whose file is present,
-                                  // newest first; their Track objects are in `tracks` too
+  "libraryTrackIds": [40, 12, 9]  // only with ?library=1: every track in the account's library
+                                  // whose file is present, newest first; their Track objects
+                                  // are in `tracks` too
 }
 ```
 

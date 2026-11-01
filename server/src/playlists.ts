@@ -1,6 +1,6 @@
 /** Playlist CRUD on top of the playlist_tracks join table. */
 import { db, toTrack, tx, type ExportTrack, type TrackRow } from "./db.ts";
-import { getTrack, getTracksByIds } from "./library.ts";
+import { addToLibrary, getTrack, getTracksByIds, inLibraryOf } from "./library.ts";
 import type { Playlist, SyncManifest } from "./types.ts";
 
 interface PlaylistRow {
@@ -91,8 +91,8 @@ const OWN_ENTRIES = `
  * Everything a device needs to keep this account's music offline, in a fixed number of
  * queries however many playlists and tracks there are: the playlists with their track ids in
  * playlist order, and each referenced track once (the same Track objects GET
- * /api/playlists/{id} returns, `missing` flag included). `includeLibrary` adds the whole
- * library — every track whose file is present — and its ids newest first.
+ * /api/playlists/{id} returns, `missing` flag included). `includeLibrary` adds the account's
+ * whole library — every track in it whose file is present — and its ids newest first.
  */
 export function syncManifest(userId: string, includeLibrary = false): SyncManifest {
   const playlists = db
@@ -107,9 +107,9 @@ export function syncManifest(userId: string, includeLibrary = false): SyncManife
   const referenced = `SELECT pt.track_id ${OWN_ENTRIES}`;
   const rows = (
     includeLibrary
-      ? db.query(`SELECT * FROM tracks WHERE missing = 0 OR id IN (${referenced}) ORDER BY id`)
-      : db.query(`SELECT * FROM tracks WHERE id IN (${referenced}) ORDER BY id`)
-  ).all(userId) as TrackRow[];
+      ? db.query(`SELECT * FROM tracks t WHERE (t.missing = 0 AND ${inLibraryOf("t")}) OR t.id IN (${referenced}) ORDER BY t.id`).all(userId, userId)
+      : db.query(`SELECT * FROM tracks WHERE id IN (${referenced}) ORDER BY id`).all(userId)
+  ) as TrackRow[];
 
   const manifest: SyncManifest = {
     playlists: playlists.map((p) => ({ id: p.id, name: p.name, updatedAt: p.updated_at, trackIds: trackIds.get(p.id) ?? [] })),
@@ -117,7 +117,9 @@ export function syncManifest(userId: string, includeLibrary = false): SyncManife
   };
   if (includeLibrary) {
     // the library's own "newest first" (GET /api/tracks, sort=added)
-    const library = db.query("SELECT id FROM tracks WHERE missing = 0 ORDER BY added_at DESC, id DESC").all() as { id: number }[];
+    const library = db
+      .query(`SELECT id FROM tracks t WHERE t.missing = 0 AND ${inLibraryOf("t")} ORDER BY t.added_at DESC, t.id DESC`)
+      .all(userId) as { id: number }[];
     manifest.libraryTrackIds = library.map((t) => t.id);
   }
   return manifest;
@@ -244,6 +246,8 @@ export function addTracksToPlaylist(
     }
     added = fresh.length;
     db.query("UPDATE playlists SET updated_at = ? WHERE id = ?").run(now, playlistId);
+    // a song in one of your playlists is in your library
+    addToLibrary(userId, fresh);
   });
 
   return { added, skipped };

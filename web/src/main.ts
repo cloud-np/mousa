@@ -1079,7 +1079,7 @@ document.addEventListener("click", (event) => {
           toast(READ_ONLY_MESSAGE, "error");
           return;
         }
-        if (!window.confirm("Delete this track from the library and remove the audio file?")) return;
+        if (!window.confirm("Delete this song from your library? Its audio file goes too, unless another account has the song.")) return;
         try {
           await api.deleteTrack(id as number, true);
         } catch (err) {
@@ -1109,7 +1109,7 @@ document.addEventListener("click", (event) => {
       const videoId = target.dataset.video ?? "";
       const result = searchResultFor(videoId);
       stopAnd(async () => {
-        await api.download({
+        const { jobs, inLibrary = [] } = await api.download({
           videoIds: [
             {
               videoId,
@@ -1119,6 +1119,16 @@ document.addEventListener("click", (event) => {
             },
           ],
         });
+        // someone else downloaded it already: it is in this library now, nothing to wait for
+        const ready = inLibrary.find((entry) => entry.videoId === videoId);
+        if (jobs.length === 0 && ready) {
+          setState({
+            searchResults: getState().searchResults.map((r) => (r.videoId === videoId ? { ...r, downloaded: true, trackId: ready.trackId } : r)),
+          });
+          toast("Added to your library", "ok");
+          await Promise.all([refreshLibrary(), refreshHome()]);
+          return;
+        }
         toast("Queued for download", "ok");
         await refreshDownloads();
         setState({ view: "downloads" });
@@ -1567,8 +1577,8 @@ document.addEventListener("click", (event) => {
       const name = (document.getElementById("account-name") as HTMLInputElement | null)?.value.trim() || "Listener";
       const email = (document.getElementById("account-email") as HTMLInputElement | null)?.value.trim() ?? "";
       const password = (document.getElementById("account-password") as HTMLInputElement | null)?.value ?? "";
-      if (!email || password.length < 8) {
-        toast("Enter an email and a password of at least 8 characters", "error");
+      if (!email || password.length < 4) {
+        toast("Enter an email and a password of at least 4 characters", "error");
         break;
       }
       const fromPage = onSignInPage();

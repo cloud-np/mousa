@@ -270,7 +270,7 @@ async function scenarios(root: string): Promise<void> {
       expect(player.getState(USER).queue.map((q) => q.track.id)).toEqual(ids);
       expect(lib.listTracks().total).toBe(totalBefore - 11 + 1);
       expect(lib.stats(USER).tracks).toBe(totalBefore - 11 + 1);
-      expect(lib.artists().some((a) => a.name === "System of a Down")).toBe(false);
+      expect(lib.artists(USER).some((a) => a.name === "System of a Down")).toBe(false);
       expect(lib.getTrack(ids[0]!)?.missing).toBe(true);
     });
 
