@@ -12,7 +12,7 @@
  */
 import type { Playlist, SearchResult } from "../../server/src/types.ts";
 import { coverUrl, type Track } from "./api.ts";
-import { isCached } from "./offline.ts";
+import { isCached, isQueued, listDownloadState, manifestPlaylist } from "./offline.ts";
 import { placeAtPoint, placeBeside, placeUnder } from "./placement.ts";
 import { getState, subscribe } from "./store.ts";
 import { filterWords, textMatches } from "./text-filter.ts";
@@ -34,24 +34,47 @@ function cover(url: string | null, name: string): string {
     : `<div class="art art-sm art-fallback">${esc(name.slice(0, 1).toUpperCase())}</div>`;
 }
 
+/** Where a song stands on this device: downloaded, waiting for its download, or neither. */
+function onDevice(id: number): Pick<TrackPlace, "stored" | "queued"> {
+  return { stored: isCached(id), queued: isQueued(id) };
+}
+
 function trackMenu(track: Track, place: TrackPlace = {}): Menu {
-  const entries = trackMenuEntries(track, place);
+  const entries = trackMenuEntries(track, { ...onDevice(track.id), ...place });
   return {
     head: { art: cover(coverUrl(track), track.title), title: track.title, sub: [track.artist || "Unknown artist", track.album].filter(Boolean).join(" · ") },
     entries,
   };
 }
 
+/**
+ * A playlist's download entry, as its page's Download button: stop while its songs download,
+ * remove once every one is here, else download them all. Its songs as the open page or the
+ * offline manifest know them; unknown, "Download all" (main.ts fetches them).
+ */
+function playlistDownloadEntry(id: number, tracks: readonly Track[] | null): MenuItem {
+  const state = tracks ? listDownloadState(tracks, isCached, isQueued) : null;
+  if (state && state.queued > 0) return { label: "Stop downloading", icon: "close", action: "cancel-playlist-downloads", data: { id } };
+  if (state && state.total > 0 && state.stored === state.total) {
+    return { label: "Remove downloads", icon: "cloudOff", action: "remove-playlist-downloads", data: { id } };
+  }
+  return { label: "Download all", icon: "download", action: "download-playlist", data: { id } };
+}
+
 function playlistMenu(playlist: Playlist): Menu {
   const id = playlist.id;
   const entries: MenuEntry[] = [];
   if (playlist.trackCount > 0) {
+    const open = getState().currentPlaylist;
+    const tracks = open?.playlist.id === id ? open.tracks : (manifestPlaylist(id)?.tracks ?? null);
     entries.push(
       { label: "Play", icon: "play", action: "play-all", data: { source: "playlist", id } },
       { label: "Shuffle play", icon: "shuffle", action: "shuffle-play", data: { source: "playlist", id } },
       SEPARATOR,
       { label: "Play next", icon: "queue", action: "queue-next-playlist", data: { id } },
       { label: "Add to queue", icon: "queueAdd", action: "queue-add-playlist", data: { id } },
+      SEPARATOR,
+      playlistDownloadEntry(id, tracks),
       SEPARATOR,
     );
   }
@@ -163,13 +186,13 @@ function menuFor(target: Element): Menu | null {
   }
   if (target.closest('[data-action="now-playing-menu"], #playerbar .pb-left')) {
     const track = state.player?.track;
-    return track ? trackMenu(track, { stored: isCached(track.id) }) : null;
+    return track ? trackMenu(track) : null;
   }
   const queued = target.closest<HTMLElement>("#queue .queue-row[data-index]");
   if (queued) {
     const index = Number(queued.dataset.index);
     const item = state.player?.queue.find((q) => q.index === index);
-    return item ? trackMenu(item.track, { queueIndex: index, current: queued.classList.contains("current"), stored: isCached(item.track.id) }) : null;
+    return item ? trackMenu(item.track, { queueIndex: index, current: queued.classList.contains("current") }) : null;
   }
   const list = target.closest<HTMLElement>('[data-action="open-playlist"][data-id], [data-action="playlist-menu"][data-id]');
   if (list) {
@@ -189,7 +212,7 @@ function menuFor(target: Element): Menu | null {
     if (!track) return null;
     const page = row.closest<HTMLElement>("[data-playlist-id]");
     const playlist = page?.dataset.playlistId ?? row.dataset.playlist;
-    return trackMenu(track, { playlistId: playlist ? Number(playlist) : undefined, stored: isCached(track.id) });
+    return trackMenu(track, { playlistId: playlist ? Number(playlist) : undefined });
   }
   return null;
 }

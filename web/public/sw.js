@@ -7,7 +7,7 @@
  * container down nginx says 502, and the app (which can play downloaded music) is far more
  * use than that page.
  *
- * Covers (GET /api/tracks/:id/cover): from the cache the offline sync manager
+ * Covers (GET /api/tracks/:id/cover): from the cache the download manager
  * (web/src/offline.ts) fills for downloaded tracks, keyed by the bare path — the ?token= of
  * the request is not part of the key. A miss goes to the network and is NOT kept: this
  * worker only reads that cache. offline.ts is its one writer, and deletes a track's cover

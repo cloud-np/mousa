@@ -3,29 +3,30 @@
  * saw (library, playlists, player), so it opens and plays with the server out of reach.
  *
  * IndexedDB, three object stores:
- *  - `audio_meta`  {id, version, size, mime, savedAt, unwantedSince} — small, read whole at boot
+ *  - `audio_meta`  {id, size, mime, savedAt, pinned, track} — small, read whole at boot
  *  - `audio_blobs` {id, blob} — the files themselves, read one at a time
  *  - `snapshots`   {key, value, savedAt} — keys are `${accountId}:${name}`
  *
  * Audio is keyed by library track id and shared by every account on the device (a track is
- * the same file whoever plays it). Nothing here imports app modules, and every call degrades
- * to "nothing stored" when IndexedDB is unavailable (private mode, blocked storage).
+ * the same file whoever plays it), so each song is stored once. Nothing here imports app
+ * modules (a type only), and every call degrades to "nothing stored" when IndexedDB is
+ * unavailable (private mode, blocked storage).
  */
+import type { Track } from "./api.ts";
 
 export interface AudioMeta {
   id: number;
-  /** `${fileSize}` as the server reported it; a different size means a new file. */
-  version: string;
   size: number;
   mime: string;
   savedAt: number;
-  /** When the track was found to be in no playlist (the 72 h grace starts); null otherwise. */
-  unwantedSince: number | null;
   /**
-   * When a play of the track last started on this device. Rows saved before this field existed
-   * lack it (read as null); it is an extra property of the stored object, so no schema change.
+   * Someone downloaded it ("Download", a playlist's "Download all"). Rows without it were stored
+   * by the old automatic downloads, and offline.ts deletes them at load. Fields are extra
+   * properties of the stored object, so no schema change.
    */
-  lastPlayedAt?: number | null;
+  pinned?: boolean;
+  /** The song as the app knew it when it was downloaded: lists it with the server out of reach. */
+  track?: Track;
 }
 
 const DB_NAME = "mousa";
@@ -180,21 +181,16 @@ export const localDb = {
     await done(tx);
   },
 
-  /** Update metadata only (e.g. unwantedSince). */
-  async putAudioMeta(meta: AudioMeta): Promise<void> {
-    const db = await open();
-    if (!db) return;
-    const tx = db.transaction(META, "readwrite");
-    tx.objectStore(META).put(meta);
-    await done(tx).catch(() => undefined);
-  },
-
-  async deleteAudio(id: number): Promise<void> {
+  /** Delete stored files and their metadata, in one transaction however many. */
+  async deleteAudios(ids: readonly number[]): Promise<void> {
+    if (ids.length === 0) return;
     const db = await open();
     if (!db) return;
     const tx = db.transaction([META, BLOBS], "readwrite");
-    tx.objectStore(BLOBS).delete(id);
-    tx.objectStore(META).delete(id);
+    for (const id of ids) {
+      tx.objectStore(BLOBS).delete(id);
+      tx.objectStore(META).delete(id);
+    }
     await done(tx).catch(() => undefined);
   },
 

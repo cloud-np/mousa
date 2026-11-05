@@ -266,7 +266,9 @@ counted in `skipped`; only the tracks actually added move the rest along. So wit
 
 ## Offline sync
 
-What a device downloads to play this account's music without the server.
+What a device keeps so the account's playlists open without the server. It decides nothing
+about downloads: a device downloads only the songs someone asks for (from
+`/api/tracks/{id}/stream`, stored once per track id).
 
 | Method | Path | Query | Returns |
 | --- | --- | --- | --- |
@@ -286,8 +288,7 @@ SyncManifest {
 
 - Only the caller's own playlists, as in `GET /api/playlists`.
 - One answer for everything, at a fixed handful of queries however many playlists and tracks
-  there are: a device compares `updatedAt` and the track ids with what it holds, then fetches
-  the audio it lacks from `/api/tracks/{id}/stream`.
+  there are.
 
 ## Spotify import
 

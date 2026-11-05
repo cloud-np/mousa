@@ -27,8 +27,10 @@ export interface TrackPlace {
   queueIndex?: number;
   /** that entry is the one that plays */
   current?: boolean;
-  /** the song's audio is stored on this device, so it can be removed from it */
+  /** the song is downloaded to this device, so it can be removed from it */
   stored?: boolean;
+  /** the song waits for a download to this device (or is downloading now) */
+  queued?: boolean;
 }
 
 /** What a song's menu offers, in order; pure so a test can check it. */
@@ -51,8 +53,11 @@ export function trackMenuEntries(track: Track, place: TrackPlace = {}): MenuEntr
     entries.push({ label: "Remove from queue", icon: "close", action: "remove-queue", data: { index: place.queueIndex } });
   }
   if (track.artist) entries.push(SEPARATOR, { label: `Play ${track.artist}`, icon: "person", action: "play-artist", data: { artist: track.artist } });
-  // frees space on this device only: the song stays in the library (and downloads again if played)
+  // this device only: the song stays in the library. Stored once, so it is downloaded (or not)
+  // in every playlist that holds it
   if (place.stored) entries.push(SEPARATOR, { label: "Remove download", icon: "cloudOff", action: "remove-download", data: { id } });
+  else if (place.queued) entries.push(SEPARATOR, { label: "Cancel download", icon: "close", action: "cancel-download", data: { id } });
+  else if (!track.missing) entries.push(SEPARATOR, { label: "Download", icon: "download", action: "download-track", data: { id } });
   // an external (read-only) library's tracks can be played, never deleted here
   if (!track.readOnly) entries.push(SEPARATOR, { label: "Delete from library", icon: "trash", action: "delete-track", data: { id }, danger: true });
   return entries;

@@ -862,6 +862,22 @@ async function library({ app }: Ctx): Promise<void> {
     hidden && (await app.is("!document.querySelector('#view .track-row').hidden && document.querySelector('#view .playlist-nomatch').hidden", 3_000)),
   );
 
+  // downloads to this device: Download all stores the song (IndexedDB), and its menu takes it off again
+  await app.type("#playlist-filter", "");
+  await app.click('#view .dl-button[data-action="download-playlist"]');
+  check(
+    "Download all puts the playlist's songs on this device: the row and the button say so",
+    await app.is("document.querySelector('#view .track-row')?.classList.contains('cached') && document.querySelector('#view .dl-button')?.classList.contains('on')", 10_000),
+  );
+  await app.rightClick("#view .track-row", 0);
+  const removable = await app.is(`!document.getElementById('ctxmenu').hidden && !!document.querySelector('#ctxmenu [data-action="remove-download"]')`, 3_000);
+  if (removable) await app.click('#ctxmenu [data-action="remove-download"]');
+  check(
+    "…and Remove download in the song's menu takes it off the device",
+    removable &&
+      (await app.is("!document.querySelector('#view .track-row').classList.contains('cached') && document.querySelector('#view .dl-button')?.dataset.action === 'download-playlist'", 5_000)),
+  );
+
   app.answerDialog(true);
   await app.click('[data-action="delete-playlist"]');
   const gone = await app.is(`fetch('/api/playlists/${created.id}').then((r) => r.status === 404)`);

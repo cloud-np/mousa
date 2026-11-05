@@ -2386,7 +2386,8 @@ body[data-auth="gate"] .gate {
 
 /* ---------------------------------------------------------------- offline (this device)
    offline-ui.ts: the strip shown while the server is out of reach, the marks on tracks
-   stored on this device, and the "Offline on this device" panel in the account dialog. */
+   downloaded to this device (or waiting to be), a playlist's Download button, and the
+   "Downloads on this device" panel in the account dialog. */
 
 /* In the page's flow above everything else, so it covers nothing: the app (and the queue
    drawer) shrink by its measured height, --net-h. It takes the iOS status-bar inset over
@@ -2444,6 +2445,49 @@ body[data-auth="gate"] .netbar {
   background: var(--accent);
   -webkit-mask: var(--offline-mark) center / contain no-repeat;
   mask: var(--offline-mark) center / contain no-repeat;
+}
+
+/* Waiting to download to this device: a dimmed download arrow in the same place. */
+.track-row.queued .t-artist::before,
+.card.queued .card-sub::before,
+.queue-row.queued .col-main > .small::before {
+  --queued-mark: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M19 9h-4V3H9v6H5l7 7 7-7zM5 18v2h14v-2H5z'/%3E%3C/svg%3E");
+  content: "";
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 5px;
+  vertical-align: -1px;
+  background: var(--text-dim);
+  -webkit-mask: var(--queued-mark) center / contain no-repeat;
+  mask: var(--queued-mark) center / contain no-repeat;
+}
+
+/* A playlist's Download button: "Download all", the progress while its songs download
+   (pressing it then stops them), "Downloaded" (.on, in the accent) once all of them are here. */
+.dl-button {
+  font-variant-numeric: tabular-nums;
+}
+.dl-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.dl-button.busy svg {
+  animation: dl-pulse 1.2s ease-in-out infinite;
+}
+.dl-short {
+  display: none;
+}
+@keyframes dl-pulse {
+  50% {
+    opacity: 0.35;
+    transform: translateY(1px);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dl-button.busy svg {
+    animation: none;
+  }
 }
 
 /* The server is out of reach and this one is not stored here: listed, but it cannot play. */
@@ -3263,10 +3307,20 @@ body[data-auth="gate"] .netbar {
     padding: 7px 12px;
     font-size: 13.5px;
   }
-  /* Rename and Delete are in the "⋯" sheet: Play, Shuffle and it fit one row */
+  /* Rename and Delete are in the "⋯" sheet: Play, Shuffle, Download and it fit one row */
   .playlist-head [data-action="rename-playlist"],
   .playlist-head [data-action="delete-playlist"] {
     display: none;
+  }
+  /* Download is an icon here (its name is its aria-label), with the count while it downloads */
+  .playlist-head .dl-button .dl-label {
+    display: none;
+  }
+  .playlist-head .dl-button .dl-short {
+    display: inline;
+  }
+  .playlist-head .dl-button:not(.busy) {
+    padding: 7px 9px;
   }
 
   /* ---- the mini player, docked above the tabs */

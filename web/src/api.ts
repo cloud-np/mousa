@@ -358,6 +358,8 @@ export const api = {
     if (params.limit) search.set("limit", String(params.limit));
     return request<{ tracks: Track[]; total: number }>(`/api/tracks?${search}`);
   },
+  /** One song (a download queued in an earlier visit that only kept its id). */
+  track: (id: number) => request<Track>(`/api/tracks/${id}`),
   artists: () => request<{ artists: { name: string; trackCount: number; albumCount: number }[] }>("/api/artists"),
 
   // the server answers only once the whole scan is done, which can take minutes on a first run
@@ -533,7 +535,7 @@ export const api = {
   playerSync: (payload: PlayerSyncRequest) =>
     request<PlayerState>("/api/player/sync", { method: "PUT", body: JSON.stringify(payload) }),
 
-  /** Everything this account's playlists hold, in one answer: what a device downloads for offline use. */
+  /** Everything this account's playlists hold, in one answer: lets playlists open with the server out of reach. */
   syncManifest: (includeLibrary = false) =>
     request<SyncManifest>(`/api/sync/manifest${includeLibrary ? "?library=1" : ""}`, {}, 30_000),
 

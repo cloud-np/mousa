@@ -694,7 +694,7 @@ on("PUT", "/api/playlists/:id/order", async ({ req, params, userId }) => {
 // ---------------------------------------------------------------- offline sync
 
 /**
- * What a device downloads to play this account's music without the server: every playlist
+ * What a device keeps to open this account's playlists without the server: every playlist
  * (track ids in order) and each track they hold, once, in one answer instead of a request
  * per playlist. `?library=1` adds the whole library.
  */

@@ -1,5 +1,5 @@
 /**
- * Play-order arithmetic shared by the audio engine, the offline sync manager, the local
+ * Play-order arithmetic shared by the audio engine, the download manager (offline.ts), the local
  * (offline) transport and the queue view. Pure functions over a PlayerState: no DOM, no
  * network, no imports beyond types — so any module can use them without a cycle.
  */
@@ -55,7 +55,7 @@ export function pickAdjacent(
 
 /**
  * Track ids that will play after the current one, in play order, at most `limit` of them
- * (wrapping only with repeat all). Used to decide what to prepare and download first.
+ * (wrapping only with repeat all). Used to decide which downloaded copies to have ready.
  */
 export function upcomingTrackIds(state: PlayerState, limit: number): number[] {
   const order = playOrderOf(state);

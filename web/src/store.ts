@@ -11,7 +11,7 @@ import { api, isNetworkError, NetworkError } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb } from "./local-db.ts";
 import type { DiscoverState } from "./discover.ts";
-import { manifestPlaylist, manifestTracks, requestSync } from "./offline.ts";
+import { manifestPlaylist, manifestTracks, requestSync, storedTracks } from "./offline.ts";
 import { isTrackSortKey, sortedIndices, type TrackSort } from "../../server/src/track-sort.ts";
 
 /** A CSV / JSON export read from a file picker. */
@@ -118,7 +118,7 @@ export interface AppState {
   reachable: boolean;
   /** local-player.ts: the device is driving playback itself (offline, or reconciling after) */
   localMode: boolean;
-  /** bumped whenever offline.ts stores or drops a track, so views can redraw "downloaded" marks */
+  /** bumped whenever offline.ts stores or drops a track or its queue moves, so views can redraw "downloaded" marks */
   offlineRev: number;
   /** The Discover page: its shelves and the pages opened from it (discover.ts). */
   discover: DiscoverState;
@@ -410,14 +410,14 @@ function flushPlayer(again = false): void {
   saveSnapshot(account, "player", { ...player, positionMs, positionUpdatedAt: now });
 }
 
-/** Two playlist lists differ in what the offline sync cares about (a list, its tracks). */
+/** Two playlist lists differ in what the offline manifest holds (a list, its tracks). */
 function playlistsChanged(before: Playlist[], after: Playlist[]): boolean {
   const signature = (list: Playlist[]) =>
     list.map((p) => `${p.id}:${p.updatedAt}:${p.trackCount}`).sort().join(",");
   return signature(before) !== signature(after);
 }
 
-/** A fresh playlist list: snapshot it, and have the offline sync re-plan if anything moved. */
+/** A fresh playlist list: snapshot it, and have the offline manifest re-read if anything moved. */
 function notePlaylists(account: string | null, playlists: Playlist[]): void {
   if (playlistsChanged(state.playlists, playlists)) requestSync("playlists");
   saveSnapshot(account, "playlists", playlists);
@@ -440,12 +440,14 @@ const LIBRARY_ORDER: Record<LibrarySort, (a: Track, b: Track) => number> = {
 
 /**
  * The Library with the server out of reach: Home's snapshot plus every track the offline
- * manifest knows (the account's playlists), filtered and sorted here as the server would.
+ * manifest knows (the account's playlists) and every song downloaded here, filtered and
+ * sorted here as the server would.
  */
 function offlineLibrary(): Pick<AppState, "library" | "libraryTotal"> {
   const byId = new Map<number, Track>();
   for (const track of state.home.tracks) byId.set(track.id, track);
   for (const [id, track] of manifestTracks()) if (!byId.has(id)) byId.set(id, track);
+  for (const track of storedTracks()) if (!byId.has(track.id)) byId.set(track.id, track);
   const needle = state.libraryFilter.trim().toLocaleLowerCase();
   const tracks = [...byId.values()].filter(
     (track) =>

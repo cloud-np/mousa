@@ -17,7 +17,7 @@ import { albumKey, getState, shownPlaylistTracks, type AppState, type StateKey, 
 import { sortLabel } from "../../server/src/track-sort.ts";
 import { jobWorking } from "./imports.ts";
 import { renderImportRegions, renderImportSkeleton } from "./import-view.ts";
-import { markOfflineRows, markPlayerCached, renderNetBar, renderOfflinePanel } from "./offline-ui.ts";
+import { markOfflineRows, markPlayerCached, playlistDownloadButton, renderNetBar, renderOfflinePanel } from "./offline-ui.ts";
 import { discoverViewKey, renderDiscover } from "./discover-view.ts";
 import { filterWords, trackMatches } from "./text-filter.ts";
 import { renderThemeView } from "./theme-view.ts";
@@ -608,6 +608,7 @@ function renderPlaylist(state: AppState): string {
       <div class="head-actions">
         <button class="btn primary" data-action="play-all" data-source="playlist" data-id="${playlist.id}">${icon("play")}<span>Play</span></button>
         <button class="btn" data-action="shuffle-play" data-source="playlist" data-id="${playlist.id}">${icon("shuffle")}<span>Shuffle</span></button>
+        ${playlistDownloadButton(playlist.id, tracks)}
         <button class="btn" data-action="rename-playlist" data-id="${playlist.id}">Rename</button>
         <button class="btn danger" data-action="delete-playlist" data-id="${playlist.id}">Delete</button>
         <button class="icon-btn" data-action="playlist-menu" data-id="${playlist.id}" title="More options" aria-label="More options for ${esc(playlist.name)}">${icon("more")}</button>
@@ -1689,8 +1690,8 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
       }
 
       ${
-        // this device's offline copies (offline-ui.ts draws and live-updates it)
-        account ? `<section id="offline-panel" class="offline-panel" aria-label="Offline on this device"></section>` : ""
+        // this device's downloads (offline-ui.ts draws and live-updates it)
+        account ? `<section id="offline-panel" class="offline-panel" aria-label="Downloads on this device"></section>` : ""
       }
 
       ${

@@ -1,22 +1,26 @@
 /**
- * The offline side of the UI: the "you're offline" strip, the "downloaded" marks on track
- * rows, and the "Offline on this device" panel in the account dialog.
+ * The offline side of the UI: the "you're offline" strip, the "downloaded" and "waiting to
+ * download" marks on track rows, a playlist's Download button, and the "Downloads on this
+ * device" panel in the account dialog.
  *
  * Self-installing: importing this module wires its own click handler (the `offline-*`
- * actions, which main.ts's handler has no case for) and its offline.ts listener. Marks are
- * applied to rows in place, like the "current" highlight, so a finished download never
- * rebuilds the page someone is typing into — it only toggles classes.
+ * actions, which main.ts's handler has no case for) and its offline.ts listener. Marks and
+ * the Download button are updated in place, like the "current" highlight, so a finished
+ * download never rebuilds the page someone is typing into — it only toggles classes.
  */
+import type { Track } from "./api.ts";
 import {
+  cancelAllDownloads,
   isCached,
-  offlineSettings,
+  isQueued,
+  listDownloadState,
   offlineStats,
   offlineRevision,
   onOfflineChange,
   removeAllDownloads,
   requestPersistentStorage,
-  setOfflineSettings,
-  type OfflineSettings,
+  retryDownloads,
+  type ListDownloadState,
   type OfflineStats,
 } from "./offline.ts";
 import { getState, setState, toast, type AppState } from "./store.ts";
@@ -52,16 +56,19 @@ window.addEventListener("resize", measureNetBar);
 // ---------------------------------------------------------------- downloaded marks
 
 function markRow(row: HTMLElement, trackId: number, reachable: boolean): void {
-  const cached = Number.isFinite(trackId) && isCached(trackId);
+  const known = Number.isFinite(trackId);
+  const cached = known && isCached(trackId);
   row.classList.toggle("cached", cached);
+  row.classList.toggle("queued", known && !cached && isQueued(trackId));
   // with the server out of reach only what is stored here can play
   row.classList.toggle("unavailable", !reachable && !cached);
 }
 
 /**
- * Mark the track rows and cards on screen (the view and the queue drawer) as downloaded,
- * or — while the server is out of reach — as unavailable. In place: called after a redraw
- * and whenever the stored set or reachability changes.
+ * Mark the track rows and cards on screen (the view and the queue drawer) as downloaded or
+ * waiting to download, or — while the server is out of reach — as unavailable, and bring the
+ * open playlist's Download button up to date. In place: called after a redraw and whenever
+ * the stored set, the queue or reachability changes.
  */
 export function markOfflineRows(reachable: boolean): void {
   document
@@ -70,6 +77,7 @@ export function markOfflineRows(reachable: boolean): void {
   document
     .querySelectorAll<HTMLElement>("#queue .queue-row[data-track]")
     .forEach((row) => markRow(row, Number(row.dataset.track), reachable));
+  markPlaylistDownload();
 }
 
 /** The player bar's "playing from this device" mark, beside the artist. */
@@ -77,6 +85,89 @@ export function markPlayerCached(state: AppState): void {
   const left = document.querySelector("#playerbar .pb-left");
   const track = state.player?.track ?? null;
   left?.classList.toggle("cached", !!track && isCached(track.id));
+}
+
+// ---------------------------------------------------------------- a playlist's Download button
+
+interface DownloadButton {
+  /** what pressing it does (main.ts) */
+  action: string;
+  /** "busy" while its songs download, "on" once all of them are here */
+  tone: string;
+  iconName: string;
+  label: string;
+  /** the phone's icon-only button says only this beside the icon (the progress), if anything */
+  short: string;
+  title: string;
+  disabled: boolean;
+}
+
+/** What a playlist's Download button does and says, from how its songs stand on this device. */
+function downloadButtonFor(state: ListDownloadState): DownloadButton {
+  if (state.queued > 0) {
+    const progress = `${state.stored} / ${state.total}`;
+    return {
+      action: "cancel-playlist-downloads",
+      tone: "busy",
+      iconName: "download",
+      label: `Downloading ${progress}`,
+      short: progress,
+      title: "Downloading to this device — press to stop",
+      disabled: false,
+    };
+  }
+  if (state.total > 0 && state.stored === state.total) {
+    return {
+      action: "remove-playlist-downloads",
+      tone: "on",
+      iconName: "offlinePin",
+      label: "Downloaded",
+      short: "",
+      title: "Every song is on this device — press to remove them",
+      disabled: false,
+    };
+  }
+  return {
+    action: "download-playlist",
+    tone: "",
+    iconName: "download",
+    label: "Download all",
+    short: "",
+    title:
+      state.total === 0
+        ? "Nothing here to download"
+        : state.stored > 0
+          ? `${state.stored} of ${state.total} songs are on this device — download the rest`
+          : "Download every song to this device",
+    disabled: state.total === 0,
+  };
+}
+
+function downloadButtonInner(button: DownloadButton): string {
+  return `${icon(button.iconName)}<span class="dl-label">${esc(button.label)}</span>${
+    button.short ? `<span class="dl-short">${esc(button.short)}</span>` : ""
+  }`;
+}
+
+/** A playlist page's Download button, as its songs stand now (markPlaylistDownload keeps it so). */
+export function playlistDownloadButton(playlistId: number, tracks: readonly Track[]): string {
+  const button = downloadButtonFor(listDownloadState(tracks, isCached, isQueued));
+  return `<button class="btn dl-button ${button.tone}" data-action="${button.action}" data-id="${playlistId}"
+                  title="${esc(button.title)}" aria-label="${esc(button.label)}"${button.disabled ? " disabled" : ""}>${downloadButtonInner(button)}</button>`;
+}
+
+/** Bring the open playlist's Download button up to date, in place (a download finished, the queue moved). */
+function markPlaylistDownload(): void {
+  const element = document.querySelector<HTMLButtonElement>("#view .dl-button[data-id]");
+  const open = getState().currentPlaylist;
+  if (!element || !open || Number(element.dataset.id) !== open.playlist.id) return;
+  const button = downloadButtonFor(listDownloadState(open.tracks, isCached, isQueued));
+  element.dataset.action = button.action;
+  element.className = `btn dl-button ${button.tone}`;
+  element.title = button.title;
+  element.setAttribute("aria-label", button.label);
+  element.disabled = button.disabled;
+  setHtml(element, downloadButtonInner(button));
 }
 
 // ---------------------------------------------------------------- account dialog panel
@@ -91,8 +182,8 @@ export function renderOfflinePanel(): void {
   if (!host) return;
   confirmingRemove = false;
   host.innerHTML = `
-    <h3 class="small">${icon("offlinePin")}<span>Offline on this device</span></h3>
-    <p class="small muted">Songs saved here keep playing when the server is out of reach. Only songs from your playlists are downloaded, as they play or come up next, and each is removed after 2 weeks without a play. To remove one now, right-click it (press and hold on a phone) and choose Remove download.</p>
+    <h3 class="small">${icon("offlinePin")}<span>Downloads on this device</span></h3>
+    <p class="small muted">Downloaded songs play without the server. Download a whole playlist with Download all on its page, or one song from its menu (right-click it, or press and hold on a phone). Each song is stored once, whatever playlists it is in, and stays until you remove it.</p>
     <div id="offline-stats" class="offline-stats"></div>
     <div id="offline-current" class="offline-current"></div>
     <div id="offline-controls" class="offline-controls"></div>`;
@@ -101,49 +192,42 @@ export function renderOfflinePanel(): void {
 
 /**
  * Redraw the open panel's parts, each only when its markup changed: a progress tick moves
- * the bar and the byte count, and leaves the switches (and a finger on one) alone.
+ * the bar and the byte count, and leaves the buttons (and a finger on one) alone.
  */
 function refreshOfflinePanel(): void {
   if (!document.getElementById("offline-panel")) return;
   const stats = offlineStats();
-  const settings = offlineSettings();
-  setHtml(document.getElementById("offline-stats"), statsHtml(stats, settings));
+  setHtml(document.getElementById("offline-stats"), statsHtml(stats));
   paintCurrent(document.getElementById("offline-current"), stats.downloading);
-  setHtml(document.getElementById("offline-controls"), controlsHtml(stats, settings));
+  setHtml(document.getElementById("offline-controls"), controlsHtml(stats));
 }
 
 /** Why downloading stopped, in plain words. */
-function blockedLabel(reason: string | null, settings: OfflineSettings): { text: string; tone: string } | null {
+function blockedLabel(reason: string | null): { text: string; tone: string } | null {
   switch (reason) {
     case null:
       return null;
     case "storage_full":
       return { text: "Storage is full", tone: "warn" };
-    case "paused":
-      return { text: "Paused", tone: "" };
     case "offline":
       return { text: "Waiting for the server", tone: "" };
     case "disabled":
-      return { text: settings.autoDownload ? "Not downloading in this browser" : "Automatic downloads are off", tone: "" };
+      return { text: "This browser can't keep downloads", tone: "warn" };
     default:
       return { text: reason, tone: "" };
   }
 }
 
-function statsHtml(stats: OfflineStats, settings: OfflineSettings): string {
+function statsHtml(stats: OfflineStats): string {
   const songs = `${stats.cachedCount} song${stats.cachedCount === 1 ? "" : "s"}`;
   const room = stats.quotaBytes ? ` <span class="muted">of ${fmtBytes(stats.quotaBytes)} available</span>` : "";
   const todo =
-    stats.pendingCount > 0
-      ? `${stats.pendingCount} more to download`
-      : stats.wantedCount > 0
-        ? "Everything is downloaded"
-        : settings.autoDownload && !stats.blockedReason
-          ? "Playlist songs download as they play or come up next"
-          : !settings.autoDownload
-            ? "Nothing new is downloaded; songs stream. What is here stays until it expires"
-            : "";
-  const blocked = blockedLabel(stats.blockedReason, settings);
+    stats.queuedCount > 0
+      ? `${stats.queuedCount} waiting to download`
+      : stats.cachedCount === 0
+        ? "Nothing downloaded yet"
+        : "";
+  const blocked = blockedLabel(stats.blockedReason);
   const status = [
     todo ? `<span>${esc(todo)}</span>` : "",
     blocked ? `<span class="pill ${blocked.tone}">${esc(blocked.text)}</span>` : "",
@@ -153,7 +237,7 @@ function statsHtml(stats: OfflineStats, settings: OfflineSettings): string {
     ${status ? `<div class="offline-status small muted">${status}</div>` : ""}
     ${
       stats.blockedReason === "storage_full"
-        ? `<p class="small muted">Remove some downloads, or free up space on this device. Songs download again as they play or come up next.</p>`
+        ? `<p class="small muted">Remove some downloads, or free up space on this device and try again. Nothing is deleted to make room.</p>`
         : ""
     }`;
 }
@@ -185,21 +269,13 @@ function paintCurrent(host: HTMLElement | null, current: OfflineStats["downloadi
   }
 }
 
-const SETTING_KEYS = ["autoDownload", "paused"] as const;
-
-function switchRow(key: keyof OfflineSettings, label: string, hint: string, on: boolean, disabled = false): string {
-  return `
-    <button class="switch-row" role="switch" aria-checked="${on}" data-action="offline-setting" data-key="${key}"${disabled ? " disabled" : ""}>
-      <span class="switch-text"><span>${esc(label)}</span><span class="small muted">${esc(hint)}</span></span>
-      <span class="switch" aria-hidden="true"></span>
-    </button>`;
-}
-
-function controlsHtml(stats: OfflineStats, settings: OfflineSettings): string {
-  const switches = [
-    switchRow("autoDownload", "Download songs automatically", "Songs from your playlists as they come up, kept 2 weeks after you last play them", settings.autoDownload),
-    switchRow("paused", "Pause downloads", "Stops new downloads for now; what is here stays and still plays", settings.paused),
-  ].join("");
+function controlsHtml(stats: OfflineStats): string {
+  const stop =
+    stats.queuedCount > 0
+      ? `<button class="btn small block" data-action="offline-stop">Stop downloading (${stats.queuedCount} left)</button>`
+      : "";
+  const retry =
+    stats.blockedReason === "storage_full" ? `<button class="btn small block" data-action="offline-retry">Try again</button>` : "";
 
   // null: the browser cannot say (or keep) it, so there is nothing to offer
   const keep =
@@ -212,7 +288,7 @@ function controlsHtml(stats: OfflineStats, settings: OfflineSettings): string {
   const remove = confirmingRemove
     ? `<div class="offline-confirm">
          <div class="small">
-           Remove all ${count} from this device and free ${freed}? Your music on the server stays. A song downloads again only when you play it again.
+           Remove all ${count} from this device and free ${freed}? Your music on the server stays.
          </div>
          <div class="row gap">
            <button class="btn small danger" data-action="offline-remove-confirm">Remove</button>
@@ -223,7 +299,7 @@ function controlsHtml(stats: OfflineStats, settings: OfflineSettings): string {
         removing ? "Removing…" : "Remove all downloads"
       }</button>`;
 
-  return `<div class="switch-list">${switches}</div>${keep}${remove}`;
+  return `${stop}${retry}${keep}${remove}`;
 }
 
 // ---------------------------------------------------------------- wiring
@@ -236,15 +312,16 @@ document.addEventListener("click", (event) => {
   event.preventDefault();
 
   switch (action) {
-    case "offline-setting": {
-      const key = SETTING_KEYS.find((k) => k === target.dataset.key);
-      if (!key) return;
-      const patch: Partial<OfflineSettings> = {};
-      patch[key] = !offlineSettings()[key];
-      setOfflineSettings(patch);
+    case "offline-stop": {
+      const stopped = cancelAllDownloads();
+      toast(`Stopped — ${stopped} song${stopped === 1 ? "" : "s"} not downloaded`, "ok");
       refreshOfflinePanel();
       break;
     }
+    case "offline-retry":
+      retryDownloads();
+      refreshOfflinePanel();
+      break;
     case "offline-persist":
       // asked inside the click: Firefox prompts, and only for a user gesture
       void requestPersistentStorage().then(
@@ -289,14 +366,16 @@ document.addEventListener("click", (event) => {
 });
 
 /**
- * offline.ts reports every stored track and every progress tick. At most ~4 redraws a
- * second: refresh the open panel, and bump `offlineRev` (the row marks follow it) only when
- * the set of stored tracks really changed — a progress tick must not re-mark every row.
+ * offline.ts reports every stored track, every queue change and every progress tick. At most
+ * ~4 redraws a second: refresh the open panel, and bump `offlineRev` (the row marks and the
+ * Download button follow it) only when the stored set or the queue really changed — a progress
+ * tick must not re-mark every row. Running out of space is said once, as it happens.
  */
 const REFRESH_MS = 250;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let lastRefresh = 0;
 let markedRevision = offlineRevision();
+let lastBlocked: string | null = null;
 onOfflineChange(() => {
   if (refreshTimer !== null) return;
   refreshTimer = setTimeout(
@@ -308,6 +387,11 @@ onOfflineChange(() => {
         markedRevision = revision;
         setState({ offlineRev: getState().offlineRev + 1 });
       }
+      const blocked = offlineStats().blockedReason;
+      if (blocked === "storage_full" && lastBlocked !== "storage_full") {
+        toast("This device is out of space — downloads stopped. Remove some downloads to make room", "error");
+      }
+      lastBlocked = blocked;
       refreshOfflinePanel();
     },
     Math.max(0, lastRefresh + REFRESH_MS - Date.now()),

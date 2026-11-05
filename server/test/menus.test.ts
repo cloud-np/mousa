@@ -82,13 +82,32 @@ describe("the search inside a playlist", () => {
 });
 
 describe("the song menu", () => {
-  const track = { id: 7, title: "Song", artist: "Band", album: "", readOnly: false } as Parameters<typeof trackMenuEntries>[0];
-  const actions = (stored: boolean) => trackMenuEntries(track, { stored }).map((e) => (e === "separator" ? e : e.action));
+  type Song = Parameters<typeof trackMenuEntries>[0];
+  const track = { id: 7, title: "Song", artist: "Band", album: "", readOnly: false } as Song;
+  const actions = (place: Parameters<typeof trackMenuEntries>[1], song: Song = track) =>
+    trackMenuEntries(song, place).map((e) => (e === "separator" ? e : e.action));
+  const DEVICE = ["download-track", "cancel-download", "remove-download"];
+  const deviceActions = (place: Parameters<typeof trackMenuEntries>[1], song?: Song) =>
+    actions(place, song).filter((action) => DEVICE.includes(action));
 
-  test("offers Remove download only for a song stored on this device, before Delete from library", () => {
-    expect(actions(false)).not.toContain("remove-download");
-    const stored = actions(true);
-    expect(stored).toContain("remove-download");
-    expect(stored.indexOf("remove-download")).toBeLessThan(stored.indexOf("delete-track"));
+  test("one download entry, by where the song stands on this device", () => {
+    expect(deviceActions({})).toEqual(["download-track"]);
+    expect(deviceActions({ queued: true })).toEqual(["cancel-download"]);
+    expect(deviceActions({ stored: true })).toEqual(["remove-download"]);
+    // a song's menu is the same in every list: a playlist row offers it too
+    expect(deviceActions({ playlistId: 3 })).toEqual(["download-track"]);
+  });
+
+  test("a song whose file is missing cannot be downloaded, but a downloaded one can be removed", () => {
+    const missing = { ...track, missing: true } as Song;
+    expect(deviceActions({}, missing)).toEqual([]);
+    expect(deviceActions({ stored: true }, missing)).toEqual(["remove-download"]);
+  });
+
+  test("the download entry comes before Delete from library", () => {
+    const entries = actions({ stored: true });
+    expect(entries.indexOf("remove-download")).toBeLessThan(entries.indexOf("delete-track"));
+    const fresh = actions({});
+    expect(fresh.indexOf("download-track")).toBeLessThan(fresh.indexOf("delete-track"));
   });
 });

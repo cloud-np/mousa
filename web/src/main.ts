@@ -75,7 +75,21 @@ import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "
 import { reconnectLive, startLive, wakeLive } from "./live.ts";
 import { localDb } from "./local-db.ts";
 import { installMediaSession, updateMediaSession } from "./media-session.ts";
-import { isCached, manifestPlaylist, prepareAround, removeDownload, requestSync, startOffline, warmTracks } from "./offline.ts";
+import {
+  canStoreDownloads,
+  cancelDownloads,
+  downloadTracks,
+  isCached,
+  isQueued,
+  listDownloadState,
+  manifestPlaylist,
+  prepareAround,
+  removeDownload,
+  removeDownloads,
+  requestSync,
+  startOffline,
+  warmTracks,
+} from "./offline.ts";
 import { registerServiceWorker } from "./pwa.ts";
 import { installMobile, onTrackSwipe } from "./mobile.ts";
 import { installMenus } from "./menu.ts";
@@ -105,6 +119,7 @@ import {
 import { defaultDesc, isTrackSortKey } from "../../server/src/track-sort.ts";
 import {
   closeModal,
+  fmtBytes,
   noteSliderInput,
   paintVolume,
   previewSeek,
@@ -377,8 +392,8 @@ let elsewhereCheckedAt = 0;
  * Pick up playlist edits made on other devices. The SSE stream carries only the player, and
  * an installed iOS app can stay open for days, so: when it comes to the foreground, when the
  * stream reopens (frames were missed), and every ELSEWHERE_EVERY_MS while in front. A changed
- * list makes the offline sync re-read its manifest (store.ts → requestSync("playlists"));
- * "resume" lets it re-plan, re-reading the manifest only if it is a minute old.
+ * list makes offline.ts re-read its manifest (store.ts → requestSync("playlists"));
+ * "resume" re-reads it only if it is a minute old.
  */
 function checkForChangesElsewhere(): void {
   if (!isReachable() || document.visibilityState !== "visible") return;
@@ -486,10 +501,10 @@ document.addEventListener("visibilitychange", () => {
  */
 let accountId: string | null | undefined;
 
-/** The account this device keeps snapshots and offline downloads for (null: none). */
+/** The account this device keeps snapshots for, and downloads while signed in to (null: none). */
 let deviceAccount: string | null = null;
 
-/** Point the snapshots (store.ts) and the offline sync (offline.ts) at this account. */
+/** Point the snapshots (store.ts) and the downloads (offline.ts) at this account. */
 function useDeviceAccount(id: string | null): void {
   deviceAccount = id;
   setSnapshotAccount(id);
@@ -791,6 +806,19 @@ function storedPlaylistTracks(id: number): Track[] {
   return manifestPlaylist(id)?.tracks ?? [];
 }
 
+/** A playlist's tracks: the open one as its page orders them, else the server's, else (offline) the stored copy. */
+async function playlistTracksFor(id: number): Promise<Track[]> {
+  const open = getState().currentPlaylist;
+  if (open?.playlist.id === id) return shownPlaylistTracks();
+  return isReachable() ? (await api.playlist(id)).tracks : storedPlaylistTracks(id);
+}
+
+function songCount(count: number): string {
+  return `${count} song${count === 1 ? "" : "s"}`;
+}
+
+const NO_DOWNLOADS_MESSAGE = "This browser can't keep downloads (a private window, or storage blocked)";
+
 function searchResultFor(videoId: string): SearchResult | undefined {
   return getState().searchResults.find((r) => r.videoId === videoId);
 }
@@ -895,7 +923,11 @@ const ACTION_LABELS: Record<string, string> = {
   "sort-queue": "Sort",
   "save-playlist-sort": "Keep this order",
   "delete-track": "Delete",
+  "download-track": "Download",
   "remove-download": "Remove download",
+  "download-playlist": "Download all",
+  "cancel-playlist-downloads": "Stop downloading",
+  "remove-playlist-downloads": "Remove downloads",
 };
 
 /** Actions that mean "make sound": they bless the audio element inside the user's gesture. */
@@ -1041,14 +1073,7 @@ document.addEventListener("click", (event) => {
     case "queue-add-playlist": {
       const next = action === "queue-next-playlist";
       stopAnd(async () => {
-        const open = getState().currentPlaylist;
-        const listed =
-          open && open.playlist.id === id
-            ? shownPlaylistTracks()
-            : isReachable()
-              ? (await api.playlist(id as number)).tracks
-              : storedPlaylistTracks(id as number);
-        const ids = playableTracks(listed).map((track) => track.id);
+        const ids = playableTracks(await playlistTracksFor(id as number)).map((track) => track.id);
         if (ids.length === 0) {
           toast("Nothing in that playlist can play right now", "error");
           return;
@@ -1099,10 +1124,70 @@ document.addEventListener("click", (event) => {
       });
       break;
 
+    // Downloads to this device (offline.ts): only ever what someone asks for here. A song is
+    // stored once by its id, so it counts as downloaded in every playlist that holds it.
+    case "download-track":
+      stopAnd(async () => {
+        if (!canStoreDownloads()) {
+          toast(NO_DOWNLOADS_MESSAGE, "error");
+          return;
+        }
+        const track = findTrack(id as number) ?? (await api.track(id as number));
+        if (track.missing) {
+          toast(MISSING_MESSAGE, "error");
+          return;
+        }
+        // one song asked for on its own goes ahead of a playlist's
+        downloadTracks([track], { first: true });
+        toast(`Downloading “${track.title}” to this device`, "ok");
+      });
+      break;
+
+    case "cancel-download":
+      stopAnd(() => {
+        cancelDownloads([id as number]);
+        toast("Download cancelled", "ok");
+      });
+      break;
+
     case "remove-download":
       stopAnd(async () => {
         await removeDownload(id as number);
-        toast("Removed from this device — it downloads again only if you play it", "ok");
+        toast("Removed from this device", "ok");
+      });
+      break;
+
+    case "download-playlist":
+      stopAnd(async () => {
+        if (!canStoreDownloads()) {
+          toast(NO_DOWNLOADS_MESSAGE, "error");
+          return;
+        }
+        const tracks = await playlistTracksFor(id as number);
+        const added = downloadTracks(tracks);
+        const state = listDownloadState(tracks, isCached, isQueued);
+        if (added > 0) toast(`Downloading ${songCount(added)} to this device`, "ok");
+        else if (state.total === 0) toast("Nothing in this playlist can be downloaded right now", "error");
+        else if (state.stored === state.total) toast("Every song here is already on this device", "ok");
+        else toast("Already downloading", "ok");
+      });
+      break;
+
+    case "cancel-playlist-downloads":
+      stopAnd(async () => {
+        const stopped = cancelDownloads((await playlistTracksFor(id as number)).map((track) => track.id));
+        toast(`Stopped — ${songCount(stopped)} not downloaded`, "ok");
+      });
+      break;
+
+    case "remove-playlist-downloads":
+      stopAnd(async () => {
+        const here = (await playlistTracksFor(id as number)).filter((track) => isCached(track.id));
+        if (here.length === 0) return;
+        const ask = `Remove the ${songCount(here.length)} of this playlist from this device? Any of them in your other playlists stop being downloaded there too. Your music on the server stays.`;
+        if (!window.confirm(ask)) return;
+        const { count, bytes } = await removeDownloads(here.map((track) => track.id));
+        toast(`Removed ${songCount(count)} from this device, freeing ${fmtBytes(bytes)}`, "ok");
       });
       break;
 
@@ -2239,7 +2324,7 @@ async function returnToSignIn(): Promise<void> {
   audio.reset();
   updateMediaSession(null, 0);
   // signed out (here, in another tab, or expired): the device forgets the account before the
-  // reload — its snapshots, the cached /api/me, the offline sync. Downloaded audio stays.
+  // reload — its snapshots, the cached /api/me, the offline manifest. Downloaded audio stays.
   const leaving = deviceAccount;
   useDeviceAccount(null);
   forgetCachedAccount();
@@ -2267,7 +2352,7 @@ function takeSignInNotice(): string | null {
  * Follow the server's reachability: `reachable` in the state (the offline banner draws from
  * it), and when the server answers again, catch up on whatever changed meanwhile — the account
  * (the session may have ended while we ran on the cached one), Home, history, playlists (and
- * the open one), the library, downloads, the offline sync's plan, and the player. live.ts
+ * the open one), the library, downloads, the offline manifest, and the player. live.ts
  * reopens its stream by itself on regain.
  */
 function followConnectivity(): void {

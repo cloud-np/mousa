@@ -1,62 +1,42 @@
 /**
- * Offline downloads: keeps this device's copy of the account's music in step with the
- * server, and hands the audio engine local object URLs for what is stored.
+ * Downloads on this device: the songs someone chose to keep here, and the object URLs the
+ * audio engine plays them from.
  *
- * The device's storage is a cache of what is about to be played, not a mirror of the account.
- * Only songs that are in one of the account's playlists are ever downloaded — a song queued
- * from Home or from a search that is in no playlist streams, and is never stored. Of those,
- * "the wanted set" (planWanted) is small: the next two tracks in play order (so a track change
- * never waits on the network), the current track and the next QUEUE_AHEAD of the queue. Not the
- * rest of the playing playlist, not every playlist: one playlist holds more than 1,000 songs,
- * several gigabytes that a phone cannot spare. Missing tracks never. Each track once, however
- * many lists hold it: the audio is stored by track id.
+ * Nothing is downloaded on its own. A song comes to the device only when someone asks for it:
+ * a playlist's "Download all" (every song in it), or "Download" in a song's menu (right-click,
+ * or press and hold on a phone). It stays until someone removes it — "Remove download" in its
+ * menu, a playlist's "Remove downloads", or "Remove all downloads" in the account dialog. No
+ * expiry and no eviction: a device that runs out of space stops downloading and says so.
  *
- * What is kept follows from use (tidyStored). A stored track stays while it is wanted, or while
- * it is in a playlist and was used within the last KEEP_FOR_MS (14 days; used is the later of
- * the day it was saved and the day a play of it last started on this device — AudioMeta
- * `lastPlayedAt`). A playlist song not used for 14 days is deleted; it is downloaded again when
- * it comes round in a queue. A stored song in no playlist at all is deleted after 72 hours
- * (a playlist edit may be undone). Under storage pressure the least recently used song that is
- * not wanted goes first. The song playing now is never deleted, and with an incomplete picture
- * (no manifest or player state yet) nothing is.
- * "Remove download" (removeDownload) deletes a song for good until the next time a play of it
- * starts on this device: the removed ids are remembered here (device-wide, like the audio).
- * With auto-download off nothing is downloaded, not even the next song; what is stored still
- * plays, and expires by the same rules.
+ * One copy per song. Audio is stored by the library's track id, which is unique per song (one
+ * row per file on the server), so a song in several playlists is downloaded once and shows as
+ * downloaded in every list that holds it. The queue of songs still to fetch is device-wide like
+ * the audio, and kept in localStorage, so a reload carries on where it stopped.
  *
  *  - Audio lives in IndexedDB (local-db.ts) as Blobs, shared by every account on the
  *    device. The stored set is mirrored in memory, so isCached() and objectUrlFor() answer
  *    synchronously — the audio engine swaps `src` in the same task (iOS background play).
- *  - One download at a time, in priority order, only while the server is reachable and
- *    the user has not paused it. A download that stops being wanted is abandoned at once.
- *  - The manifest (GET /api/sync/manifest) is kept as a per-account snapshot, so the plan
- *    holds and playlists open with the server out of reach.
+ *  - One download at a time, in queue order, only while the server is reachable.
+ *  - The manifest (GET /api/sync/manifest) is kept as a per-account snapshot, so playlists open
+ *    with the server out of reach (store.ts). It decides nothing about what is downloaded.
  *  - Covers of stored tracks go to Cache Storage (`mousa-covers-v1`), where the service
  *    worker answers cover requests from. This module is the only writer of that cache, and
  *    a track's cover leaves it with the track.
+ *  - Audio the old automatic downloads stored (rows without `pinned`) is deleted at load: only
+ *    what someone downloaded stays.
  */
-import { api, authHeaders, coverUrl, fetchWithTimeout, isNetworkError } from "./api.ts";
+import { api, ApiError, authHeaders, coverUrl, fetchWithTimeout, isNetworkError } from "./api.ts";
 import type { PlayerState, SyncManifest, Track } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
-import { isThisDevice } from "./device.ts";
 import { localDb, type AudioMeta } from "./local-db.ts";
-import { pickAdjacent, playOrderIndexOf, playOrderOf, upcomingTrackIds } from "./play-order.ts";
-
-export interface OfflineSettings {
-  /** download in the background at all (default true) */
-  autoDownload: boolean;
-  /** temporarily stop downloading (default false) */
-  paused: boolean;
-}
+import { pickAdjacent, upcomingTrackIds } from "./play-order.ts";
 
 export interface OfflineStats {
-  /** tracks stored on this device, and their bytes */
+  /** songs downloaded to this device, and their bytes */
   cachedCount: number;
   cachedBytes: number;
-  /** tracks the current policy wants on this device */
-  wantedCount: number;
-  /** wanted but not stored yet */
-  pendingCount: number;
+  /** songs waiting to download, the one downloading now included */
+  queuedCount: number;
   /** the download in progress, if any */
   downloading: { trackId: number; title: string; receivedBytes: number; totalBytes: number } | null;
   /** navigator.storage.estimate(), when the browser has it */
@@ -64,34 +44,28 @@ export interface OfflineStats {
   usageBytes: number | null;
   /** navigator.storage.persisted() */
   persisted: boolean | null;
-  /** why downloading stopped, if it did: "storage_full", "paused", "offline", "disabled" */
+  /** why downloading stopped, if it did: "storage_full", "offline", "disabled" */
   blockedReason: string | null;
-  settings: OfflineSettings;
 }
 
 // ---------------------------------------------------------------- tuning
 
-const SETTINGS_KEY = "mousa.offline.settings";
-/** Ids the user removed from this device, until a play of them starts again (device-wide). */
-const REMOVED_KEY = "mousa.offline.removed";
-/** The newest this many removed ids are remembered; a longer list would only grow storage. */
-const REMOVED_CAP = 2000;
-/** Playback that starts within this of the top of a track is a new play, not a resume. */
-const NEW_PLAY_MAX_POSITION_MS = 5_000;
+/** The songs still to download, in order (device-wide, like the audio). */
+const QUEUE_KEY = "mousa.downloads.queue";
+/** What the old automatic downloads kept in localStorage: removed with them. */
+const LEGACY_KEYS = ["mousa.offline.settings", "mousa.offline.removed"];
 /** Shared with the service worker (web/public/sw.js), which serves covers from it. */
 const COVERS_CACHE = "mousa-covers-v1";
 const MANIFEST_SNAPSHOT = "manifest";
-/** Tracks after the current one that get an object URL and download first. */
+/** Tracks after the current one that keep an object URL ready. */
 const UPCOMING = 2;
-/** How much of the queue (in play order, after the current item) is wanted: the rest streams. */
-export const QUEUE_AHEAD = 25;
 /** How far ahead prepareAround looks for stored tracks when the next ones are not stored. */
 const LOOKAHEAD = 200;
 const SYNC_DEBOUNCE_MS = 2_000;
 /** The manifest is re-read at most this often, unless something says it changed. */
 const MANIFEST_MIN_INTERVAL_MS = 60_000;
-/** Reasons that re-read the manifest at once, whatever its age: the user asked, or the app just started. */
-const IMMEDIATE_FETCH_REASONS = new Set(["boot", "settings"]);
+/** Reasons that re-read the manifest at once, whatever its age: the app just started. */
+const IMMEDIATE_FETCH_REASONS = new Set(["boot"]);
 /**
  * Reasons that say the manifest changed, so it is re-read before MANIFEST_MIN_INTERVAL_MS —
  * but not more often than FORCED_MIN_INTERVAL_MS: during an import every finished track
@@ -103,7 +77,7 @@ const FORCED_MIN_INTERVAL_MS = 15_000;
 /** IndexedDB did not open (yet): look again after this, doubling up to the max. */
 const DB_RETRY_MIN_MS = 15_000;
 const DB_RETRY_MAX_MS = 5 * 60_000;
-/** Let the app's own first requests (player, home, the current stream) go first. */
+/** A queue left from the last visit waits this long: the app's own first requests go first. */
 const BOOT_DELAY_MS = 5_000;
 /** A download that receives nothing for this long is dropped and retried. */
 const STALL_TIMEOUT_MS = 30_000;
@@ -116,10 +90,6 @@ const GIVE_UP_MS = 30 * 60_000;
 const AUTH_HOLD_MS = 60_000;
 /** An object URL that left the window lives this long more: an <audio> element may hold it. */
 const REVOKE_DELAY_MS = 60_000;
-/** A stored track that is in no playlist is deleted after this long (or when space is needed). */
-const UNWANTED_GRACE_MS = 72 * 60 * 60_000;
-/** A stored playlist track not used (saved or started playing) for this long is deleted. */
-export const KEEP_FOR_MS = 14 * 24 * 60 * 60_000;
 /** Never fill more than this share of the browser's quota. */
 const QUOTA_SHARE = 0.9;
 /** Size to plan room for when the server did not say. */
@@ -127,8 +97,6 @@ const FALLBACK_SIZE = 10 * 1024 * 1024;
 /** Download progress reaches listeners at most this often. */
 const PROGRESS_INTERVAL_MS = 250;
 const COVER_TIMEOUT_MS = 20_000;
-
-const DEFAULT_SETTINGS: OfflineSettings = { autoDownload: true, paused: false };
 
 /** For files the server could not type: Safari will not play an untyped object URL. */
 const MIME_BY_EXTENSION: Record<string, string> = {
@@ -144,166 +112,80 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   wav: "audio/wav",
 };
 
-// ---------------------------------------------------------------- planning (pure)
+// ---------------------------------------------------------------- pure parts
 
-export interface WantedPlan {
-  /**
-   * Track ids the device should fetch, most important first. No duplicates, never a missing
-   * track, never one outside the playlists. Empty with auto-download off.
-   */
-  ids: number[];
-  /** Priority tier of each id, parallel to `ids`: 1 next up, 2 current, 3 the queue ahead. */
-  tiers: number[];
-  /** What is known about each wanted track (size, type, title, cover). */
-  tracks: Map<number, Track>;
-  /**
-   * Stored tracks that are wanted: what `ids` would be with auto-download on. They are never
-   * deleted for being unused, so with auto-download off what is stored stays.
-   */
-  keep: Set<number>;
-  /** Every track id in any of the account's playlists: the ones worth storing at all. */
-  inPlaylist: Set<number>;
+/** How a list of songs stands on this device: what a playlist's Download button says. */
+export interface ListDownloadState {
+  /** songs in the list that can be on the device: downloaded, or with a file to download */
+  total: number;
+  /** of those, downloaded */
+  stored: number;
+  /** of those, waiting for a download (or downloading now) */
+  queued: number;
 }
 
 /**
- * Queue track ids in the order they will play, starting after the current item and going
- * round to the ones before it (repeat all, or "previous"). Without a known order (shuffle
- * on an older server) plain queue order.
+ * Count a list's songs on this device, each once however often the list holds it. A song whose
+ * file is missing on the server counts only when it is downloaded (it still plays from here).
  */
-export function queueIdsInPlayOrder(state: PlayerState): number[] {
-  const order = playOrderOf(state) ?? state.queue.map((item) => item.index);
-  const byIndex = new Map(state.queue.map((item) => [item.index, item]));
-  const at = playOrderIndexOf(state, order);
-  const ids: number[] = [];
-  const n = order.length;
-  for (let k = 1; k <= n; k++) {
-    const position = at < 0 ? k - 1 : (at + k) % n;
-    const item = byIndex.get(order[position] as number);
-    if (item) ids.push(item.track.id);
-  }
-  return ids;
-}
-
-/** How many queue items come after the current one in play order, without wrapping. */
-function itemsAfterCurrent(state: PlayerState): number {
-  const order = playOrderOf(state) ?? state.queue.map((item) => item.index);
-  const at = playOrderIndexOf(state, order);
-  return at < 0 ? order.length : order.length - 1 - at;
-}
-
-/**
- * The wanted set for one moment: of the tracks that are in a playlist (and not missing, and
- * not removed by the user on this device), the next UPCOMING in play order, the current track
- * and the next QUEUE_AHEAD of the queue. A track in several of these is wanted once, at the
- * first. Without `autoDownload` nothing is fetched (`ids` is empty) and `keep` still says what
- * would be. With no manifest nothing is known to be in a playlist, so nothing is wanted.
- * `removed` are ids the user removed from the device: not wanted until a play of them starts
- * again (the caller drops them from the set then). Pure: no storage, no network — the sync
- * manager decides what of it to fetch or keep.
- */
-export function planWanted(input: {
-  player: PlayerState | null;
-  manifest: SyncManifest | null;
-  settings: Pick<OfflineSettings, "autoDownload">;
-  removed?: ReadonlySet<number>;
-}): WantedPlan {
-  const { player, manifest, settings } = input;
-  const removed = input.removed ?? new Set<number>();
-  // the player's copy of a track is the freshest; the manifest knows the rest
-  const known = new Map<number, Track>();
-  for (const track of manifest?.tracks ?? []) known.set(track.id, track);
-  if (player) {
-    for (const item of player.queue) known.set(item.track.id, item.track);
-    if (player.track) known.set(player.track.id, player.track);
-  }
-
-  const plan: WantedPlan = { ids: [], tiers: [], tracks: new Map(), keep: new Set(), inPlaylist: new Set() };
-  for (const playlist of manifest?.playlists ?? []) for (const id of playlist.trackIds) plan.inPlaylist.add(id);
-  const add = (id: number, tier: number): void => {
-    if (plan.keep.has(id) || !plan.inPlaylist.has(id) || removed.has(id)) return;
-    const track = known.get(id);
-    if (!track || track.missing) return;
-    plan.keep.add(id);
-    if (!settings.autoDownload) return;
-    plan.tracks.set(id, track);
-    plan.ids.push(id);
-    plan.tiers.push(tier);
-  };
-
-  if (player) {
-    for (const id of upcomingTrackIds(player, UPCOMING)) add(id, 1);
-    if (player.track) add(player.track.id, 2);
-    // what plays from here on: round the end only with repeat all — with repeat off, the items
-    // before the current one already played and are not coming back on their own
-    const queue = queueIdsInPlayOrder(player);
-    const ahead = player.repeat !== "all" ? queue.slice(0, itemsAfterCurrent(player)) : queue;
-    for (const id of ahead.slice(0, QUEUE_AHEAD)) add(id, 3);
-  }
-  return plan;
-}
-
-/** What markUnwanted does to the stored tracks (pure: see tidyStored). */
-export interface StoredTidy {
-  /** stored tracks in no playlist: start the grace period now */
-  stamp: number[];
-  /** stamped tracks that are wanted or back in a playlist and in use: clear the stamp */
-  clear: number[];
-  /** to delete: in no playlist past the grace period, or in a playlist but unused for KEEP_FOR_MS */
-  expire: number[];
-}
-
-/** When a stored track was last used: saved, or a play of it started on this device. */
-export function usedAt(meta: Pick<AudioMeta, "savedAt" | "lastPlayedAt">): number {
-  return Math.max(meta.savedAt, meta.lastPlayedAt ?? 0);
-}
-
-/**
- * Which stored tracks to stamp, un-stamp, or delete. A wanted track (`keep`) stays. A track in
- * a playlist stays while it was used within `keepForMs` — the 14 days are its grace, so it
- * needs no stamp — and is deleted after. A track in no playlist is stamped, and deleted once
- * the stamp is `graceMs` old. `complete` false (the plan does not know the queue or the
- * playlists yet) stamps and deletes nothing, so a half-known plan never starts a clock or
- * costs a download; the track playing now is never deleted.
- */
-export function tidyStored(
-  metas: Iterable<Pick<AudioMeta, "id" | "unwantedSince" | "savedAt" | "lastPlayedAt">>,
-  plan: { keep: ReadonlySet<number>; inPlaylist: ReadonlySet<number> },
-  options: { complete: boolean; now: number; current: number | null; graceMs: number; keepForMs: number },
-): StoredTidy {
-  const tidy: StoredTidy = { stamp: [], clear: [], expire: [] };
-  for (const meta of metas) {
-    const stamped = meta.unwantedSince !== null;
-    if (plan.keep.has(meta.id)) {
-      if (stamped) tidy.clear.push(meta.id);
-    } else if (plan.inPlaylist.has(meta.id)) {
-      if (options.now - usedAt(meta) < options.keepForMs) {
-        if (stamped) tidy.clear.push(meta.id);
-      } else if (options.complete && meta.id !== options.current) {
-        tidy.expire.push(meta.id);
-      }
-    } else if (options.complete) {
-      if (!stamped) tidy.stamp.push(meta.id);
-      else if (options.now - (meta.unwantedSince as number) >= options.graceMs && meta.id !== options.current) tidy.expire.push(meta.id);
+export function listDownloadState(
+  tracks: readonly Pick<Track, "id" | "missing">[],
+  isStored: (id: number) => boolean,
+  isQueued: (id: number) => boolean,
+): ListDownloadState {
+  const state: ListDownloadState = { total: 0, stored: 0, queued: 0 };
+  const seen = new Set<number>();
+  for (const track of tracks) {
+    if (seen.has(track.id)) continue;
+    seen.add(track.id);
+    if (isStored(track.id)) {
+      state.total++;
+      state.stored++;
+    } else if (!track.missing) {
+      state.total++;
+      if (isQueued(track.id)) state.queued++;
     }
   }
-  return tidy;
+  return state;
 }
 
 /**
- * A stored file is current when it was saved for the size the server reports now. The
- * version is that reported size, not the size of the bytes received: the database's size can
- * lag behind a file Lidarr retagged in place (the stream sends what is on disk), and a
- * version taken from the bytes would never match the plan, so the file would be fetched
- * again on every pass. A new reported size is a new file, and is fetched again.
+ * The download queue after asking for `tracks`. A song that is neither downloaded nor queued
+ * joins it once, however many times it is asked for (a song in two playlists is one
+ * download); a missing file never. `first`: the asked songs go ahead of the rest, the ones
+ * already queued with them — one song asked for on its own does not wait behind a
+ * 1,000-song playlist.
  */
-export function versionOf(track: Pick<Track, "fileSize">): string {
-  return String(track.fileSize);
+export function enqueue(
+  queue: readonly number[],
+  tracks: readonly Pick<Track, "id" | "missing">[],
+  isStored: (id: number) => boolean,
+  { first = false }: { first?: boolean } = {},
+): { queue: number[]; added: number[] } {
+  const queued = new Set(queue);
+  const asked: number[] = [];
+  const added: number[] = [];
+  const seen = new Set<number>();
+  for (const track of tracks) {
+    if (seen.has(track.id) || track.missing || isStored(track.id)) continue;
+    seen.add(track.id);
+    asked.push(track.id);
+    if (!queued.has(track.id)) added.push(track.id);
+  }
+  if (!first) return { queue: [...queue, ...added], added };
+  const ahead = new Set(asked);
+  return { queue: [...asked, ...queue.filter((id) => !ahead.has(id))], added };
+}
+
+/** A row the old automatic downloads stored, rather than a song someone downloaded. */
+export function isLegacyCache(meta: Pick<AudioMeta, "pinned">): boolean {
+  return meta.pinned !== true;
 }
 
 /**
  * Did the whole body arrive? Judged against the response's own length — the server's
- * database size can be stale (see versionOf) — and, without one (a chunked answer), anything
- * at all counts: a stalled or dropped connection is caught on its own.
+ * database size can be stale (Lidarr retags files in place) — and, without one (a chunked
+ * answer), anything at all counts: a stalled or dropped connection is caught on its own.
  */
 export function bodyComplete(received: number, expected: number | null): boolean {
   return expected !== null && expected > 0 ? received === expected : received > 0;
@@ -323,7 +205,7 @@ function isManifest(value: unknown): value is SyncManifest {
 
 // ---------------------------------------------------------------- state
 
-/** The signed-in account being synced; null: nothing is synced. */
+/** The signed-in account; null: signed out, and nothing downloads. */
 let accountId: string | null = null;
 /** Bumped on every account switch: async work begun for an older account drops its result. */
 let accountEpoch = 0;
@@ -336,16 +218,13 @@ let dbAvailable: boolean | null = null;
 /** Stored tracks by id — the in-memory mirror of `audio_meta`. */
 const stored = new Map<number, AudioMeta>();
 let storedLoaded = false;
-/** Bumped whenever a track is stored or dropped (offlineRevision()). */
+/** Bumped whenever a track is stored or dropped, or the queue changes (offlineRevision()). */
 let revision = 0;
 
-let settings: OfflineSettings | null = null;
-
-/** Ids the user removed from this device (oldest first), loaded from REMOVED_KEY on first use. */
-let removedIds: Set<number> | null = null;
-/** The track whose play last started here, and whether this device was playing at the last frame. */
-let playStartedFor: number | null = null;
-let wasPlayingHere = false;
+/** Songs to download, in order (saved in QUEUE_KEY). A Set keeps insertion order. */
+let queue = new Set<number>();
+/** What the asker knew of each queued song (title, size, type, cover), until it is stored. */
+const asked = new Map<number, Track>();
 
 let manifest: SyncManifest | null = null;
 let manifestTrackMap: Map<number, Track> | null = null;
@@ -353,8 +232,6 @@ let manifestFetchedAt = 0;
 
 /** The player state prepareAround() last saw (what this device plays or is about to). */
 let player: PlayerState | null = null;
-/** prepareAround() has been called: until then the queue is unknown, so nothing is marked unwanted. */
-let playerKnown = false;
 /** Current track + the next UPCOMING (and the one before): the tracks that keep an object URL. */
 let windowIds = new Set<number>();
 /**
@@ -368,15 +245,6 @@ let warmIds = new Set<number>();
 function keptOpen(trackId: number): boolean {
   return windowIds.has(trackId) || warmIds.has(trackId);
 }
-let planSignature = "";
-
-function emptyPlan(): WantedPlan {
-  return { ids: [], tiers: [], tracks: new Map(), keep: new Set(), inPlaylist: new Set() };
-}
-
-let plan: WantedPlan = emptyPlan();
-/** The ids the plan fetches (plan.keep is what it protects from eviction). */
-let wantedSet = new Set<number>();
 
 const objectUrls = new Map<number, string>();
 const creatingUrls = new Map<number, Promise<string | null>>();
@@ -384,7 +252,6 @@ const revokeTimers = new Map<number, ReturnType<typeof setTimeout>>();
 
 interface Download {
   track: Track;
-  tier: number;
   controller: AbortController;
   received: number;
   total: number;
@@ -398,7 +265,6 @@ interface Download {
  */
 interface PartialDownload {
   trackId: number;
-  version: string;
   etag: string;
   blob: Blob;
 }
@@ -411,11 +277,13 @@ let pumping = false;
 let pumpAgain = false;
 let wakeTimer: ReturnType<typeof setTimeout> | null = null;
 let wakeTimerAt = 0;
-/** Downloads wait until then (boot grace, or the server refused us). */
-let holdUntil = 0;
+/** A queue left from the last visit waits until then; a new ask does not. */
+let bootHoldUntil = 0;
+/** The server refused us: downloads wait until then. */
+let authHoldUntil = 0;
 let storageFull = false;
 const failures = new Map<number, { count: number; retryAt: number }>();
-/** Times a stored copy failed to play this run: a file that keeps breaking is set aside. */
+/** Times a stored copy failed to play this run: a file that keeps breaking is not fetched again. */
 const brokenCounts = new Map<number, number>();
 /** Tracks whose cover was looked after this run. */
 const coversChecked = new Set<number>();
@@ -469,13 +337,13 @@ function notifyProgress(): void {
   }, wait);
 }
 
-/** The stored set changed. */
-function storedChanged(): void {
+/** What is on the device, or on its way, changed: the marks are redrawn. */
+function marksChanged(): void {
   revision++;
   notify();
 }
 
-/** Told whenever the set of stored tracks or the download progress changes. */
+/** Told whenever the stored tracks, the queue or the download progress change. */
 export function onOfflineChange(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
@@ -484,116 +352,48 @@ export function onOfflineChange(listener: () => void): () => void {
 }
 
 /**
- * Bumped only when a track is stored or dropped (not on progress ticks), so a listener can
- * tell "redraw the downloaded marks" from "redraw the progress bar".
+ * Bumped only when a track is stored or dropped or the queue changes (not on progress ticks),
+ * so a listener can tell "redraw the downloaded marks" from "redraw the progress bar".
  */
 export function offlineRevision(): number {
   return revision;
 }
 
-// ---------------------------------------------------------------- settings
+// ---------------------------------------------------------------- the queue
 
-function readSettings(): OfflineSettings {
+function loadQueue(): void {
   try {
-    const raw = localStorage.getItem(SETTINGS_KEY);
-    if (raw) {
-      const saved = JSON.parse(raw) as Partial<OfflineSettings> | null;
-      const pick = (key: keyof OfflineSettings): boolean =>
-        typeof saved?.[key] === "boolean" ? (saved[key] as boolean) : DEFAULT_SETTINGS[key];
-      return { autoDownload: pick("autoDownload"), paused: pick("paused") };
-    }
-  } catch {
-    /* storage blocked, or not ours to read: the defaults */
-  }
-  return { ...DEFAULT_SETTINGS };
-}
-
-export function offlineSettings(): OfflineSettings {
-  settings ??= readSettings();
-  return { ...settings };
-}
-
-export function setOfflineSettings(patch: Partial<OfflineSettings>): void {
-  const before = offlineSettings();
-  const next = { ...before };
-  for (const key of ["autoDownload", "paused"] as const) {
-    if (typeof patch[key] === "boolean") next[key] = patch[key] as boolean;
-  }
-  settings = next;
-  try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
-  } catch {
-    /* kept for this run only */
-  }
-  if (next.paused && !before.paused) abortDownload("paused");
-  replan();
-  requestSync("settings");
-}
-
-// ---------------------------------------------------------------- removed by the user
-
-function removed(): Set<number> {
-  if (removedIds) return removedIds;
-  removedIds = new Set();
-  try {
-    const raw = localStorage.getItem(REMOVED_KEY);
+    const raw = localStorage.getItem(QUEUE_KEY);
     const saved = raw ? (JSON.parse(raw) as unknown) : null;
-    if (Array.isArray(saved)) for (const id of saved.slice(-REMOVED_CAP)) if (Number.isInteger(id)) removedIds.add(id as number);
+    if (Array.isArray(saved)) queue = new Set(saved.filter((id): id is number => Number.isInteger(id)));
   } catch {
-    /* storage blocked, or not ours to read: nothing removed */
+    /* storage blocked, or not ours to read: nothing queued */
   }
-  return removedIds;
+  try {
+    for (const key of LEGACY_KEYS) localStorage.removeItem(key);
+  } catch {
+    /* nothing to tidy */
+  }
 }
 
-function saveRemoved(): void {
-  const ids = removed();
-  // the oldest go first, so a set kept for years does not grow without bound
-  while (ids.size > REMOVED_CAP) ids.delete(ids.values().next().value as number);
+function saveQueue(): void {
   try {
-    localStorage.setItem(REMOVED_KEY, JSON.stringify([...ids]));
+    localStorage.setItem(QUEUE_KEY, JSON.stringify([...queue]));
   } catch {
     /* kept for this run only */
   }
 }
 
-/** Remember that the user removed these from the device: they are not downloaded again until played. */
-function markRemoved(trackIds: Iterable<number>): void {
-  const ids = removed();
-  for (const id of trackIds) {
-    ids.delete(id); // re-added last: the newest stay when the cap trims
-    ids.add(id);
-  }
-  saveRemoved();
-}
-
-/**
- * A play of the current track just started on this device (the track changed, or playback
- * began again from the top): it is used now, and a removal of it is over. Called on every
- * player frame; it acts once per play. Returns whether the removed set changed.
- */
-function noteNewPlay(state: PlayerState | null): boolean {
-  const playingHere = !!state?.track && state.isPlaying && isThisDevice(state.activeDevice);
-  const was = wasPlayingHere;
-  wasPlayingHere = playingHere;
-  if (!playingHere || !state?.track) return false;
-  const id = state.track.id;
-  // a resume after a pause is the same play; a restart from the top is a new one
-  if (id === playStartedFor && (was || state.positionMs > NEW_PLAY_MAX_POSITION_MS)) return false;
-  playStartedFor = id;
-  const meta = stored.get(id);
-  if (meta) {
-    const next = { ...meta, lastPlayedAt: Date.now() };
-    stored.set(id, next);
-    void localDb.putAudioMeta(next).catch(() => undefined);
-  }
-  if (!removed().delete(id)) return false;
-  saveRemoved();
-  return true;
+/** The queue changed: keep it, redraw the marks, and get going. */
+function queueChanged(): void {
+  saveQueue();
+  marksChanged();
+  void pump();
 }
 
 // ---------------------------------------------------------------- lifecycle
 
-/** Start (or switch to) syncing for this account; null signs the sync out. Idempotent per account. */
+/** Start (or switch to) this account; null signs out, and downloading stops. Idempotent per account. */
 export function startOffline(nextAccountId: string | null): void {
   if (nextAccountId === accountId) return;
   accountEpoch++;
@@ -602,15 +402,16 @@ export function startOffline(nextAccountId: string | null): void {
   syncTimer = bootTimer = wakeTimer = null;
   forceFetch = null;
   partial = null;
-  // the plan and manifest are the old account's; stored audio stays — it is not personal
+  // the manifest is the old account's; downloads and their queue stay — they are the device's
   accountId = nextAccountId;
   manifest = null;
   manifestTrackMap = null;
   manifestFetchedAt = 0;
   failures.clear();
   storageFull = false;
-  holdUntil = Date.now() + BOOT_DELAY_MS;
-  replan();
+  authHoldUntil = 0;
+  bootHoldUntil = Date.now() + BOOT_DELAY_MS;
+  notify();
   if (!nextAccountId) return;
 
   init();
@@ -618,22 +419,24 @@ export function startOffline(nextAccountId: string | null): void {
   void localDb.getSnapshot<SyncManifest>(nextAccountId, MANIFEST_SNAPSHOT).then((snapshot) => {
     if (epoch !== accountEpoch || manifest || !isManifest(snapshot)) return;
     setManifest(snapshot);
-    replan();
+    notify();
   });
   bootTimer = setTimeout(() => {
     bootTimer = null;
     requestSync("boot");
   }, Math.max(0, BOOT_DELAY_MS - SYNC_DEBOUNCE_MS));
+  void pump();
 }
 
-/** Once per page: settings, connectivity, the stored list, the storage estimate. */
+/** Once per page: the queue, connectivity, the stored list, the storage estimate. */
 function init(): void {
   if (initialised) return;
   initialised = true;
-  settings ??= readSettings();
+  loadQueue();
   onReachabilityChange((reachable) => {
     if (reachable) {
       requestSync("reconnect");
+      void pump();
     } else {
       abortDownload("offline");
       notify();
@@ -655,11 +458,13 @@ function init(): void {
 }
 
 /**
- * Read the list of stored tracks into memory. IndexedDB that does not open (yet — WebKit can
- * leave an open request hanging; local-db.ts gives up on it after a moment) is asked again
- * later, with backoff: meanwhile nothing counts as stored and nothing downloads. Never throws.
+ * Read the list of stored tracks into memory, deleting what the old automatic downloads left
+ * (isLegacyCache). IndexedDB that does not open (yet — WebKit can leave an open request
+ * hanging; local-db.ts gives up on it after a moment) is asked again later, with backoff:
+ * meanwhile nothing counts as stored and nothing downloads. Never throws.
  */
 async function loadStored(): Promise<void> {
+  const legacy: number[] = [];
   try {
     if (!(await localDb.available())) {
       dbAvailable = false;
@@ -672,18 +477,34 @@ async function loadStored(): Promise<void> {
     }
     const metas = await localDb.audioMeta();
     for (const meta of metas) {
-      if (meta && typeof meta.id === "number") stored.set(meta.id, meta);
+      if (!meta || typeof meta.id !== "number") continue;
+      if (isLegacyCache(meta)) legacy.push(meta.id);
+      else stored.set(meta.id, meta);
     }
     dbAvailable = true;
   } catch (err) {
     console.error("[mousa] could not read the downloads on this device:", err);
   }
   storedLoaded = true;
-  // object URLs prepareAround() asked for before the list was in
+  // a song downloaded since it was queued (another tab) needs no second download
+  let tidied = false;
+  for (const id of queue) {
+    if (!stored.has(id)) continue;
+    queue.delete(id);
+    tidied = true;
+  }
+  if (tidied) saveQueue();
+  // object URLs prepareAround() asked for before the list was in (a legacy copy's is retired)
+  for (const id of legacy) dropObjectUrl(id, false);
   for (const id of [...windowIds, ...warmIds]) if (stored.has(id) && !objectUrls.has(id)) void ensureObjectUrl(id);
-  storedChanged();
-  replan();
+  marksChanged();
+  if (legacy.length > 0) {
+    console.info(`[mousa] removing ${legacy.length} song(s) the old automatic downloads left on this device`);
+    await localDb.deleteAudios(legacy);
+    void refreshEstimate();
+  }
   void pruneCovers();
+  void pump();
 }
 
 function setManifest(next: SyncManifest): void {
@@ -705,16 +526,16 @@ function scheduleSync(delay: number): void {
 }
 
 /**
- * Something the account holds may have changed (playlists, queue): re-plan soon (debounced).
- * "boot" and "settings" re-read the manifest at once; "playlists" and "reconnect" soon (see
- * SOON_FETCH_REASONS); anything else ("resume") only once it is MANIFEST_MIN_INTERVAL_MS old.
+ * The account's playlists may have changed: re-read the manifest (debounced). "boot" re-reads
+ * it at once; "playlists" and "reconnect" soon (see SOON_FETCH_REASONS); anything else
+ * ("resume") only once it is MANIFEST_MIN_INTERVAL_MS old. A reconnect also retries the
+ * downloads that failed, as they may have failed for want of a connection.
  */
 export function requestSync(reason: string): void {
   if (!accountId) return;
   if (IMMEDIATE_FETCH_REASONS.has(reason)) forceFetch = "now";
   else if (SOON_FETCH_REASONS.has(reason) && forceFetch !== "now") forceFetch = "soon";
-  // whatever failed may have failed for want of a connection, or of settings now changed
-  if (reason === "reconnect" || reason === "settings") failures.clear();
+  if (reason === "reconnect") failures.clear();
   scheduleSync(SYNC_DEBOUNCE_MS);
 }
 
@@ -746,107 +567,26 @@ async function sync(): Promise<void> {
     }
   }
   if (epoch !== accountEpoch) return;
-  replan();
-}
-
-/**
- * Recompute the wanted set from what is known now, drop a download that is no longer
- * wanted (or that blocks a more urgent one), mark what nobody wants, and get going.
- */
-function replan(): void {
-  plan = accountId ? planWanted({ player, manifest, settings: offlineSettings(), removed: removed() }) : emptyPlan();
-  wantedSet = new Set(plan.ids);
-  storageFull = false; // a new plan tries again: space may have been freed meanwhile
-  // the rest of a cut-short download is only worth holding on to while the track is wanted
-  if (partial && !wantedSet.has(partial.trackId)) partial = null;
-  if (inflight) {
-    if (!wantedSet.has(inflight.track.id)) abortDownload("unwanted");
-    else if (inflight.tier > 2 && urgentPending(inflight.track.id)) abortDownload("preempted");
-  }
-  markUnwanted();
   notify();
   void pump();
 }
 
-/** A next-up or current track still waits for its download (and may be tried now). */
-function urgentPending(except: number): boolean {
-  const now = Date.now();
-  for (let i = 0; i < plan.ids.length && (plan.tiers[i] as number) <= 2; i++) {
-    const id = plan.ids[i] as number;
-    if (id === except || !needsDownload(id)) continue;
-    if ((failures.get(id)?.retryAt ?? 0) > now) continue;
-    return true;
-  }
-  return false;
-}
-
-function needsDownload(id: number): boolean {
-  const track = plan.tracks.get(id);
-  if (!track) return false;
-  return stored.get(id)?.version !== versionOf(track);
-}
-
-// ---------------------------------------------------------------- eviction
+// ---------------------------------------------------------------- storage
 
 /**
- * Apply tidyStored to the stored tracks: stamp the ones in no playlist, clear the stamp of
- * those wanted or in use again, delete the expired. Only with the full picture: no manifest
- * yet (fresh account, offline) or no player state would make every playlist track look unused.
+ * Delete stored tracks: their bytes, their object URLs (later, if in use) and their covers.
+ * The caller redraws the marks (marksChanged) and refreshes the estimate once for the lot.
  */
-function markUnwanted(): void {
-  if (!accountId || !storedLoaded) return;
-  const now = Date.now();
-  const { stamp, clear, expire } = tidyStored(stored.values(), plan, {
-    complete: playerKnown && manifest !== null,
-    now,
-    current: currentTrackId(),
-    graceMs: UNWANTED_GRACE_MS,
-    keepForMs: KEEP_FOR_MS,
-  });
-  for (const id of clear) stored.set(id, { ...(stored.get(id) as AudioMeta), unwantedSince: null });
-  for (const id of stamp) stored.set(id, { ...(stored.get(id) as AudioMeta), unwantedSince: now });
-  const touched = [...clear, ...stamp];
-  if (touched.length === 0 && expire.length === 0) return;
-  void (async () => {
-    for (const id of touched) {
-      const latest = stored.get(id); // as it is when written, not as it was when stamped
-      if (latest) await localDb.putAudioMeta(latest);
-    }
-    for (const id of expire) {
-      if (!plan.keep.has(id) && id !== currentTrackId()) await deleteStored(id);
-    }
-  })().catch((err) => console.warn("[mousa] could not tidy the downloads:", (err as Error).message));
-}
-
-/** Delete one stored track: its bytes, its object URL (later, if in use) and its cover. */
-async function deleteStored(id: number): Promise<void> {
-  if (!stored.has(id)) return;
-  stored.delete(id);
-  await localDb.deleteAudio(id);
-  dropObjectUrl(id, false);
-  void deleteCover(id);
-  storedChanged();
-  void refreshEstimate();
-}
-
-/**
- * Free at least `bytes` by deleting tracks that are not wanted, the least recently used first
- * (the one playing now never). Returns what was freed. Only with the full picture: without a
- * manifest or player state nothing is known to be unwanted.
- */
-async function evictUnwanted(bytes: number): Promise<number> {
-  if (!playerKnown || manifest === null) return 0;
-  const current = currentTrackId();
-  const victims = [...stored.values()]
-    .filter((meta) => meta.id !== current && !plan.keep.has(meta.id))
-    .sort((a, b) => usedAt(a) - usedAt(b));
-  let freed = 0;
-  for (const victim of victims) {
-    if (freed >= bytes) break;
-    await deleteStored(victim.id);
-    freed += victim.size;
+async function deleteStored(ids: readonly number[]): Promise<void> {
+  const gone = ids.filter((id) => stored.delete(id));
+  if (gone.length === 0) return;
+  for (const id of gone) {
+    dropObjectUrl(id, false);
+    void deleteCover(id);
   }
-  return freed;
+  // a device out of room may download again
+  storageFull = false;
+  await localDb.deleteAudios(gone);
 }
 
 async function refreshEstimate(): Promise<{ quota: number; usage: number } | null> {
@@ -867,18 +607,13 @@ async function refreshEstimate(): Promise<{ quota: number; usage: number } | nul
 }
 
 /**
- * Is there room for `bytes` more within QUOTA_SHARE of the quota? Tracks that are not
- * wanted make room if needed. Without an estimate the answer is yes, and a QuotaExceededError from
- * the write says otherwise.
+ * Is there room for `bytes` more within QUOTA_SHARE of the quota? Nothing is deleted to make
+ * room: downloads stay until someone removes them. Without an estimate the answer is yes, and
+ * a QuotaExceededError from the write says otherwise.
  */
-async function makeRoom(bytes: number): Promise<boolean> {
+async function hasRoom(bytes: number): Promise<boolean> {
   const estimate = await refreshEstimate();
-  if (!estimate) return true;
-  const over = estimate.usage + bytes - estimate.quota * QUOTA_SHARE;
-  if (over <= 0) return true;
-  const freed = await evictUnwanted(over);
-  if (freed > 0) void refreshEstimate();
-  return freed >= over;
+  return !estimate || estimate.usage + bytes <= estimate.quota * QUOTA_SHARE;
 }
 
 function isFirefox(): boolean {
@@ -915,9 +650,19 @@ export async function requestPersistentStorage(): Promise<boolean> {
 
 // ---------------------------------------------------------------- object URLs
 
-/** Whether this track's audio is stored on this device (synchronous, from memory). */
+/** Whether this track's audio is downloaded to this device (synchronous, from memory). */
 export function isCached(trackId: number): boolean {
   return stored.has(trackId);
+}
+
+/** Whether this track waits for a download to this device (or is downloading now). */
+export function isQueued(trackId: number): boolean {
+  return queue.has(trackId) && !stored.has(trackId);
+}
+
+/** Whether this browser can keep downloads at all (no IndexedDB in a private window, say). */
+export function canStoreDownloads(): boolean {
+  return dbAvailable !== false && typeof indexedDB !== "undefined";
 }
 
 /**
@@ -949,14 +694,15 @@ async function createObjectUrl(trackId: number): Promise<string | null> {
     const blob = await localDb.audioBlob(trackId);
     if (epoch !== storeEpoch || (storedLoaded && !stored.has(trackId))) return null;
     if (!blob) {
-      if (stored.has(trackId)) {
-        // metadata without its bytes: forget it, so the track is downloaded again
-        console.warn(`[mousa] the stored copy of track ${trackId} is gone: downloading it again`);
-        stored.delete(trackId);
-        void localDb.deleteAudio(trackId);
-        void deleteCover(trackId);
-        storedChanged();
-        replan();
+      const meta = stored.get(trackId);
+      // no answer from the database is not proof the bytes are gone: never fetch a song twice for that
+      if (meta && (await localDb.available())) {
+        // metadata without its bytes: forget it, and download the song again
+        console.warn(`[mousa] the downloaded copy of track ${trackId} is gone: downloading it again`);
+        await deleteStored([trackId]);
+        if (meta.track) asked.set(trackId, meta.track);
+        queue.add(trackId);
+        queueChanged();
       }
       return null;
     }
@@ -970,7 +716,7 @@ async function createObjectUrl(trackId: number): Promise<string | null> {
     if (!keptOpen(trackId)) scheduleRevoke(trackId);
     return url;
   } catch (err) {
-    console.warn(`[mousa] could not open the stored copy of track ${trackId}:`, (err as Error).message);
+    console.warn(`[mousa] could not open the downloaded copy of track ${trackId}:`, (err as Error).message);
     return null;
   }
 }
@@ -995,8 +741,8 @@ function scheduleRevoke(trackId: number): void {
 }
 
 /**
- * Take a URL out of service (its file was replaced or deleted). It is revoked after the
- * delay, and never while its track is current: playback of the old copy carries on.
+ * Take a URL out of service (its file was deleted). It is revoked after the delay, and never
+ * while its track is current: playback of that copy carries on.
  */
 function retireUrl(url: string, trackId: number): void {
   const check = (): void => {
@@ -1019,19 +765,17 @@ function dropObjectUrl(trackId: number, now: boolean): void {
 
 /**
  * The player moved: prepare object URLs for the current track and the next few in play
- * order (revoking the rest), and move those tracks to the front of the download queue.
+ * order that are downloaded, revoking the rest. Nothing is downloaded for it.
  */
 export function prepareAround(state: PlayerState | null): void {
   player = state;
-  playerKnown = true;
-  const removalEnded = noteNewPlay(state);
   const next = new Set<number>();
   if (state?.track) next.add(state.track.id);
   if (state) {
     const ahead = upcomingTrackIds(state, LOOKAHEAD);
-    // the next few in play order (online, one not stored yet simply streams)…
+    // the next few in play order (one not downloaded simply streams)…
     for (const id of ahead.slice(0, UPCOMING)) next.add(id);
-    // …and the next few that ARE stored: offline, an advance skips what is not on the
+    // …and the next few that ARE downloaded: offline, an advance skips what is not on the
     // device and lands on one of these, and it has to find its URL ready (same task, iOS)
     let storedAhead = 0;
     for (const id of ahead) {
@@ -1040,7 +784,7 @@ export function prepareAround(state: PlayerState | null): void {
       next.add(id);
       storedAhead++;
     }
-    // …and the one before it that is stored: "previous" (a swipe back) swaps in this task too
+    // …and the one before it that is downloaded: "previous" (a swipe back) swaps in this task too
     const before = pickAdjacent(state, (item) => stored.has(item.track.id), { step: -1 });
     if (before) next.add(before.item.track.id);
   }
@@ -1052,13 +796,6 @@ export function prepareAround(state: PlayerState | null): void {
     revokeTimers.delete(id);
     if (!objectUrls.has(id) && (!storedLoaded || stored.has(id))) void ensureObjectUrl(id);
   }
-  // re-plan only when what the plan reads changed: this runs on every player frame
-  const signature = state
-    ? `${state.track?.id ?? ""}|${state.queueIndex}|${state.repeat}|${state.shuffle}|${state.context ?? ""}|${queueIdsInPlayOrder(state).join(",")}`
-    : "";
-  if (signature === planSignature && !removalEnded) return;
-  planSignature = signature;
-  replan();
 }
 
 /**
@@ -1093,14 +830,7 @@ function abortDownload(reason: string): void {
 }
 
 function canDownload(): boolean {
-  return (
-    accountId !== null &&
-    dbAvailable === true &&
-    storedLoaded &&
-    !offlineSettings().paused &&
-    isReachable() &&
-    !storageFull
-  );
+  return accountId !== null && dbAvailable === true && storedLoaded && isReachable() && !storageFull;
 }
 
 /** Run pump() again at `at` (a retry falls due, a hold ends). */
@@ -1114,32 +844,60 @@ function wakeAt(at: number): void {
   }, Math.max(0, at - Date.now()) + 50);
 }
 
-/** The most important wanted track that is not stored (in its current version) and may be tried now. */
-function nextJob(): { track: Track; tier: number } | null {
+/** The first queued song that is not downloaded and may be tried now. */
+function nextJob(): number | null {
   if (!canDownload()) return null;
   const now = Date.now();
-  if (now < holdUntil) {
-    wakeAt(holdUntil);
+  const hold = Math.max(bootHoldUntil, authHoldUntil);
+  if (now < hold) {
+    wakeAt(hold);
     return null;
   }
   let soonest = Infinity;
-  for (let i = 0; i < plan.ids.length; i++) {
-    const id = plan.ids[i] as number;
-    if (!needsDownload(id)) continue;
+  for (const id of queue) {
+    if (stored.has(id)) continue;
     const retryAt = failures.get(id)?.retryAt ?? 0;
     if (retryAt > now) {
       soonest = Math.min(soonest, retryAt);
       continue;
     }
-    return { track: plan.tracks.get(id) as Track, tier: plan.tiers[i] as number };
+    return id;
   }
   if (soonest < Infinity) wakeAt(soonest);
   return null;
 }
 
 /**
- * The download loop: one file at a time, most important first, then the covers. Only one
- * runs; a call while it runs makes it look again before it stops. Never throws.
+ * What is known of a queued song: what the asker passed, the manifest's copy, or the server's
+ * (after a reload, a song downloaded on its own). "gone": it is no longer in the library;
+ * null: the server could not be asked.
+ */
+async function trackFor(id: number): Promise<Track | "gone" | null> {
+  const known = asked.get(id) ?? manifestTracks().get(id);
+  if (known) return known;
+  try {
+    const track = await api.track(id);
+    asked.set(id, track);
+    return track;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 404) return "gone";
+    if (isNetworkError(err)) await probeNow();
+    return null;
+  }
+}
+
+/** Take a song off the queue for good (deleted from the library). */
+function dropFromQueue(id: number, why: string): void {
+  console.warn(`[mousa] not downloading track ${id}: ${why}`);
+  queue.delete(id);
+  asked.delete(id);
+  failures.delete(id);
+  queueChanged();
+}
+
+/**
+ * The download loop: one file at a time, in queue order, then the covers. Only one runs; a
+ * call while it runs makes it look again before it stops. Never throws.
  */
 async function pump(): Promise<void> {
   if (pumping) {
@@ -1151,37 +909,48 @@ async function pump(): Promise<void> {
     do {
       pumpAgain = false;
       for (;;) {
-        const job = nextJob();
-        if (!job) break;
+        const id = nextJob();
+        if (id === null) break;
         const epoch = accountEpoch;
-        if (!(await makeRoom(job.track.fileSize || FALLBACK_SIZE))) {
+        const track = await trackFor(id);
+        if (epoch !== accountEpoch) break;
+        if (!queue.has(id) || stored.has(id)) continue;
+        if (track === "gone") {
+          dropFromQueue(id, "it is no longer in the library");
+          continue;
+        }
+        if (!track) {
+          recordFailure(id, "could not look it up");
+          continue;
+        }
+        if (!(await hasRoom(track.fileSize || FALLBACK_SIZE))) {
           storageFull = true;
           console.warn("[mousa] storage is full: downloads stop here until space frees up");
           notify();
           break;
         }
         if (epoch !== accountEpoch) break;
-        if (!wantedSet.has(job.track.id) || !needsDownload(job.track.id)) continue;
-        const outcome = await download(job.track, job.tier);
+        if (!queue.has(id) || stored.has(id)) continue;
+        const outcome = await download(track);
         // suspended: the page went to the background; the visibilitychange listener resumes
         if (outcome === "blocked" || outcome === "suspended") break;
       }
       await cacheStoredCovers();
     } while (pumpAgain);
   } catch (err) {
-    console.error("[mousa] offline downloads stopped:", err);
+    console.error("[mousa] downloads stopped:", err);
   } finally {
     pumping = false;
   }
 }
 
 /** Count a failed attempt: retry after a backoff, and after MAX_ATTEMPTS leave it alone for a while. */
-function recordFailure(track: Track, why: string, giveUp = false): "failed" {
-  const count = giveUp ? MAX_ATTEMPTS : (failures.get(track.id)?.count ?? 0) + 1;
+function recordFailure(trackId: number, why: string, giveUp = false): "failed" {
+  const count = giveUp ? MAX_ATTEMPTS : (failures.get(trackId)?.count ?? 0) + 1;
   const delay = count >= MAX_ATTEMPTS ? GIVE_UP_MS : (RETRY_DELAYS_MS[count - 1] ?? GIVE_UP_MS);
-  failures.set(track.id, { count, retryAt: Date.now() + delay });
+  failures.set(trackId, { count, retryAt: Date.now() + delay });
   console.warn(
-    `[mousa] download of track ${track.id} failed (${why}); ${count >= MAX_ATTEMPTS ? "skipping it for now" : "will retry"}`,
+    `[mousa] download of track ${trackId} failed (${why}); ${count >= MAX_ATTEMPTS ? "trying again later" : "will retry"}`,
   );
   return "failed";
 }
@@ -1217,13 +986,12 @@ type DownloadOutcome = "stored" | "failed" | "aborted" | "blocked" | "suspended"
  * "suspended": it died while the page was hidden (iOS suspends a backgrounded page, and its
  * connections with it) — not its fault either, and what had arrived is kept to resume from.
  */
-async function download(track: Track, tier: number): Promise<DownloadOutcome> {
-  const job: Download = { track, tier, controller: new AbortController(), received: 0, total: track.fileSize, abortReason: null };
+async function download(track: Track): Promise<DownloadOutcome> {
+  const job: Download = { track, controller: new AbortController(), received: 0, total: track.fileSize, abortReason: null };
   inflight = job;
   const writes = storeEpoch;
   const startedAt = Date.now();
-  const version = versionOf(track);
-  const resume = partial?.trackId === track.id && partial.version === version ? partial : null;
+  const resume = partial?.trackId === track.id ? partial : null;
   partial = null;
   /** the body so far (after a resume, the earlier part first) */
   let chunks: BlobPart[] = [];
@@ -1242,7 +1010,7 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
       partial = resume;
     } else if (etag && !etag.startsWith("W/")) {
       // (a weak validator cannot vouch for byte ranges: without a strong one the next attempt starts over)
-      partial = { trackId: track.id, version, etag, blob: new Blob(chunks) };
+      partial = { trackId: track.id, etag, blob: new Blob(chunks) };
     }
     chunks = [];
     console.info(`[mousa] download of track ${track.id} cut short in the background: resuming later`);
@@ -1268,13 +1036,18 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
       void res.body?.cancel().catch(() => undefined);
       if (res.status === 401 || res.status === 403) {
         // every other track would be refused too: wait for sign-in to be sorted out
-        holdUntil = Date.now() + AUTH_HOLD_MS;
-        wakeAt(holdUntil);
+        authHoldUntil = Date.now() + AUTH_HOLD_MS;
+        wakeAt(authHoldUntil);
         console.warn(`[mousa] downloads held: the server refused them (HTTP ${res.status})`);
         return "blocked";
       }
-      // gone from the server or its disk: no point retrying soon
-      return recordFailure(track, `HTTP ${res.status}`, res.status === 404 || res.status === 410);
+      // deleted from the library: it is not coming back
+      if (res.status === 404) {
+        dropFromQueue(track.id, "it is no longer in the library");
+        return "failed";
+      }
+      // its file is gone from the server's disk (a drive unmounted?): no point retrying soon
+      return recordFailure(track.id, `HTTP ${res.status}`, res.status === 410);
     }
     etag = res.headers.get("etag");
     const expected = answeredSize(res);
@@ -1303,59 +1076,38 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
     if (stallTimer) clearTimeout(stallTimer);
     stallTimer = null;
     if (job.abortReason) return "aborted";
-    // checked against the answer's own length, not the database's (see versionOf)
+    // checked against the answer's own length, not the database's
     if (!bodyComplete(job.received, expected)) {
       if (wasHidden()) return suspend();
-      return recordFailure(track, `received ${job.received} of ${expected ?? "?"} bytes`);
+      return recordFailure(track.id, `received ${job.received} of ${expected ?? "?"} bytes`);
     }
     const blob = new Blob(chunks, { type: mime });
     // one copy in memory, not two: the parts go as soon as the Blob holds them
     chunks = [];
 
-    const previous = stored.get(track.id);
-    const savedAt = Date.now();
-    const meta: AudioMeta = {
-      id: track.id,
-      version,
-      size: blob.size,
-      mime,
-      savedAt,
-      unwantedSince: null,
-      // a song saved while it plays was used now; a new file for a known song keeps its history
-      lastPlayedAt: track.id === currentTrackId() && wasPlayingHere ? savedAt : (previous?.lastPlayedAt ?? null),
-    };
+    const meta: AudioMeta = { id: track.id, size: blob.size, mime, savedAt: Date.now(), pinned: true, track };
     try {
       await localDb.putAudio(meta, blob);
     } catch (err) {
-      if (!isQuotaError(err)) return recordFailure(track, `could not store it: ${(err as Error).message}`);
-      const freed = await evictUnwanted(blob.size);
-      let saved = false;
-      if (freed >= blob.size) {
-        try {
-          await localDb.putAudio(meta, blob);
-          saved = true;
-        } catch {
-          /* still no room */
-        }
-      }
-      if (!saved) {
-        storageFull = true;
-        console.warn("[mousa] storage is full: downloads stop here until space frees up");
-        return "blocked";
-      }
+      if (!isQuotaError(err)) return recordFailure(track.id, `could not store it: ${(err as Error).message}`);
+      // nothing is deleted to make room: what is here was asked for
+      storageFull = true;
+      console.warn("[mousa] storage is full: downloads stop here until space frees up");
+      return "blocked";
     }
-    if (writes !== storeEpoch) {
-      // everything was removed while this was on its way in
-      await localDb.deleteAudio(track.id);
+    if (writes !== storeEpoch || !queue.has(track.id)) {
+      // removed or cancelled while this was on its way in
+      await localDb.deleteAudios([track.id]);
       return "aborted";
     }
 
     stored.set(track.id, meta);
+    queue.delete(track.id);
+    asked.delete(track.id);
     failures.delete(track.id);
-    // a replaced file: the old URL serves whoever still plays it, the window gets the new one
-    if (previous && previous.version !== meta.version) dropObjectUrl(track.id, false);
     if (keptOpen(track.id)) void ensureObjectUrl(track.id);
-    storedChanged();
+    saveQueue();
+    marksChanged();
     void refreshEstimate();
     // not awaited: the next download need not wait on a picture (and this one's bytes can go)
     void cacheCover(track);
@@ -1364,7 +1116,7 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
     if (job.abortReason && job.abortReason !== "stalled") return "aborted";
     // died (or went silent) while the page was in the background: no strike, resume later
     if (wasHidden()) return suspend();
-    if (job.abortReason === "stalled") return recordFailure(track, `nothing received for ${STALL_TIMEOUT_MS / 1000} s`);
+    if (job.abortReason === "stalled") return recordFailure(track.id, `nothing received for ${STALL_TIMEOUT_MS / 1000} s`);
     // the request never reached the server: connectivity.ts finds out whether it is still
     // there (a probe) — waited for here, or the loop would try again at once, and again
     if (isNetworkError(err)) {
@@ -1373,7 +1125,7 @@ async function download(track: Track, tier: number): Promise<DownloadOutcome> {
     }
     // the connection dropped mid-file: worth asking whether the server is still there
     void probeNow();
-    return recordFailure(track, (err as Error).message || String(err));
+    return recordFailure(track.id, (err as Error).message || String(err));
   } finally {
     if (stallTimer) clearTimeout(stallTimer);
     if (inflight === job) inflight = null;
@@ -1413,22 +1165,21 @@ async function cacheCover(track: Track): Promise<void> {
   }
 }
 
-/** Once per run, make sure every stored wanted track has its cover — when there is nothing to download. */
+/** Once per run, make sure every downloaded song has its cover — when there is nothing to download. */
 async function cacheStoredCovers(): Promise<void> {
   if (!hasCacheStorage()) return;
   const epoch = accountEpoch;
-  for (const id of plan.ids) {
-    if (pumpAgain || epoch !== accountEpoch || !canDownload() || Date.now() < holdUntil) return;
-    if (coversChecked.has(id) || !stored.has(id)) continue;
-    const track = plan.tracks.get(id);
-    if (track?.artUrl) await cacheCover(track);
+  for (const meta of [...stored.values()]) {
+    if (pumpAgain || epoch !== accountEpoch || !canDownload() || Date.now() < Math.max(bootHoldUntil, authHoldUntil)) return;
+    if (coversChecked.has(meta.id) || !stored.has(meta.id)) continue;
+    if (meta.track?.artUrl) await cacheCover(meta.track);
+    else coversChecked.add(meta.id);
   }
 }
 
 /**
  * Drop cached covers whose track is not stored here (once per page, after the stored list is
- * in): a cover left behind by an interrupted delete, or by an older service worker that kept
- * every cover any page showed.
+ * in): a cover left behind by an interrupted delete, or by the old automatic downloads.
  */
 async function pruneCovers(): Promise<void> {
   if (!hasCacheStorage() || dbAvailable !== true) return;
@@ -1453,44 +1204,92 @@ async function deleteCover(trackId: number): Promise<void> {
   }
 }
 
-// ---------------------------------------------------------------- repairs
-
-/** A stored file failed to play: drop it so it is downloaded again. */
-export async function evictBroken(trackId: number): Promise<void> {
-  console.warn(`[mousa] the stored copy of track ${trackId} does not play: downloading it again`);
-  const times = (brokenCounts.get(trackId) ?? 0) + 1;
-  brokenCounts.set(trackId, times);
-  // a file that keeps breaking (or that this browser cannot decode) is not fetched in a loop
-  if (times >= 2) failures.set(trackId, { count: MAX_ATTEMPTS, retryAt: Date.now() + GIVE_UP_MS });
-  // the element already failed on it: nothing is playing it any more
-  dropObjectUrl(trackId, true);
-  await deleteStored(trackId);
-  replan();
-}
+// ---------------------------------------------------------------- what people ask for
 
 /**
- * Delete one downloaded song from this device (the "Remove download" menu item). It is not
- * downloaded again until a play of it starts on this device — also not for the play it is
- * removed in the middle of. Its object URL stays alive until the track changes, so it plays on
- * if it is the one playing.
+ * Download these songs to this device ("Download", a playlist's "Download all"): each one
+ * not downloaded or queued yet joins the queue, once. `first` puts them ahead of what is
+ * already queued. Asking again for a song that failed tries it again now. Returns how many
+ * joined the queue.
  */
-export async function removeDownload(trackId: number): Promise<void> {
-  markRemoved([trackId]);
-  if (inflight?.track.id === trackId) abortDownload("removed");
-  if (partial?.trackId === trackId) partial = null;
-  await deleteStored(trackId);
-  replan();
+export function downloadTracks(tracks: readonly Track[], { first = false }: { first?: boolean } = {}): number {
+  const next = enqueue([...queue], tracks, (id) => stored.has(id), { first });
+  queue = new Set(next.queue);
+  for (const track of tracks) {
+    if (!queue.has(track.id)) continue;
+    asked.set(track.id, track);
+    failures.delete(track.id);
+  }
+  // asked for now: no waiting on the start-up grace, and a full device looks again
+  bootHoldUntil = 0;
+  storageFull = false;
+  queueChanged();
+  return next.added.length;
+}
+
+/** Stop downloading these songs (the ones not downloaded yet). Returns how many were waiting. */
+export function cancelDownloads(ids: Iterable<number>): number {
+  let count = 0;
+  for (const id of ids) {
+    if (!queue.delete(id)) continue;
+    asked.delete(id);
+    failures.delete(id);
+    if (!stored.has(id)) count++;
+  }
+  if (inflight && !queue.has(inflight.track.id)) abortDownload("cancelled");
+  if (partial && !queue.has(partial.trackId)) partial = null;
+  queueChanged();
+  return count;
+}
+
+/** Stop every download that has not finished. Returns how many songs were waiting. */
+export function cancelAllDownloads(): number {
+  return cancelDownloads([...queue]);
+}
+
+/** Try the queue again now: space was freed outside the app, or a song failed for a while. */
+export function retryDownloads(): void {
+  storageFull = false;
+  failures.clear();
+  void pump();
+  notify();
 }
 
 /**
- * Delete every downloaded file on this device. Settings are left alone. What was stored is
- * remembered as removed (see removeDownload), so it does not come straight back; the rest of
- * what the plan wants starts downloading again. The current track's object URL stays alive
- * until the track changes, so what plays now carries on.
+ * Delete these songs from this device (a song's "Remove download", a playlist's "Remove
+ * downloads"), and stop any of them still waiting. A song is stored once, so it goes from
+ * every playlist that holds it. The object URL of the one playing stays alive until the track
+ * changes, so it plays on. Returns how many were deleted and the bytes freed.
+ */
+export async function removeDownloads(ids: Iterable<number>): Promise<{ count: number; bytes: number }> {
+  const list = [...ids];
+  cancelDownloads(list);
+  let bytes = 0;
+  const gone = list.filter((id) => {
+    const meta = stored.get(id);
+    if (meta) bytes += meta.size;
+    return !!meta;
+  });
+  await deleteStored(gone);
+  marksChanged();
+  void refreshEstimate();
+  void pump();
+  return { count: gone.length, bytes };
+}
+
+export async function removeDownload(trackId: number): Promise<void> {
+  await removeDownloads([trackId]);
+}
+
+/**
+ * Delete every download on this device and stop the queue. The current track's object URL
+ * stays alive until the track changes, so what plays now carries on.
  */
 export async function removeAllDownloads(): Promise<void> {
-  markRemoved(inflight ? [...stored.keys(), inflight.track.id] : stored.keys());
   storeEpoch++;
+  queue.clear();
+  asked.clear();
+  saveQueue();
   abortDownload("removed");
   partial = null;
   stored.clear();
@@ -1499,6 +1298,7 @@ export async function removeAllDownloads(): Promise<void> {
   coversChecked.clear();
   failures.clear();
   brokenCounts.clear();
+  storageFull = false;
   if (hasCacheStorage()) {
     try {
       await caches.delete(COVERS_CACHE);
@@ -1506,29 +1306,48 @@ export async function removeAllDownloads(): Promise<void> {
       /* nothing to delete */
     }
   }
-  storedChanged();
+  marksChanged();
   void refreshEstimate();
-  replan();
+}
+
+/**
+ * A downloaded copy failed to play: delete it, and download the song again — once. A file that
+ * keeps breaking (or that this browser cannot decode) is not fetched in a loop: the second time
+ * it is only deleted.
+ */
+export async function evictBroken(trackId: number): Promise<void> {
+  const times = (brokenCounts.get(trackId) ?? 0) + 1;
+  brokenCounts.set(trackId, times);
+  const meta = stored.get(trackId);
+  // the element already failed on it: nothing is playing it any more
+  dropObjectUrl(trackId, true);
+  await deleteStored([trackId]);
+  if (meta && times < 2) {
+    console.warn(`[mousa] the downloaded copy of track ${trackId} does not play: downloading it again`);
+    if (meta.track) asked.set(trackId, meta.track);
+    queue = new Set([trackId, ...queue]);
+  } else {
+    console.warn(`[mousa] the downloaded copy of track ${trackId} does not play: removed from this device`);
+  }
+  queueChanged();
+  void refreshEstimate();
 }
 
 // ---------------------------------------------------------------- stats and offline views
 
 export function offlineStats(): OfflineStats {
-  const current = offlineSettings();
   let cachedBytes = 0;
   for (const meta of stored.values()) cachedBytes += meta.size;
-  let pendingCount = 0;
-  for (const id of plan.ids) if (needsDownload(id)) pendingCount++;
+  let queuedCount = 0;
+  for (const id of queue) if (!stored.has(id)) queuedCount++;
   let blockedReason: string | null = null;
   if (!accountId || dbAvailable === false) blockedReason = "disabled";
-  else if (current.paused) blockedReason = "paused";
-  else if (pendingCount > 0 && !isReachable()) blockedReason = "offline";
-  else if (pendingCount > 0 && storageFull) blockedReason = "storage_full";
+  else if (queuedCount > 0 && !isReachable()) blockedReason = "offline";
+  else if (queuedCount > 0 && storageFull) blockedReason = "storage_full";
   return {
     cachedCount: stored.size,
     cachedBytes,
-    wantedCount: plan.ids.length,
-    pendingCount,
+    queuedCount,
     downloading: inflight
       ? {
           trackId: inflight.track.id,
@@ -1541,8 +1360,15 @@ export function offlineStats(): OfflineStats {
     usageBytes,
     persisted,
     blockedReason,
-    settings: current,
   };
+}
+
+/** The downloaded songs this device knows the details of, newest download first (offline views). */
+export function storedTracks(): Track[] {
+  return [...stored.values()]
+    .filter((meta) => meta.track)
+    .sort((a, b) => b.savedAt - a.savedAt)
+    .map((meta) => meta.track as Track);
 }
 
 /** Tracks the offline manifest knows (every track in the account's playlists), for offline views. Shared: do not modify. */
