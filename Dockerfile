@@ -12,7 +12,7 @@
 # or set MOUSA_YTDLP_AUTOUPDATE=1 so the container runs `yt-dlp -U` each time it starts.
 
 # Pinned to an exact release. Bump it deliberately, together with a local `bun install`.
-FROM oven/bun:1.4.3-alpine
+FROM oven/bun:1.4.4-alpine
 
 # ffmpeg ships ffprobe too (conversion + tag probing). python3 runs yt-dlp's zipapp, which
 # starts much faster than the self-extracting single-file build and can update itself.
