@@ -53,23 +53,7 @@ fun PlayerBar(ui: UiState, vm: MousaViewModel) {
     val player = ui.player
     val track = player?.track
 
-    val livePosition by produceState(initialValue = player?.positionMs ?: 0L, player, player?.isPlaying) {
-        fun readPosition(): Long {
-            val exo = PlayerHolder.current
-            return if (exo != null && exo.mediaItemCount > 0) {
-                exo.currentPosition.coerceAtLeast(0L)
-            } else {
-                player?.livePosition() ?: 0L
-            }
-        }
-        value = readPosition()
-        // Only tick while something is playing. An always-animating UI never reaches an
-        // idle state, which burns battery and defeats accessibility and test tooling.
-        while (player?.isPlaying == true) {
-            delay(400)
-            value = readPosition()
-        }
-    }
+    val livePosition = rememberLivePosition(player, vm.thisDevicePlays(player))
 
     val duration = (player?.durationMs ?: 0L).coerceAtLeast(1L)
 

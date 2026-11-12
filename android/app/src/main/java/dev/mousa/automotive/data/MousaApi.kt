@@ -144,6 +144,15 @@ class MousaApi(private val settings: SettingsStore) {
     suspend fun transferHere(play: Boolean): PlayerState =
         mutate("PUT", "/api/player/transfer", """{"play":$play}""")
 
+    /**
+     * Move playback here and play. A transfer keeps a queue that finished stopped, so
+     * resume after it: play on a finished queue starts it again.
+     */
+    suspend fun playHere(): PlayerState {
+        val state = transferHere(play = true)
+        return if (state.isPlaying || state.track == null) state else play()
+    }
+
     /** This device's audio for the item ended on its own: the server applies the natural-end rules. */
     suspend fun finished(trackId: Long, queueIndex: Int): PlayerState =
         mutate("PUT", "/api/player/finished", """{"trackId":$trackId,"queueIndex":$queueIndex}""")

@@ -1,6 +1,5 @@
 package dev.mousa.automotive.ui
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -43,7 +42,7 @@ private val colors = darkColorScheme(
  * Car screens are viewed at a glance from across a cabin: everything is a size
  * bigger than a phone UI and contrasts are pushed up.
  */
-private val typography = Typography(
+private val carTypography = Typography(
     displaySmall = TextStyle(fontSize = 34.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.5).sp),
     headlineMedium = TextStyle(fontSize = 28.sp, fontWeight = FontWeight.Bold),
     headlineSmall = TextStyle(fontSize = 23.sp, fontWeight = FontWeight.SemiBold),
@@ -56,24 +55,40 @@ private val typography = Typography(
     labelSmall = TextStyle(fontSize = 12.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.6.sp),
 )
 
+/** A phone is held in the hand: the usual Material sizes. */
+private val phoneTypography = Typography(
+    displaySmall = TextStyle(fontSize = 26.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp),
+    headlineMedium = TextStyle(fontSize = 22.sp, fontWeight = FontWeight.Bold),
+    headlineSmall = TextStyle(fontSize = 19.sp, fontWeight = FontWeight.SemiBold),
+    titleLarge = TextStyle(fontSize = 18.sp, fontWeight = FontWeight.SemiBold),
+    titleMedium = TextStyle(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+    bodyLarge = TextStyle(fontSize = 15.sp),
+    bodyMedium = TextStyle(fontSize = 13.sp),
+    bodySmall = TextStyle(fontSize = 12.sp),
+    labelLarge = TextStyle(fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+    labelSmall = TextStyle(fontSize = 11.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.5.sp),
+)
+
 @Composable
 fun MousaTheme(content: @Composable () -> Unit) {
-    // Automotive is always dark; isSystemInDarkTheme() kept only to make the intent clear.
-    @Suppress("UNUSED_EXPRESSION")
-    isSystemInDarkTheme()
     MaterialTheme(
         colorScheme = colors,
-        typography = typography,
+        typography = if (Dims.phone) phoneTypography else carTypography,
         content = content,
     )
 }
 
-/** Shared spacing so every screen lines up on a car display. */
+/**
+ * Shared spacing so every screen lines up. [phone] is set once at start (MainActivity):
+ * the same APK runs on a car screen (Android Automotive OS) and on a phone.
+ */
 object Dims {
-    val gutter = 28.dp
-    val rowHeight = 76.dp
-    val artSmall = 56.dp
-    val artMedium = 72.dp
-    val artLarge = 200.dp
+    var phone = false
+    val gutter get() = if (phone) 16.dp else 28.dp
+    val rowHeight get() = if (phone) 60.dp else 76.dp
+    val artSmall get() = if (phone) 44.dp else 56.dp
+    val artMedium get() = if (phone) 44.dp else 72.dp
+    val artLarge get() = if (phone) 160.dp else 200.dp
     val navWidth = 190.dp
+    val infoLabel get() = if (phone) 120.dp else 190.dp
 }

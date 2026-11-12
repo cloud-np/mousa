@@ -126,32 +126,10 @@ fun HomeScreen(ui: UiState, vm: MousaViewModel) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         item {
-            Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Your library", style = MaterialTheme.typography.displaySmall)
-                    Text(
-                        "${ui.tracks.size} tracks${ui.health?.ytdlpAvailable?.let { if (it) "" else " · yt-dlp missing on the server" } ?: ""}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MousaTextDim,
-                    )
-                }
-                FilledTonalButton(onClick = { vm.scan() }, enabled = !ui.busy) {
-                    Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Text("Rescan", modifier = Modifier.padding(start = 8.dp))
-                }
-                Button(
-                    onClick = { vm.playTracks(ui.tracks, "library") },
-                    enabled = ui.tracks.isNotEmpty(),
-                    modifier = Modifier.padding(start = 12.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = MousaAccent, contentColor = MousaOnAccent),
-                ) {
-                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Text("Play all", modifier = Modifier.padding(start = 8.dp))
-                }
-            }
+            ScreenHeader(
+                title = "Your library",
+                subtitle = "${ui.tracks.size} tracks${ui.health?.ytdlpAvailable?.let { if (it) "" else " · yt-dlp missing on the server" } ?: ""}",
+            ) { LibraryActions(ui, vm) }
         }
 
         if (recent.isEmpty()) {
@@ -176,13 +154,24 @@ fun HomeScreen(ui: UiState, vm: MousaViewModel) {
                 IconButton(onClick = { vm.queueAdd(track.id) }) {
                     Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Play next", tint = MousaTextDim, modifier = Modifier.size(22.dp))
                 }
-                Text(
-                    formatDuration(track.durationMs),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MousaTextDim,
-                )
             }
         }
+    }
+}
+
+@Composable
+private fun LibraryActions(ui: UiState, vm: MousaViewModel) {
+    Button(
+        onClick = { vm.playTracks(ui.tracks, "library") },
+        enabled = ui.tracks.isNotEmpty(),
+        colors = ButtonDefaults.buttonColors(containerColor = MousaAccent, contentColor = MousaOnAccent),
+    ) {
+        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
+        Text("Play all", modifier = Modifier.padding(start = 8.dp))
+    }
+    FilledTonalButton(onClick = { vm.scan() }, enabled = !ui.busy) {
+        Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
+        Text("Rescan", modifier = Modifier.padding(start = 8.dp))
     }
 }
 
@@ -191,7 +180,7 @@ fun HomeScreen(ui: UiState, vm: MousaViewModel) {
 @Composable
 fun SearchScreen(ui: UiState, vm: MousaViewModel) {
     Column(Modifier.fillMaxSize().padding(Dims.gutter)) {
-        Text("Search YouTube Music", style = MaterialTheme.typography.displaySmall)
+        Text("Search", style = MaterialTheme.typography.displaySmall)
         OutlinedTextField(
             value = ui.searchQuery,
             onValueChange = { vm.onSearchQueryChange(it) },
@@ -255,7 +244,7 @@ fun LibraryScreen(ui: UiState, vm: MousaViewModel) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         item {
-            Text("Library", style = MaterialTheme.typography.displaySmall, modifier = Modifier.padding(bottom = 12.dp))
+            ScreenHeader(title = "Library", subtitle = "${ui.tracks.size} tracks") { LibraryActions(ui, vm) }
         }
         itemsIndexed(ui.tracks, key = { _, track -> track.id }) { index, track ->
             TrackRowFor(
@@ -264,13 +253,7 @@ fun LibraryScreen(ui: UiState, vm: MousaViewModel) {
                 isCurrent = ui.player?.track?.id == track.id,
                 onClick = { vm.playTrack(track.id) },
                 leading = "${index + 1}",
-            ) {
-                Text(
-                    formatDuration(track.durationMs),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MousaTextDim,
-                )
-            }
+            )
         }
     }
 }
@@ -342,29 +325,25 @@ fun PlaylistScreen(ui: UiState, vm: MousaViewModel) {
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         item {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 14.dp)) {
-                IconButton(onClick = { vm.setScreen(Screen.Playlists) }) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                }
-                Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                    Text(detail.playlist.name, style = MaterialTheme.typography.displaySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(
-                        "${detail.tracks.size} tracks · ${formatDuration(detail.playlist.totalDurationMs)}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MousaTextDim,
-                    )
-                }
-                IconButton(onClick = { vm.deletePlaylist(detail.playlist.id) }) {
-                    Icon(Icons.Filled.Delete, contentDescription = "Delete playlist", tint = MousaDanger)
-                }
+            ScreenHeader(
+                title = detail.playlist.name,
+                subtitle = "${detail.tracks.size} tracks · ${formatDuration(detail.playlist.totalDurationMs)}",
+                leading = {
+                    IconButton(onClick = { vm.setScreen(Screen.Playlists) }) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+            ) {
                 Button(
                     onClick = { vm.playTracks(detail.tracks, "playlist:${detail.playlist.id}") },
                     enabled = detail.tracks.isNotEmpty(),
-                    modifier = Modifier.padding(start = 10.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = MousaAccent, contentColor = MousaOnAccent),
                 ) {
                     Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
                     Text("Play", modifier = Modifier.padding(start = 6.dp))
+                }
+                IconButton(onClick = { vm.deletePlaylist(detail.playlist.id) }) {
+                    Icon(Icons.Filled.Delete, contentDescription = "Delete playlist", tint = MousaDanger)
                 }
             }
         }
@@ -376,7 +355,6 @@ fun PlaylistScreen(ui: UiState, vm: MousaViewModel) {
                 onClick = { vm.playTrack(track.id) },
                 leading = "${index + 1}",
             ) {
-                Text(formatDuration(track.durationMs), style = MaterialTheme.typography.bodySmall, color = MousaTextDim)
             }
         }
     }
@@ -409,7 +387,6 @@ fun QueueScreen(ui: UiState, vm: MousaViewModel) {
                 onClick = { vm.playTrack(item.track.id) },
                 leading = if (item.index < currentIndex) "✓" else "${item.index - currentIndex + 1}",
             ) {
-                Text(formatDuration(item.track.durationMs), style = MaterialTheme.typography.bodySmall, color = MousaTextDim)
             }
         }
     }
@@ -431,7 +408,7 @@ fun SettingsScreen(ui: UiState, vm: MousaViewModel) {
         Text("Settings", style = MaterialTheme.typography.displaySmall)
 
         Text(
-            "The car talks to a mousa server running on your computer. Point it at that machine's LAN address.",
+            "The mousa server, and a device token for this phone: in the web app, account → Car access → create one, and paste it here. Keep Tailscale on.",
             style = MaterialTheme.typography.bodyMedium,
             color = MousaTextDim,
             modifier = Modifier.padding(vertical = 12.dp),
@@ -441,34 +418,35 @@ fun SettingsScreen(ui: UiState, vm: MousaViewModel) {
             value = serverUrl,
             onValueChange = { serverUrl = it },
             label = { Text("Server address") },
-            placeholder = { Text("http://192.168.1.10:8787") },
+            placeholder = { Text("https://music.cloud-np.eu") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
         )
         OutlinedTextField(
             value = token,
             onValueChange = { token = it },
-            label = { Text("Access token (optional)") },
+            label = { Text("Device token") },
             singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
         )
-        Row {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
                 onClick = { vm.saveSettings(serverUrl, token) },
                 colors = ButtonDefaults.buttonColors(containerColor = MousaAccent, contentColor = MousaOnAccent),
             ) {
                 Text("Save & reconnect")
             }
-            FilledTonalButton(onClick = { vm.scan() }, modifier = Modifier.padding(start = 12.dp)) {
+            FilledTonalButton(onClick = { vm.scan() }) {
                 Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
-                Text("Rescan library", modifier = Modifier.padding(start = 8.dp))
+                Text("Rescan", modifier = Modifier.padding(start = 8.dp))
             }
         }
 
         SectionHeader("Server")
         val health = ui.health
         InfoLine("Status", if (ui.connected) "connected" else "not reachable")
+        InfoLine("This device", vm.deviceName)
         InfoLine("Version", health?.version ?: "—")
         InfoLine("Tracks on server", health?.dbTracks?.toString() ?: "—")
         InfoLine("Music folder", health?.musicDir ?: "—")
@@ -483,8 +461,8 @@ fun SettingsScreen(ui: UiState, vm: MousaViewModel) {
 @Composable
 private fun InfoLine(label: String, value: String) {
     Row(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
-        Text(label, style = MaterialTheme.typography.bodyMedium, color = MousaTextDim, modifier = Modifier.width(190.dp))
-        Text(value, style = MaterialTheme.typography.bodyMedium, color = MousaText)
+        Text(label, style = MaterialTheme.typography.bodyMedium, color = MousaTextDim, modifier = Modifier.width(Dims.infoLabel))
+        Text(value, style = MaterialTheme.typography.bodyMedium, color = MousaText, modifier = Modifier.weight(1f))
     }
 }
 

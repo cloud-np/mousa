@@ -83,6 +83,12 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setScreen(screen: Screen) = _ui.update { it.copy(screen = screen) }
 
+    val deviceName: String get() = container.settings.deviceName
+
+    /** Whether this phone is the device that plays (the others are remote controls). */
+    fun thisDevicePlays(player: PlayerState?): Boolean =
+        player?.activeDevice?.id == container.settings.deviceId
+
     /** Cover-art URL for a track, with the auth token appended when one is set. */
     fun coverUrl(track: Track?): String? = track?.let { container.api.coverUrl(it) }
 
@@ -142,7 +148,7 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /** "Listen here": move playback to this phone. */
-    fun listenHere() = playerAction("Listen here") { api.transferHere(play = true) }
+    fun listenHere() = playerAction("Listen here") { api.playHere() }
     fun next() = playerAction("Next") { api.next() }
     fun previous() = playerAction("Previous") { api.previous() }
     fun seek(positionMs: Long) = playerAction("Seek") { api.seek(positionMs) }

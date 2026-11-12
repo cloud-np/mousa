@@ -1,6 +1,11 @@
 package dev.mousa.automotive
 
 import android.content.Intent
+import android.content.pm.PackageManager
+import androidx.activity.enableEdgeToEdge
+import dev.mousa.automotive.ui.Dims
+import dev.mousa.automotive.ui.PhoneApp
+import dev.mousa.automotive.vm.Screen
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -46,6 +51,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // the same APK runs on a car screen (Android Automotive OS) and on a phone, which
+        // gets its own layout
+        val car = packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)
+        Dims.phone = !car
+        if (!car) {
+            enableEdgeToEdge()
+            if (savedInstanceState == null) viewModel.setScreen(Screen.Library)
+        }
 
         // make sure the MediaSession exists so the car's media panel can see us
         startService(Intent(this, PlaybackService::class.java))
@@ -56,7 +69,7 @@ class MainActivity : ComponentActivity() {
                     val ui by viewModel.ui.collectAsStateWithLifecycle()
 
                     Box(Modifier.fillMaxSize()) {
-                        Row(Modifier.fillMaxSize()) {
+                        if (Dims.phone) PhoneApp(ui, viewModel) else Row(Modifier.fillMaxSize()) {
                             NavRail(ui.screen, onSelect = { viewModel.setScreen(it) })
                             Column(Modifier.fillMaxHeight().weight(1f)) {
                                 Box(Modifier.weight(1f)) { ScreenHost(ui, viewModel) }
@@ -85,7 +98,7 @@ private fun MessageBanner(message: String, onDismiss: () -> Unit) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
         Box(
             Modifier
-                .padding(bottom = 148.dp)
+                .padding(bottom = if (Dims.phone) 150.dp else 148.dp)
                 .clip(RoundedCornerShape(999.dp))
                 .background(MousaSurfaceHigh)
                 .clickable(onClick = onDismiss)

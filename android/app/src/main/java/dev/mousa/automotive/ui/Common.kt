@@ -28,7 +28,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
+import dev.mousa.automotive.data.PlayerState
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.playback.PlayerHolder
+import kotlinx.coroutines.delay
 
 @Composable
 fun Artwork(url: String?, size: Dp, modifier: Modifier = Modifier) {
@@ -107,7 +112,7 @@ fun TrackRow(
             .clip(RoundedCornerShape(12.dp))
             .background(if (isCurrent) MousaSurfaceHigh else MousaSurface)
             .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = if (Dims.phone) 10.dp else 14.dp, vertical = if (Dims.phone) 6.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (leading != null) {
@@ -116,15 +121,15 @@ fun TrackRow(
                 style = MaterialTheme.typography.bodyMedium,
                 color = MousaTextDim,
                 modifier = Modifier
-                    .padding(end = 12.dp)
-                    .size(width = 26.dp, height = 20.dp),
+                    .padding(end = if (Dims.phone) 6.dp else 12.dp)
+                    .size(width = if (Dims.phone) 22.dp else 26.dp, height = 20.dp),
             )
         }
         Artwork(coverUrl, Dims.artSmall)
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(start = 14.dp),
+                .padding(start = if (Dims.phone) 12.dp else 14.dp),
         ) {
             Text(
                 title,
@@ -176,4 +181,72 @@ fun formatDuration(ms: Long): String {
     val minutes = total / 60
     val seconds = total % 60
     return "%d:%02d".format(minutes, seconds)
+}
+
+/**
+ * A screen's title, its subtitle and its buttons. On a car screen they sit in one row; a
+ * phone is too narrow for that, so the buttons go under the title.
+ */
+@Composable
+fun ScreenHeader(
+    title: String,
+    subtitle: String? = null,
+    leading: (@Composable () -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit = {},
+) {
+    val titleBlock: @Composable RowScope.() -> Unit = {
+        leading?.invoke()
+        Column(Modifier.weight(1f).padding(start = if (leading != null) 6.dp else 0.dp)) {
+            Text(title, style = MaterialTheme.typography.displaySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (!subtitle.isNullOrBlank()) {
+                Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MousaTextDim)
+            }
+        }
+    }
+    if (Dims.phone) {
+        Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, content = titleBlock)
+            Row(
+                modifier = Modifier.padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                content = actions,
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            titleBlock()
+            actions()
+        }
+    }
+}
+
+/**
+ * Where the song is now, ticking while it plays. On the device that plays it is the
+ * player's own position; on a remote control (another device plays) the server's clock.
+ */
+@Composable
+fun rememberLivePosition(player: PlayerState?, thisDevicePlays: Boolean): Long {
+    val position by produceState(initialValue = player?.positionMs ?: 0L, player, player?.isPlaying, thisDevicePlays) {
+        fun read(): Long {
+            val exo = PlayerHolder.current
+            return if (thisDevicePlays && exo != null && exo.mediaItemCount > 0) {
+                exo.currentPosition.coerceAtLeast(0L)
+            } else {
+                player?.livePosition() ?: 0L
+            }
+        }
+        value = read()
+        // Only tick while something plays. An always-animating UI never reaches an idle
+        // state, which burns battery and defeats accessibility and test tooling.
+        while (player?.isPlaying == true) {
+            delay(400)
+            value = read()
+        }
+    }
+    return position.coerceIn(0L, (player?.durationMs ?: 0L).coerceAtLeast(0L).takeIf { it > 0 } ?: Long.MAX_VALUE)
 }

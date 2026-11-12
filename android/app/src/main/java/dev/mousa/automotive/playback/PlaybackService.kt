@@ -62,6 +62,11 @@ class PlaybackService : MediaLibraryService() {
         session = MediaLibrarySession.Builder(this, PlayerHolder.sessionPlayer(this), LibraryCallback())
             .setSessionActivity(sessionActivity)
             .build()
+            // Media3 shows the media notification (and starts the foreground service) for
+            // the sessions it knows, and it learns of one when a controller connects. In
+            // the car Android Auto connects; on the phone nothing does, so without this
+            // the music played with no notification and nothing on the lock screen.
+            .also { addSession(it) }
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
@@ -280,7 +285,7 @@ class PlaybackService : MediaLibraryService() {
             }
         }
         val deviceId = container.settings.deviceId
-        return if (state.activeDevice?.id == deviceId && state.isPlaying) state else api.transferHere(play = true)
+        return if (state.activeDevice?.id == deviceId && state.isPlaying) state else api.playHere()
     }
 
     /** Play [tracks] from [position], falling back to where [trackId] sits if the list moved. */

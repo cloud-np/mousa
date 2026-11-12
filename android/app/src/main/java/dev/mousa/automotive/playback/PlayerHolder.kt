@@ -274,7 +274,7 @@ object PlayerHolder {
                 sync.command("Play") { play() }
             } else {
                 // play pressed in the car: the music should come out of the car, so move it here
-                sync.command("Play here") { transferHere(play = true) }
+                sync.command("Play here") { playHere() }
             }
         }
 
