@@ -500,6 +500,9 @@ export const api = {
    */
   finished: (trackId: number, queueIndex: number) =>
     request<PlayerState>("/api/player/finished", { method: "PUT", body: JSON.stringify({ trackId, queueIndex }) }),
+  /** This device's playback log (playback-log.ts), printed in the server's log under its name. */
+  clientLog: (entries: { at: number; msg: string }[]) =>
+    request<{ received: number }>("/api/client-log", { method: "POST", body: JSON.stringify({ entries }) }),
   /** `skip`: to the previous song even past its first seconds (a swipe), not a restart. */
   previous: (skip = false) =>
     request<PlayerState>("/api/player/previous", { method: "PUT", body: skip ? JSON.stringify({ skip }) : undefined }),

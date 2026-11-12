@@ -42,7 +42,7 @@ controlled through CarPlay's *Now Playing* screen on the iPhone.
 | Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. Each account sees only the songs it added (downloaded, imported or put in a playlist) plus the Lidarr library; a song another account already has is added instantly, never downloaded twice. |
 | Theme | A Theme page (sidebar, or Your Library on a phone) changes the whole colour scheme — nine presets, dark and light, or every colour by hand (pick a background, a text colour and an accent and the shades between follow) — and adds background images, faded into the colours (strength, blur, and a fade towards the bottom, at the edges, or even). Stored per account, so it follows you to every device; up to 12 images per account, scaled down in the browser before upload. |
 | Phone and car | Installable PWA over HTTPS with a Spotify-style phone layout: swipe across the song (mini player or the Now Playing cover) to change track, and back closes Now Playing (it is `#now-playing` in the URL), the queue or a dialog instead of leaving the app; while music plays on the phone, back at the root goes to Home and stays there rather than closing the app (which would stop the music). The Media Session API feeds CarPlay's *Now Playing*, the lock screen and Bluetooth/steering-wheel buttons. |
-| Offline | Nothing is downloaded to a device unless you ask: *Download all* on a playlist's page downloads every song in it, and *Download* in a song's menu (right-click, or long press on a phone) downloads just that one. Each song is stored once, so a song downloaded from one playlist is downloaded in all of them. Downloads stay until you remove them. Downloaded songs play from the device; with the server unreachable the app still opens and plays them, skipping the rest. |
+| Offline | Nothing is downloaded to a device unless you ask: *Download all* on a playlist's page downloads every song in it, and *Download* in a song's menu (right-click, or long press on a phone) downloads just that one. Each song is stored once, so a song downloaded from one playlist is downloaded in all of them. Downloads stay until you remove them. Downloaded songs play from the device; with the server unreachable the app still opens and plays them, skipping the rest. While a song plays, the next one is fetched ahead into memory (not saved), so the change of song needs no network — with the phone locked too. |
 
 ## Requirements
 
@@ -530,6 +530,17 @@ with Tailscale off (see below); anything else needs the connection.
 
 Nothing is downloaded to a device on its own — songs you have not downloaded stream:
 
+- **The next song, fetched ahead:** while a song plays on a device, the one after it in the
+  queue is fetched whole into memory, and plays from there the moment this one ends. With the
+  phone locked that is the moment the system is least willing to let the app reach the
+  network, and a song that had to be asked for then often never started. It is not a download
+  — nothing is stored or marked, and it goes once it has played — and it happens only on the
+  device that plays, while it plays (files over 100 MB just stream).
+- **If the music stops anyway:** each device keeps a log of what its player did and why, and
+  sends it to the server once it can reach it (opening the app is enough):
+  `docker logs mousa 2>&1 | grep '\[playback\]'`. [docs/PLAYBACK.md](docs/PLAYBACK.md) says how
+  to read it, and which rules keep the change of song working with the screen off.
+
 - **Download a playlist:** *Download all* on its page (an icon on a phone; also in the
   playlist's ⋯ menu, or right-click it in Playlists) downloads every song in it. While they
   download the button shows the progress (*Downloading 12 / 50*) and pressing it stops; once
@@ -551,7 +562,7 @@ Nothing is downloaded to a device on its own — songs you have not downloaded s
   room: a full device stops downloading and says so.
 - **Offline:** when the server can't be reached (Tailscale off, the container restarting) a
   strip says so, the app opens from its last snapshot, and play/pause/next/previous work on
-  the device, skipping songs that aren't downloaded. When the server answers again the
+  the device, skipping songs that aren't downloaded (or fetched ahead). When the server answers again the
   device hands back what it played (track and position) and the server drives again.
   Search, imports and the server's Downloads view need the server.
 
@@ -1003,6 +1014,7 @@ Dockerfile        the server image (Bun, ffmpeg, yt-dlp, production node_modules
 deploy/           compose.yaml for the homeserver, container entrypoint + yt-dlp wrapper
 android/          Kotlin + Compose + Media3 automotive app (not maintained)
 docs/API.md       the HTTP API contract
+docs/PLAYBACK.md  why the next song can fail to start on a phone, the rules against it, the playback log
 ```
 
 ## Notes and limitations

@@ -29,9 +29,14 @@
  * it never reports positions or track ends, so two devices can no longer play over each other
  * or fight over the server's clock. "Listen here" (listenHere) moves playback to this device.
  *
- * Where the audio comes from: the device's own copy when offline.ts has its object URL ready
- * (instant, and the only option with the server out of reach), else the server's stream.
- * Offline, a track the device does not hold is not playable and is skipped.
+ * Where the audio comes from: the device's own copy when it has one ready — a download
+ * (offline.ts), or the next song fetched ahead while this one played (prefetch.ts) — which is
+ * instant and needs no network, else the server's stream. Offline, a track the device holds
+ * no copy of is not playable and is skipped. sources.ts holds that rule, for every caller.
+ *
+ * Every decision that can stop the music — a song's end, a stall, an error, a stop — goes to
+ * the playback log (playback-log.ts), which reaches the server's log once it can. When music
+ * stops on a phone nobody was looking at, that log says why (docs/PLAYBACK.md).
  */
 import {
   api,
@@ -41,12 +46,10 @@ import {
   isNetworkError,
   streamUrl,
   type PlayerState,
-  type QueueItem,
 } from "./api.ts";
 import {
   advanceReport,
   advanceTarget,
-  canPlayItem,
   DRIFT_TOLERANCE_MS,
   driftAction,
   errorAction,
@@ -67,8 +70,11 @@ import {
 } from "./audio-policy.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { isThisDevice, thisDevice } from "./device.ts";
-import { ensureObjectUrl, evictBroken, isCached, objectUrlFor } from "./offline.ts";
+import { ensureObjectUrl, evictBroken, isCached } from "./offline.ts";
 import { pickAdjacent, playOrderIndexOf, playOrderOf } from "./play-order.ts";
+import { logPlayback } from "./playback-log.ts";
+import { dropPrefetched } from "./prefetch.ts";
+import { hasSource, isPlayable, readyUrl, sourceName } from "./sources.ts";
 import { getState } from "./store.ts";
 
 /** Transient failures (network blips, a 5xx) are retried this many times per track. */
@@ -96,25 +102,23 @@ const PAUSE_IN_PLACE_MS = 10_000;
 const START_TIMEOUT_MS = 10_000;
 /** The HEAD request that asks the server why a stream failed. */
 const PROBE_TIMEOUT_MS = 5000;
+/**
+ * With the server taken for unreachable, a track this close to its end has it asked again: a
+ * server that answers by now (a probe that failed in the background, a network handover) gets
+ * the next song fetched or streamed, instead of it being skipped as "not on this device".
+ */
+const END_PROBE_MS = 30_000;
 /** Retries when telling the server about a local advance fails on the way. */
 const REPORT_RETRY_MS = [2000, 5000, 10_000];
 /** A local advance the server has not confirmed after this long is looked into. */
 const CONFIRM_AFTER_MS = 15_000;
 
-// play-order helpers live in play-order.ts (shared with the offline modules); re-exported
-// here for the modules that already import them from the engine
-export { playOrderIndexOf, playOrderOf };
+// play-order helpers live in play-order.ts (shared with the offline modules), and where a song
+// plays from in sources.ts; re-exported here for the modules that already import them from the engine
+export { isPlayable, playOrderIndexOf, playOrderOf };
 
 /** Where a state applied through the app came from: the server, or this device (local-player.ts, the engine's own moves). */
 export type StateOrigin = "server" | "local";
-
-/**
- * Whether a queue item can play on this device right now: its file exists, and the device
- * holds a copy or can stream it. Shared by the engine's own skips and the local transport.
- */
-export function isPlayable(item: QueueItem): boolean {
-  return canPlayItem(item, isCached(item.track.id), isReachable());
-}
 
 /**
  * A track the engine moved to without the server — by itself (the last one ended, or failed),
@@ -177,6 +181,10 @@ class AudioEngine {
   private metadataSeen = false;
   /** The element's last position on this track, for reloads (a new src resets currentTime). */
   private lastPositionMs = 0;
+  /** The server was asked again near the end of the loaded track (END_PROBE_MS). */
+  private endProbed = false;
+  /** When the loaded source was set (performance.now()), until it first made a sound: the playback log's gap. */
+  private loadedAt: number | null = null;
   /** A volume the user is dragging to that the server has not confirmed yet. */
   private pendingVolume: number | null = null;
   private volumeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -251,6 +259,10 @@ class AudioEngine {
       if (target !== null) this.seekElement(target);
     });
     this.el.addEventListener("playing", () => {
+      if (this.loadedAt !== null) {
+        logPlayback("playing", { track: this.loadedTrackId, from: this.loadedFromLocal ? "copy" : "stream", afterMs: performance.now() - this.loadedAt });
+        this.loadedAt = null;
+      }
       this.retries = 0;
       this.failedTracks = 0;
       this.primed = true;
@@ -429,7 +441,7 @@ class AudioEngine {
     // a track that could not load offline gets another chance once it can (online again, or downloaded)
     // a track the server picked arrives after a round trip anyway: worth opening the device's
     // copy for it (a few ms) rather than streaming what is already here
-    if (trackId !== this.loadedTrackId || (this.unloadable && trackId !== null && this.canLoad(trackId))) {
+    if (trackId !== this.loadedTrackId || (this.unloadable && trackId !== null && hasSource(trackId))) {
       this.load(trackId, { preferStored: true });
     }
 
@@ -855,11 +867,6 @@ class AudioEngine {
     return durationMs > 0 ? Math.min(position, durationMs) : position;
   }
 
-  /** Something to play this track from: a ready copy, the stream, or a stored copy to open. */
-  private canLoad(trackId: number): boolean {
-    return objectUrlFor(trackId) !== null || isReachable() || isCached(trackId);
-  }
-
   /**
    * Point the element at a track. Assigning src starts loading by itself; the caller calls
    * play() right after, in the same task, which is what keeps iOS background playback going
@@ -875,6 +882,7 @@ class AudioEngine {
     this.retries = 0;
     this.stalls = 0;
     this.lastPositionMs = 0;
+    this.endProbed = false;
     this.metadataSeen = false;
     this.unloadable = false;
     if (this.retryTimer) clearTimeout(this.retryTimer);
@@ -888,9 +896,10 @@ class AudioEngine {
     this.freshStart = isFreshStart(this.expectedMs());
     this.resumeAtMs = null;
     this.seekOnMetadata = true;
-    const local = objectUrlFor(trackId);
+    const local = readyUrl(trackId);
     const online = isReachable();
     if (local || (online && !(preferStored && isCached(trackId)))) {
+      logPlayback("load", { track: trackId, from: sourceName(trackId) });
       this.setSource(local ?? streamUrl(trackId), local !== null);
       return;
     }
@@ -899,9 +908,11 @@ class AudioEngine {
     this.el.removeAttribute("src");
     this.el.load();
     if (!isCached(trackId)) {
+      logPlayback("load", { track: trackId, from: "none" });
       this.unloadable = true;
       return;
     }
+    logPlayback("load", { track: trackId, from: "stored" });
     void ensureObjectUrl(trackId).then((url) => {
       if (this.loadedTrackId !== trackId || this.el.getAttribute("src")) return;
       if (!url) {
@@ -922,6 +933,7 @@ class AudioEngine {
 
   private setSource(url: string, local: boolean): void {
     this.loadedFromLocal = local;
+    this.loadedAt = performance.now();
     this.el.src = url;
   }
 
@@ -935,6 +947,7 @@ class AudioEngine {
     attempt
       ?.then(() => this.setBlocked(false))
       .catch((err: Error) => {
+        if (err.name !== "AbortError") logPlayback("play-refused", { track: this.loadedTrackId, error: err.name });
         // browsers refuse to start audio until the user has interacted with the page
         if (err.name === "NotAllowedError" && this.state?.isPlaying) this.setBlocked(true);
         // AbortError: a newer load or pause replaced this play() — nothing to do
@@ -1007,6 +1020,7 @@ class AudioEngine {
     if (!state?.isPlaying || !state.track || state.track.id !== this.loadedTrackId) return;
     if (!this.isActiveHere(state)) return;
     if (this.el.ended || this.el.error || !this.el.getAttribute("src") || this.blocked) return;
+    logPlayback("paused-by-system", { track: state.track.id, atMs: this.heardPosition(state) });
     const paused = withPosition(state, this.heardPosition(state), false, Date.now());
     this.apply?.(paused, "local");
     if (!isReachable() || getState().localMode) return;
@@ -1047,6 +1061,7 @@ class AudioEngine {
     const time = this.el.currentTime;
     if (!Number.isFinite(time) || this.el.readyState < HTMLMediaElement.HAVE_METADATA) return;
     this.lastPositionMs = time * 1000;
+    this.probeNearEnd(time * 1000);
     // playing again (the 'playing' event does not always follow a short stall)
     if (
       this.watchdog &&
@@ -1056,6 +1071,22 @@ class AudioEngine {
     ) {
       this.disarmWatchdog();
     }
+  }
+
+  /**
+   * Offline, as far as this device knows, with the track playing here about to end: ask the
+   * server again (once per track). The flag may be old news — a probe that failed while the
+   * phone was locked, backed off to a minute since — and while it stands, the next song is
+   * skipped unless the device holds a copy. The page is surely awake now (its audio plays);
+   * between two songs it may not be.
+   */
+  private probeNearEnd(positionMs: number): void {
+    if (isReachable() || this.endProbed || this.el.paused || this.loadedTrackId === null) return;
+    const durationMs = Number.isFinite(this.el.duration) ? this.el.duration * 1000 : this.anchor.durationMs;
+    if (durationMs <= 0 || durationMs - positionMs > END_PROBE_MS) return;
+    this.endProbed = true;
+    logPlayback("probe-near-end", { track: this.loadedTrackId });
+    void probeNow();
   }
 
   /**
@@ -1074,14 +1105,22 @@ class AudioEngine {
       const action = stallAction({
         reachable,
         localSource: this.loadedFromLocal,
-        localCopy: objectUrlFor(trackId) !== null,
+        localCopy: readyUrl(trackId) !== null,
         stalls: this.stalls,
+      });
+      logPlayback("stuck", {
+        track: trackId,
+        from: this.loadedFromLocal ? "copy" : "stream",
+        readyState: this.el.readyState,
+        networkState: this.el.networkState,
+        stalls: this.stalls,
+        then: action,
       });
       if (action === "reload") this.reload(trackId, this.resumePositionMs(), this.loadedFromLocal);
       else this.advanceLocally("skip");
     };
     // known offline, or the device's copy stalls: decide now; a stuck stream asks the server first
-    if (!isReachable() || this.loadedFromLocal || objectUrlFor(trackId) !== null) act(isReachable());
+    if (!isReachable() || this.loadedFromLocal || readyUrl(trackId) !== null) act(isReachable());
     else void probeNow().then(act);
   }
 
@@ -1102,7 +1141,7 @@ class AudioEngine {
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
     if (this.loadedTrackId !== trackId) return;
-    const local = avoidLocal ? null : objectUrlFor(trackId);
+    const local = avoidLocal ? null : readyUrl(trackId);
     if (!local && !isReachable()) {
       this.advanceLocally("skip");
       return;
@@ -1123,6 +1162,7 @@ class AudioEngine {
   private handleEnded(): void {
     const state = this.state;
     const trackId = this.loadedTrackId;
+    logPlayback("ended", { track: trackId, state: state?.track?.id ?? null });
     if (!state || trackId === null || state.track?.id !== trackId) return;
     this.advanceLocally("ended");
   }
@@ -1149,6 +1189,7 @@ class AudioEngine {
       // on in it would leave the server's answer (still naming this track) looking like old
       // news. Wait for that answer — it is a round trip away — and move on from it (sync).
       this.advance.failed = true;
+      logPlayback("advance-waits", { from: fromTrackId, reason, why: "the list started here is not answered yet" });
       return;
     }
 
@@ -1166,6 +1207,7 @@ class AudioEngine {
 
     if (reason === "skip" && ++this.failedTracks > MAX_FAILED_TRACKS) {
       console.warn("[mousa] too many tracks failed in a row, not skipping any further");
+      logPlayback("stop", { from: fromTrackId, why: `${MAX_FAILED_TRACKS} songs in a row failed` });
       this.stopLocally(state, false);
       return;
     }
@@ -1176,9 +1218,17 @@ class AudioEngine {
     if (!pick) {
       // the end of the queue (repeat off), or nothing else can play here
       if (reason === "skip") console.warn("[mousa] nothing else in the queue can play here, stopping");
+      const following = pickAdjacent(state, (item) => !item.track.missing && item.track.id !== fromTrackId);
+      logPlayback("stop", {
+        from: fromTrackId,
+        reason,
+        // the end of the queue, or a next song this device could not play from anywhere (sources.ts)
+        why: following ? `the next song (${following.item.track.id}) has no source here` : "the end of the queue",
+      });
       this.stopLocally(state, reason === "ended");
       return;
     }
+    logPlayback("advance", { from: fromTrackId, reason, to: pick.item.track.id, source: sourceName(pick.item.track.id) });
 
     const earlier = this.advance;
     const chained = earlier !== null;
@@ -1378,13 +1428,18 @@ class AudioEngine {
     const decision = errorAction({
       code,
       localSource: this.loadedFromLocal,
-      localCopy: !this.loadedFromLocal && objectUrlFor(trackId) !== null,
+      localCopy: !this.loadedFromLocal && readyUrl(trackId) !== null,
       reachable: isReachable(),
     });
     if (decision.action === "ignore") return;
+    logPlayback("error", { track: trackId, code, from: this.loadedFromLocal ? "copy" : "stream", then: decision.action });
     this.disarmWatchdog();
-    // drops the object URL at once, so nothing loads that copy again
-    if (decision.evict) void evictBroken(trackId);
+    // drops the object URL at once, so nothing loads that copy again (a download is fetched
+    // again; a copy fetched ahead just goes, and the song streams)
+    if (decision.evict) {
+      if (isCached(trackId)) void evictBroken(trackId);
+      else dropPrefetched(trackId);
+    }
     switch (decision.action) {
       case "stream":
         console.warn(`[mousa] the stored copy of track ${trackId} failed, streaming it instead`);
@@ -1422,6 +1477,7 @@ class AudioEngine {
       status = 0; // the server cannot be reached (connectivity.ts now knows)
     }
     if (this.loadedTrackId !== trackId || epoch !== this.epoch) return;
+    logPlayback("error-probe", { track: trackId, status, retries: this.retries });
     // a refused credential fails every track alike: skipping through the queue cannot help
     if (status === 401 || status === 403) {
       console.warn(`[mousa] the server refused the audio stream (HTTP ${status})`);
@@ -1429,7 +1485,7 @@ class AudioEngine {
     }
     if (status === 0 && !isReachable()) {
       // offline after all: go on with what the device holds
-      if (objectUrlFor(trackId)) this.reload(trackId, this.resumePositionMs());
+      if (readyUrl(trackId)) this.reload(trackId, this.resumePositionMs());
       else this.advanceLocally("skip");
       return;
     }

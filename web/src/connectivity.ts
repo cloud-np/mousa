@@ -27,10 +27,17 @@ let started = false;
 let probeTimer: ReturnType<typeof setTimeout> | null = null;
 let probeDelay = PROBE_MIN_MS;
 let probing: Promise<boolean> | null = null;
+/** What made the flag what it is (for the playback log: "probe timed out" reads very differently from "offline"). */
+let reason = "start";
 const listeners = new Set<Listener>();
 
 export function isReachable(): boolean {
   return reachable;
+}
+
+/** Why the server is taken for (un)reachable: what last changed the flag. */
+export function reachabilityReason(): string {
+  return reason;
 }
 
 /** Told on every flip (not on every request). Returns an unsubscribe function. */
@@ -39,9 +46,10 @@ export function onReachabilityChange(listener: Listener): () => void {
   return () => listeners.delete(listener);
 }
 
-function set(next: boolean): void {
+function set(next: boolean, why: string): void {
   if (next === reachable) return;
   reachable = next;
+  reason = why;
   console.info(`[mousa] server ${next ? "reachable again" : "unreachable — offline mode"}`);
   if (next) {
     probeDelay = PROBE_MIN_MS;
@@ -67,7 +75,7 @@ function set(next: boolean): void {
 export function reportNetworkFailure(): void {
   if (!reachable) return;
   if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    set(false);
+    set(false, "a request failed with the browser offline");
     return;
   }
   void probeNow();
@@ -75,12 +83,12 @@ export function reportNetworkFailure(): void {
 
 /** The proxy answered 502–504: the server itself is down, no doubt about it. */
 export function reportServerDown(): void {
-  set(false);
+  set(false, "the proxy answered 502-504");
 }
 
 /** The server answered (any status other than 502–504, including 4xx). */
 export function reportServerOk(): void {
-  set(true);
+  set(true, "a request was answered");
 }
 
 function scheduleProbe(): void {
@@ -104,15 +112,19 @@ export function probeNow(): Promise<boolean> {
   if (probing) return probing;
   probing = (async () => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, PROBE_TIMEOUT_MS);
     try {
       const res = await fetch("/api/health", { cache: "no-store", signal: controller.signal });
       // a proxy's 502–504 (HTML) means the container is down; mousa itself answers JSON
       const ok = !(res.status >= 502 && res.status <= 504 && !(res.headers.get("Content-Type") ?? "").includes("application/json"));
-      set(ok);
+      set(ok, ok ? "the health probe was answered" : `the health probe got HTTP ${res.status} from the proxy`);
       return ok;
-    } catch {
-      set(false);
+    } catch (err) {
+      set(false, timedOut ? `the health probe timed out (${PROBE_TIMEOUT_MS} ms)` : `the health probe failed (${(err as Error).message || "network"})`);
       return false;
     } finally {
       clearTimeout(timer);
@@ -126,7 +138,7 @@ export function probeNow(): Promise<boolean> {
 export function startConnectivity(): void {
   if (started) return;
   started = true;
-  window.addEventListener("offline", () => set(false));
+  window.addEventListener("offline", () => set(false, "the browser said offline"));
   window.addEventListener("online", () => void probeNow());
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && !reachable) void probeNow();

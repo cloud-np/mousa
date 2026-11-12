@@ -2,7 +2,9 @@
  * Downloads on this device: the songs someone chose to keep here, and the object URLs the
  * audio engine plays them from.
  *
- * Nothing is downloaded on its own. A song comes to the device only when someone asks for it:
+ * Nothing is downloaded on its own. (The next song in the queue is fetched ahead into memory by
+ * prefetch.ts, so a change of song needs no network — that is not a download: nothing is
+ * stored, and it goes once it has played.) A song comes to the device only when someone asks for it:
  * a playlist's "Download all" (every song in it), or "Download" in a song's menu (right-click,
  * or press and hold on a phone). It stays until someone removes it — "Remove download" in its
  * menu, a playlist's "Remove downloads", or "Remove all downloads" in the account dialog. No
@@ -191,7 +193,8 @@ export function bodyComplete(received: number, expected: number | null): boolean
   return expected !== null && expected > 0 ? received === expected : received > 0;
 }
 
-function mimeOf(track: Track): string {
+/** The type to give a track's Blob: Safari will not play an untyped object URL. */
+export function mimeOf(track: Track): string {
   if (track.mime && /^(audio|video)\//.test(track.mime)) return track.mime;
   const name = track.fileName || track.filePath || "";
   const extension = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
@@ -964,7 +967,7 @@ function isQuotaError(err: unknown): boolean {
  * Content-Length. Null when it does not say — or when the body is encoded, as its length is
  * then not the file's.
  */
-function answeredSize(res: Response): number | null {
+export function answeredSize(res: Response): number | null {
   const encoding = res.headers.get("content-encoding");
   if (encoding && encoding !== "identity") return null;
   const header = res.status === 206 ? /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "")?.[1] : res.headers.get("content-length");

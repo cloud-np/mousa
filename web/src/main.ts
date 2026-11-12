@@ -90,6 +90,8 @@ import {
   startOffline,
   warmTracks,
 } from "./offline.ts";
+import { prefetchFor } from "./prefetch.ts";
+import { startPlaybackLog } from "./playback-log.ts";
 import { registerServiceWorker } from "./pwa.ts";
 import { installMobile, onTrackSwipe } from "./mobile.ts";
 import { installMenus } from "./menu.ts";
@@ -208,6 +210,8 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
   if (getState().player !== state) return;
   rememberPlayer(state);
   prepareAround(state);
+  // the next song, into memory while this one plays here: the change of song needs no network
+  prefetchFor(state, audio.isActiveHere(state));
   updateMediaSession(state, audio.position(state));
   if (origin !== "server") return;
   // The server records the play when the track changes; the "Recently played" row on
@@ -2381,6 +2385,8 @@ function followConnectivity(): void {
 void (async () => {
   // first: everything below may find the server out of reach, and has to be able to say so
   startConnectivity();
+  // what the audio engine decides, kept (and sent to the server's log) to explain a stop later
+  startPlaybackLog();
   registerServiceWorker();
 
   // A failed OAuth round trip comes back as ?error=… — surface it and clean the URL.
