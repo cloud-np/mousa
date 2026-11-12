@@ -17,6 +17,9 @@ object Offline {
     /** Track ids being downloaded right now. */
     val pending: StateFlow<Set<Long>> = _pending.asStateFlow()
 
+    /** False while the server can't be reached (the app then plays what is downloaded). */
+    val serverReachable: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
+
     fun init(container: AppContainer) {}
 
     fun download(trackIds: List<Long>) {}

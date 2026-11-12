@@ -31,7 +31,9 @@ class SettingsStore(context: Context) {
     }
 
     /** What the web app's device picker shows for this phone ("Pixel 8 · app"). */
-    val deviceName: String = "${Build.MODEL.ifBlank { "Android" }} · app"
+    var deviceName: String
+        get() = prefs.getString(KEY_DEVICE_NAME, null) ?: "${Build.MODEL.ifBlank { "Android" }} · app"
+        set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim().take(60)).apply()
 
     fun save(serverUrl: String, token: String) {
         prefs.edit()
@@ -44,5 +46,6 @@ class SettingsStore(context: Context) {
         const val KEY_SERVER = "server_url"
         const val KEY_TOKEN = "token"
         const val KEY_DEVICE = "device_id"
+        const val KEY_DEVICE_NAME = "device_name"
     }
 }
