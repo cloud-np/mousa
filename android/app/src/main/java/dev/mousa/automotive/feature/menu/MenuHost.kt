@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistAdd
@@ -45,10 +46,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.mousa.automotive.data.Playlist
+import dev.mousa.automotive.data.SearchResult
+import dev.mousa.automotive.feature.search.Preview
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.offline.Offline
@@ -82,6 +86,7 @@ fun MenuHost() {
     val actions = remember(container) { MenuActions(container) }
     when (request) {
         is MenuRequest.Track -> TrackMenuSheet(request.track, request.context, actions)
+        is MenuRequest.Video -> VideoMenuSheet(request.result, actions)
         is MenuRequest.Playlist -> PlaylistMenuSheet(request.playlist, actions)
         is MenuRequest.PickPlaylist -> PickPlaylistSheet(request, actions)
     }
@@ -150,14 +155,19 @@ private fun TrackMenuSheet(track: Track, context: TrackMenuContext, actions: Men
     val queued = track.id in pending
     val container = LocalContainer.current
     var confirmDelete by remember { mutableStateOf(false) }
+    // the player bar's song has no place in the queue's menu (web: trackMenu(track) with no place)
+    val queueIndex = context.queueIndex.takeIf { context.source != "player" }
     val entries = buildList {
+        if (queueIndex != null && !context.current) {
+            add(Entry("Play", Icons.Filled.PlayArrow) { Menus.dismiss(); actions.jump(queueIndex) })
+        }
         add(Entry("Play next", Icons.Filled.QueueMusic) { Menus.dismiss(); actions.queueNext(track.id) })
         add(Entry("Add to queue", Icons.Filled.PlaylistAdd) { Menus.dismiss(); actions.queueAdd(track.id) })
         add(Entry("Add to playlist", Icons.Filled.Add, separatorBefore = true) { Menus.pickPlaylist(listOf(track.id)) })
         context.playlistId?.let { pid ->
             add(Entry("Remove from this playlist", Icons.Filled.Close) { Menus.dismiss(); actions.removeFromPlaylist(pid, track.id) })
         }
-        context.queueIndex?.let { index ->
+        queueIndex?.let { index ->
             add(Entry("Remove from queue", Icons.Filled.Close) { Menus.dismiss(); actions.removeFromQueue(index) })
         }
         if (track.artist.isNotBlank()) {
@@ -194,6 +204,38 @@ private fun TrackMenuSheet(track: Track, context: TrackMenuContext, actions: Men
             actions.deleteTrack(track)
         }
     }
+}
+
+// ---------------------------------------------------------------- search result menu
+
+/** A search result's menu (web menu.ts resultMenu): listen / download / add to a playlist, or play it when it is in the library. */
+@Composable
+private fun VideoMenuSheet(result: SearchResult, actions: MenuActions) {
+    val container = LocalContainer.current
+    val context = LocalContext.current
+    val trackId = result.trackId
+    val entries = buildList {
+        if (!result.downloaded || trackId == null) {
+            val playing = Preview.isPreviewing(result.videoId)
+            add(Entry(if (playing) "Pause" else "Play", if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow) {
+                Menus.dismiss(); Preview.toggle(context, container, result.videoId)
+            })
+            add(Entry("Download", Icons.Filled.Download) { Menus.dismiss(); actions.downloadVideo(result) })
+            add(Entry("Add to playlist", Icons.Filled.Add, separatorBefore = true) {
+                Menus.pickPlaylist(emptyList(), video = result)
+            })
+        } else {
+            add(Entry("Play", Icons.Filled.PlayArrow) { Menus.dismiss(); actions.playTrack(trackId) })
+            add(Entry("Play next", Icons.Filled.QueueMusic) { Menus.dismiss(); actions.queueNext(trackId) })
+            add(Entry("Add to queue", Icons.Filled.PlaylistAdd) { Menus.dismiss(); actions.queueAdd(trackId) })
+            add(Entry("Add to playlist", Icons.Filled.Add, separatorBefore = true) { Menus.pickPlaylist(listOf(trackId)) })
+        }
+    }
+    SheetFrame(
+        title = result.title,
+        sub = result.artist.ifBlank { result.channel ?: "" },
+        art = result.thumbnailUrl,
+    ) { EntryList(entries) }
 }
 
 @Composable

@@ -223,23 +223,8 @@ fun QueueScreen() {
     // draggable rows, in the order they are listed
     val upcomingOrder = entries.filterIsInstance<Entry.Row>().filter { it.upcoming }.map { it.item.index }
 
-    // jump to one, as the web does: rebuild the queue from there, the user's queued songs staying next
-    fun jump(index: Int) {
-        val state = player ?: return
-        val ordered = view.played + listOfNotNull(view.current) + view.upcoming
-        val at = ordered.indexOfFirst { it.index == index }
-        val target = ordered.getOrNull(at) ?: return
-        if (target.track.missing) {
-            Toasts.show(MISSING_MESSAGE)
-            return
-        }
-        val queuedMine = view.upcoming.take(view.queued)
-        val picked = queuedMine.indexOf(target)
-        val stillQueued = (if (picked >= 0) queuedMine.drop(picked + 1) else queuedMine).filter { !it.track.missing }
-        val after = ordered.drop(at + 1).filter { !it.track.missing && it !in queuedMine }
-        val ids = (listOf(target) + stillQueued + after).map { it.track.id }
-        send("Jump") { playQueue(ids, state.context, startIndex = 0, keepOrder = true, queued = stillQueued.size) }
-    }
+    // jump to one, as the web does (shared with the entry's menu)
+    fun jump(index: Int) = jumpInQueue(container, index)
 
     fun move(index: Int, before: Int?, trackId: Long) {
         pending = PendingMove(index, before)
@@ -390,7 +375,7 @@ fun QueueScreen() {
                                     coverUrl = container.api.coverUrl(entry.item.track),
                                     onJump = { jump(entry.item.index) },
                                     onRemove = { send("Remove") { queueRemove(entry.item.index) } },
-                                    onMenu = { Menus.track(entry.item.track, TrackMenuContext(queueIndex = entry.item.index, source = "queue")) },
+                                    onMenu = { Menus.track(entry.item.track, TrackMenuContext(queueIndex = entry.item.index, source = "queue", current = entry.current)) },
                                     gripModifier = Modifier.pointerInput(entry.item.index) {
                                         detectDragGestures(
                                             onDragStart = {
@@ -480,6 +465,7 @@ private fun QueueRow(
             coverUrl = coverUrl,
             isCurrent = entry.current,
             onClick = onJump,
+            onLongClick = onMenu,
             trailing = {
                 if (entry.removable) {
                     IconButton(onClick = onRemove, modifier = Modifier.size(40.dp)) {

@@ -56,6 +56,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mousa.automotive.data.Playlist
 import dev.mousa.automotive.state.AppData
+import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.ui.Artwork
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaAccent
@@ -106,6 +107,13 @@ fun PlaylistsScreen() {
     var importing by remember { mutableIntStateOf(0) }
     var downloading by remember { mutableIntStateOf(0) }
     var creating by remember { mutableStateOf(false) }
+
+    // the library changed: the songs total (the playlists' counts reload through AppContainer)
+    LaunchedEffect(Unit) {
+        LibraryEvents.changed.collect {
+            runCatching { container.api.tracks(limit = 1).total }.onSuccess { total = it }
+        }
+    }
 
     // the lists and the busy counts, refreshed while the page is open (faster while work runs)
     LaunchedEffect(Unit) {

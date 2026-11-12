@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
@@ -47,6 +48,8 @@ import dev.mousa.automotive.AppContainer
 import dev.mousa.automotive.data.DownloadItem
 import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.offline.Offline
+import dev.mousa.automotive.state.LibraryEvents
+import dev.mousa.automotive.state.SearchIntent
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.EmptyState
 import dev.mousa.automotive.ui.MousaAccent
@@ -162,6 +165,17 @@ private object SearchModel {
         }
     }
 
+    /** Ask again without the spinner or the page changing: only the marks for songs now in the library matter. */
+    suspend fun refreshQuietly(container: AppContainer, value: String) {
+        try {
+            val response = container.api.search(value, 20)
+            if (query.trim() == value) results = response.results
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
     fun markDownloaded(videoId: String, trackId: Long) {
         results = results.map { if (it.videoId == videoId) it.copy(downloaded = true, trackId = trackId) else it }
     }
@@ -174,6 +188,23 @@ fun SearchScreen() {
     val context = LocalContext.current
     val reachable by Offline.serverReachable.collectAsState()
     val playerState by container.playerSync.state.collectAsState()
+
+    // a query another screen wants searched (an artist, a song): take it, search, clear it
+    val wanted = SearchIntent.query
+    LaunchedEffect(wanted) {
+        if (wanted != null) {
+            SearchModel.pick(container, wanted)
+            SearchIntent.query = null
+        }
+    }
+
+    // the library changed (a download finished ...): the results' "In library" marks follow
+    LaunchedEffect(Unit) {
+        LibraryEvents.changed.collect {
+            val shown = SearchModel.searched
+            if (shown.isNotBlank() && SearchModel.query.trim() == shown) SearchModel.refreshQuietly(container, shown)
+        }
+    }
 
     // its controls are on this page: leaving it stops the preview
     DisposableEffect(Unit) { onDispose { Preview.release() } }
@@ -217,6 +248,7 @@ fun SearchScreen() {
                 val ready = response.inLibrary.find { it.videoId == result.videoId }
                 if (response.jobs.isEmpty() && ready != null) {
                     SearchModel.markDownloaded(result.videoId, ready.trackId)
+                    LibraryEvents.emit()
                     Toasts.show("Added to your library")
                 } else {
                     Toasts.show("Queued for download")
@@ -366,6 +398,7 @@ private fun ResultRow(result: SearchResult, downloadBlocked: String, onDownload:
             coverUrl = result.thumbnailUrl,
             isCurrent = mine,
             onClick = { play() },
+            onLongClick = { Menus.video(result) },
             trailing = {
                 val playDescription = when {
                     inLibrary -> "Play"
@@ -393,6 +426,9 @@ private fun ResultRow(result: SearchResult, downloadBlocked: String, onDownload:
                         if (inLibrary) "Add to playlist" else "Add to playlist (downloads it)",
                         tint = MousaTextDim,
                     )
+                }
+                IconButton(onClick = { Menus.video(result) }) {
+                    Icon(Icons.Filled.MoreVert, "More options for ${result.title}", tint = MousaTextDim)
                 }
                 if (inLibrary) {
                     Icon(Icons.Filled.Check, "In library", tint = MousaAccent, modifier = Modifier.padding(horizontal = 12.dp).size(20.dp))

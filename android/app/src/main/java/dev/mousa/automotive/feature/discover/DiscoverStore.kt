@@ -3,6 +3,8 @@ package dev.mousa.automotive.feature.discover
 import dev.mousa.automotive.AppContainer
 import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.DownloadItem
+import dev.mousa.automotive.state.LibraryEvents
+import dev.mousa.automotive.state.listStartIndex
 import dev.mousa.automotive.data.Shelf
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.data.YtItem
@@ -253,6 +255,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
         val playable = tracks.filter { !it.missing }
         if (playable.isEmpty()) return
         val index = startId?.let { id -> playable.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+            ?: listStartIndex(playable.size, container.playerSync.state.value?.shuffle ?: false)
         container.playerSync.command("Play") { playQueue(playable.map { it.id }, context, index) }
     }
 
@@ -261,7 +264,8 @@ class DiscoverStore private constructor(private val container: AppContainer) {
     /** Play library tracks known only by id (a YouTube list's downloaded songs). */
     fun playIds(ids: List<Long>, context: String) {
         if (ids.isEmpty()) return
-        container.playerSync.command("Play") { playQueue(ids, context, null) }
+        val start = listStartIndex(ids.size, container.playerSync.state.value?.shuffle ?: false)
+        container.playerSync.command("Play") { playQueue(ids, context, start) }
     }
 
     fun playShelf(shelf: Shelf, startId: Long? = null) = playTracks(shelf.tracks, startId, "discover:${shelf.id}")
@@ -326,6 +330,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
         for (job in answer.jobs) if (job.status == "done" && job.trackId != null) ready[job.videoId] = job.trackId
         // on the server already (another account downloaded it): in this library now
         for (entry in answer.inLibrary) ready[entry.videoId] = entry.trackId
+        if (ready.isNotEmpty()) LibraryEvents.emit()
         return Downloaded(answer.jobs.size - ready.size, ready)
     }
 
@@ -342,6 +347,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
                     val title = playWhenReady[job.videoId] ?: continue
                     if (job.status == "done" && job.trackId != null) {
                         playWhenReady.remove(job.videoId)
+                        LibraryEvents.emit()
                         playTrack(job.trackId)
                     } else if (job.status == "error" || job.status == "canceled") {
                         playWhenReady.remove(job.videoId)

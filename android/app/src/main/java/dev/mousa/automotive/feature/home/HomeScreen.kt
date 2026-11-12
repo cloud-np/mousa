@@ -166,6 +166,7 @@ fun HomeScreen() {
                             coverUrl = container.api.coverUrl(track),
                             isCurrent = track.id == currentId,
                             onClick = { vm.play(data.tracks, track.id, "library") },
+                            onLongClick = { Menus.track(track, TrackMenuContext(source = "library")) },
                             leading = "${index + 1}",
                             trailing = {
                                 if (track.id in downloaded) {

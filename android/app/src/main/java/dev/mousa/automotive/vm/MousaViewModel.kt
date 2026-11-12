@@ -248,6 +248,7 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
         try {
             val report = api.scan()
             refreshLibrary()
+            dev.mousa.automotive.state.LibraryEvents.emit()
             _ui.update { it.copy(busy = false, message = "Scanned ${report.files} files (+${report.added} new)") }
         } catch (error: Throwable) {
             report(error)

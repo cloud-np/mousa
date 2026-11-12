@@ -1,7 +1,8 @@
 package dev.mousa.automotive.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -95,6 +96,7 @@ fun EmptyState(title: String, subtitle: String) {
  * One song row. Sized for a glanceable car UI: big artwork, one line of metadata,
  * and actions that are reachable with a rotary controller.
  */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TrackRow(
     title: String,
@@ -102,6 +104,7 @@ fun TrackRow(
     coverUrl: String?,
     isCurrent: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     leading: String? = null,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
@@ -111,7 +114,7 @@ fun TrackRow(
             .heightIn(min = Dims.rowHeight)
             .clip(RoundedCornerShape(12.dp))
             .background(if (isCurrent) MousaSurfaceHigh else MousaSurface)
-            .clickable(onClick = onClick)
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
             .padding(horizontal = if (Dims.phone) 10.dp else 14.dp, vertical = if (Dims.phone) 6.dp else 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -158,6 +161,7 @@ fun TrackRowFor(
     coverUrl: String?,
     isCurrent: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
     leading: String? = null,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
@@ -170,6 +174,7 @@ fun TrackRowFor(
         coverUrl = coverUrl,
         isCurrent = isCurrent,
         onClick = onClick,
+        onLongClick = onLongClick,
         leading = leading,
         trailing = trailing,
     )

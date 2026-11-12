@@ -35,6 +35,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.state.LibraryEvents
+import dev.mousa.automotive.state.listStartIndex
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.EmptyState
 import dev.mousa.automotive.ui.MousaOnAccent
@@ -111,7 +113,9 @@ fun LibraryScreen() {
     var sortMenu by remember { mutableStateOf(false) }
 
     // the server filters and sorts (as the web does); typing waits 300 ms like the web
-    LaunchedEffect(sort, filter) {
+    var reload by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) { LibraryEvents.changed.collect { reload++ } }
+    LaunchedEffect(sort, filter, reload) {
         if (loaded && filter.isNotEmpty()) delay(300)
         runCatching {
             api.tracks(
@@ -139,8 +143,9 @@ fun LibraryScreen() {
 
     fun play(startIndex: Int?, shuffle: Boolean?) {
         if (shown.isEmpty()) return
+        val start = startIndex ?: listStartIndex(shown.size, shuffle ?: player?.shuffle ?: false)
         container.playerSync.command("Play library") {
-            playQueue(shown.map { it.id }, "library", startIndex, shuffle)
+            playQueue(shown.map { it.id }, "library", start, shuffle)
         }
     }
 
@@ -161,7 +166,7 @@ fun LibraryScreen() {
                         }
                     }
                     Button(
-                        onClick = { play(0, null) },
+                        onClick = { play(null, null) },
                         colors = ButtonDefaults.buttonColors(containerColor = MousaAccent, contentColor = MousaOnAccent),
                     ) {
                         Icon(Icons.Filled.PlayArrow, null)
@@ -210,6 +215,7 @@ fun LibraryScreen() {
                         coverUrl = api.coverUrl(track),
                         isCurrent = player?.track?.id == track.id,
                         onClick = { play(index, null) },
+                        onLongClick = { Menus.track(track, TrackMenuContext(source = "library")) },
                         leading = if (sort == "album") albumNumber(track) else null,
                         trailing = {
                             IconButton(onClick = { Menus.track(track, TrackMenuContext(source = "library")) }) {

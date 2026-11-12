@@ -37,6 +37,7 @@ import dev.mousa.automotive.ui.MousaAccent
 import dev.mousa.automotive.ui.MousaDanger
 import dev.mousa.automotive.ui.MousaLine
 import dev.mousa.automotive.ui.MousaOnAccent
+import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.ui.MousaSurface
 import dev.mousa.automotive.ui.MousaText
 import dev.mousa.automotive.ui.MousaTextDim
@@ -60,6 +61,11 @@ fun DownloadsScreen() {
 
     suspend fun refresh() {
         runCatching { api.downloads() }.onSuccess {
+            // a job that was running and no longer is: a song may have joined the library
+            val wasRunning = jobs.filter(::isActive).map { job -> job.id }.toSet()
+            if (it.jobs.any { job -> job.id in wasRunning && !isActive(job) } || (wasRunning.isNotEmpty() && it.jobs.none { job -> job.id in wasRunning })) {
+                LibraryEvents.emit()
+            }
             jobs = it.jobs
             active = it.active
         }

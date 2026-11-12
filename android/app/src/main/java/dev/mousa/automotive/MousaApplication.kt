@@ -8,7 +8,9 @@ import dev.mousa.automotive.feature.theme.startThemeSync
 import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.playback.PlayerSync
 import dev.mousa.automotive.state.AppData
+import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.ui.nav.Navigator
+import dev.mousa.automotive.ui.nav.Route
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -41,7 +43,10 @@ class AppContainer(context: Context) {
         settings.save(serverUrl, token)
         playerSync.restart()
         _signedIn.value = settings.token.isNotBlank()
-        if (_signedIn.value) appScope.launch { AppData.refreshPlaylists(this@AppContainer) }
+        if (_signedIn.value) {
+            navigator.tab(Route.Home)
+            appScope.launch { AppData.refreshPlaylists(this@AppContainer) }
+        }
     }
 
     /** Forget the token: back to the sign-in screen. */
@@ -49,6 +54,12 @@ class AppContainer(context: Context) {
         settings.token = ""
         playerSync.restart()
         _signedIn.value = false
+        navigator.tab(Route.Home)
+    }
+
+    init {
+        // the playlists' song counts follow the library
+        appScope.launch { LibraryEvents.changed.collect { if (_signedIn.value) AppData.refreshPlaylists(this@AppContainer) } }
     }
 }
 

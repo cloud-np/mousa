@@ -122,7 +122,7 @@ fun NowPlayingScreen() {
                     color = MousaTextDim,
                 )
                 IconButton(
-                    onClick = { track?.let { Menus.track(it, TrackMenuContext(queueIndex = player?.queueIndex, source = "player")) } },
+                    onClick = { track?.let { Menus.track(it, TrackMenuContext(source = "player")) } },
                     enabled = enabled,
                 ) { Icon(Icons.Filled.MoreVert, "More options for this song", tint = MousaText) }
             }
