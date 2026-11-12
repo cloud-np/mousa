@@ -4,10 +4,18 @@ import android.app.Application
 import android.content.Context
 import dev.mousa.automotive.data.MousaApi
 import dev.mousa.automotive.playback.PlayerHolder
+import dev.mousa.automotive.feature.theme.startThemeSync
+import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.playback.PlayerSync
+import dev.mousa.automotive.state.AppData
+import dev.mousa.automotive.ui.nav.Navigator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /** Long-lived collaborators, created once per process. */
 class AppContainer(context: Context) {
@@ -19,6 +27,29 @@ class AppContainer(context: Context) {
 
     /** The server's player state; its event stream runs while the playback service does. */
     val playerSync = PlayerSync(api, appScope)
+
+    /** The screen stack; here so it survives the Activity being recreated. */
+    val navigator = Navigator()
+
+    private val _signedIn = MutableStateFlow(settings.token.isNotBlank())
+
+    /** False until the device has a token: the shell shows sign-in instead of the app. */
+    val signedIn: StateFlow<Boolean> = _signedIn.asStateFlow()
+
+    /** Save the server address and device token, reconnect, and reload what the app shows. */
+    fun saveCredentials(serverUrl: String, token: String) {
+        settings.save(serverUrl, token)
+        playerSync.restart()
+        _signedIn.value = settings.token.isNotBlank()
+        if (_signedIn.value) appScope.launch { AppData.refreshPlaylists(this@AppContainer) }
+    }
+
+    /** Forget the token: back to the sign-in screen. */
+    fun signOut() {
+        settings.token = ""
+        playerSync.restart()
+        _signedIn.value = false
+    }
 }
 
 class MousaApplication : Application() {
@@ -29,5 +60,8 @@ class MousaApplication : Application() {
         super.onCreate()
         container = AppContainer(this)
         PlayerHolder.attach(this, container)
+        Offline.init(container)
+        startThemeSync(container)
+        container.appScope.launch { AppData.refreshPlaylists(container) }
     }
 }

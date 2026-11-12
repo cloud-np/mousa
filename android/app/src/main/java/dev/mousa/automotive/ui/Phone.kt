@@ -1,7 +1,8 @@
 package dev.mousa.automotive.ui
 
+import android.app.Activity
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -15,172 +16,229 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.Pause
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
-import androidx.compose.material.icons.filled.Speaker
-import androidx.compose.material.icons.outlined.PlaylistPlay
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
-import dev.mousa.automotive.vm.MousaViewModel
-import dev.mousa.automotive.vm.Screen
-import dev.mousa.automotive.vm.UiState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import dev.mousa.automotive.MousaApplication
+import dev.mousa.automotive.feature.account.SignInScreen
+import dev.mousa.automotive.feature.menu.MenuHost
+import dev.mousa.automotive.feature.nowplaying.MiniPlayer
+import dev.mousa.automotive.ui.nav.LocalContainer
+import dev.mousa.automotive.ui.nav.LocalNavigator
+import dev.mousa.automotive.ui.nav.Navigator
+import dev.mousa.automotive.ui.nav.Route
+import dev.mousa.automotive.ui.nav.RouteHost
+import java.util.Calendar
 
 /**
- * The app on a phone: the screen, a mini player, and tabs along the bottom. The car
- * layout (side menu, wide player bar) is for a landscape car screen and doesn't fit a
- * phone held upright.
+ * The root of the app: provides the container and navigator, shows sign-in until the
+ * device has a token, handles back, and hosts the menus and toasts. [car] draws the car
+ * layout; a phone gets [PhoneShell].
  */
 @Composable
-fun PhoneApp(ui: UiState, vm: MousaViewModel) {
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(MousaBackground)
-            // draw clear of the status bar and the camera cutout; the keyboard pushes the
-            // content up instead of covering the field being typed in
-            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-            .imePadding(),
-    ) {
-        Box(Modifier.weight(1f)) { ScreenHost(ui, vm) }
-        MiniPlayer(ui, vm)
-        NavigationBar(
-            containerColor = MousaSurface,
-            windowInsets = WindowInsets.navigationBars,
+fun AppRoot(car: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val container = (context.applicationContext as MousaApplication).container
+    val navigator = container.navigator
+    val signedIn by container.signedIn.collectAsStateWithLifecycle()
+    val player by container.playerSync.state.collectAsStateWithLifecycle()
+    val playingHere = player?.isPlaying == true && player?.activeDevice?.id == container.settings.deviceId
+
+    // back closes the top layer, then walks to the parent view, and at the root goes Home;
+    // at Home it keeps the app alive while music plays here (leaving would stop it)
+    BackHandler(enabled = signedIn) {
+        if (!navigator.back()) {
+            val activity = context as? Activity
+            if (playingHere) activity?.moveTaskToBack(true) else activity?.finish()
+        }
+    }
+
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(Unit) {
+        Toasts.messages.collect { message ->
+            snackbar.currentSnackbarData?.dismiss()
+            snackbar.showSnackbar(message)
+        }
+    }
+
+    CompositionLocalProvider(LocalContainer provides container, LocalNavigator provides navigator) {
+        Box(Modifier.fillMaxSize().background(MousaBackground)) {
+            val image = ThemeColors.backgroundImage
+            if (image != null) {
+                AsyncImage(
+                    model = image,
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize().alpha(0.25f),
+                )
+            }
+            if (!signedIn) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        .imePadding(),
+                ) { SignInScreen() }
+            } else if (Dims.phone) {
+                PhoneShell(navigator)
+            } else {
+                car()
+            }
+            MenuHost()
+            SnackbarHost(
+                snackbar,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                    .padding(bottom = if (Dims.phone) 140.dp else 148.dp),
+            )
+        }
+    }
+}
+
+private data class TabSpec(val route: Route, val label: String, val icon: ImageVector)
+
+/** TABS in mobile.ts. */
+private val tabs = listOf(
+    TabSpec(Route.Home, "Home", Icons.Filled.Home),
+    TabSpec(Route.Discover, "Discover", Icons.Filled.Explore),
+    TabSpec(Route.Search, "Search", Icons.Filled.Search),
+    TabSpec(Route.Playlists, "Your Library", Icons.Filled.LibraryMusic),
+)
+
+/** The views that sit under Your Library and show a back arrow (SUB_VIEWS in mobile.ts). */
+private fun isSubView(route: Route) = route is Route.Playlist || route == Route.Library ||
+    route == Route.Import || route == Route.Downloads || route == Route.Theme
+
+private fun greeting(): String {
+    val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+    return when {
+        hour < 5 -> "Good night"
+        hour < 12 -> "Good morning"
+        hour < 18 -> "Good afternoon"
+        else -> "Good evening"
+    }
+}
+
+/** TITLES in mobile.ts (a playlist's own header says its name). */
+private fun titleOf(route: Route): String = when (route) {
+    Route.Home -> greeting()
+    Route.Discover -> "Discover"
+    Route.Search -> "Search"
+    Route.Playlists -> "Your Library"
+    Route.Library -> "All songs"
+    Route.Import -> "Import"
+    Route.Downloads -> "Downloads"
+    Route.Theme -> "Theme"
+    else -> ""
+}
+
+/**
+ * The app on a phone: a top bar, the view, a mini player and tabs along the bottom. The
+ * queue, Now Playing and the account page are full-screen layers over all of it.
+ */
+@Composable
+private fun PhoneShell(navigator: Navigator) {
+    val stack by navigator.stack.collectAsStateWithLifecycle()
+    val base = stack.lastOrNull { !it.overlay } ?: Route.Home
+    val overlay = stack.last().takeIf { it.overlay }
+    val activeTab = Navigator.tabOf(base)
+
+    Box(Modifier.fillMaxSize()) {
+        Column(
+            Modifier
+                .fillMaxSize()
+                // draw clear of the status bar and the camera cutout; the keyboard pushes the
+                // content up instead of covering the field being typed in
+                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                .imePadding(),
         ) {
-            Tab("Library", Icons.Filled.LibraryMusic, ui.screen == Screen.Library || ui.screen == Screen.Home) {
-                vm.setScreen(Screen.Library)
+            TopBar(base, showBack = isSubView(base) && stack.size > 1, navigator)
+            Box(Modifier.weight(1f)) { RouteHost(base) }
+            MiniPlayer()
+            NavigationBar(
+                containerColor = MousaSurface,
+                windowInsets = WindowInsets.navigationBars,
+            ) {
+                tabs.forEach { tab ->
+                    NavigationBarItem(
+                        selected = activeTab == tab.route,
+                        onClick = { navigator.tab(tab.route) },
+                        icon = { Icon(tab.icon, contentDescription = null) },
+                        label = { Text(tab.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MousaAccentBright,
+                            selectedTextColor = MousaText,
+                            unselectedIconColor = MousaTextDim,
+                            unselectedTextColor = MousaTextDim,
+                            indicatorColor = MousaSurfaceHigh,
+                        ),
+                    )
+                }
             }
-            Tab("Search", Icons.Filled.Search, ui.screen == Screen.Search) { vm.setScreen(Screen.Search) }
-            Tab("Playlists", Icons.Outlined.PlaylistPlay, ui.screen == Screen.Playlists || ui.screen == Screen.Playlist) {
-                vm.setScreen(Screen.Playlists)
-            }
-            Tab("Queue", Icons.AutoMirrored.Filled.QueueMusic, ui.screen == Screen.Queue) { vm.setScreen(Screen.Queue) }
-            Tab("Settings", Icons.Filled.Settings, ui.screen == Screen.Settings) { vm.setScreen(Screen.Settings) }
+        }
+        if (overlay != null) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(MousaBackground)
+                    .windowInsetsPadding(WindowInsets.safeDrawing)
+                    .imePadding(),
+            ) { RouteHost(overlay) }
         }
     }
 }
 
 @Composable
-private fun androidx.compose.foundation.layout.RowScope.Tab(
-    label: String,
-    icon: ImageVector,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    NavigationBarItem(
-        selected = selected,
-        onClick = onClick,
-        icon = { Icon(icon, contentDescription = null) },
-        label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
-        colors = NavigationBarItemDefaults.colors(
-            selectedIconColor = MousaAccentBright,
-            selectedTextColor = MousaText,
-            unselectedIconColor = MousaTextDim,
-            unselectedTextColor = MousaTextDim,
-            indicatorColor = MousaSurfaceHigh,
-        ),
-    )
-}
-
-/**
- * What plays, and where. When another device plays (the web app on a laptop, say), this
- * phone is a remote control: the line says so, and **Play here** moves the music to it.
- */
-@Composable
-private fun MiniPlayer(ui: UiState, vm: MousaViewModel) {
-    val player = ui.player
-    val track = player?.track
-    val here = vm.thisDevicePlays(player)
-    val elsewhere = player?.activeDevice?.takeIf { !here }
-    val position = rememberLivePosition(player, here)
-    val duration = (player?.durationMs ?: 0L).coerceAtLeast(1L)
-
-    Column(Modifier.fillMaxWidth().background(MousaSurfaceHigh)) {
-        LinearProgressIndicator(
-            progress = { if (track == null) 0f else (position.toFloat() / duration).coerceIn(0f, 1f) },
-            modifier = Modifier.fillMaxWidth().height(2.dp),
-            color = MousaAccentBright,
-            trackColor = MousaLine,
-            drawStopIndicator = {},
-            gapSize = 0.dp,
+private fun TopBar(route: Route, showBack: Boolean, navigator: Navigator) {
+    Row(
+        Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (showBack) {
+            IconButton(onClick = { navigator.back() }) {
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back to Your Library", tint = MousaText)
+            }
+        }
+        Text(
+            titleOf(route),
+            style = MaterialTheme.typography.titleLarge,
+            color = MousaText,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f).padding(start = if (showBack) 0.dp else 12.dp),
         )
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = track != null) { vm.setScreen(Screen.Queue) }
-                .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Artwork(vm.coverUrl(track), 44.dp)
-            Column(Modifier.weight(1f).padding(start = 12.dp)) {
-                Text(
-                    track?.title ?: "Nothing playing",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = if (track == null) MousaTextDim else MousaText,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (elsewhere != null && track != null) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Speaker, contentDescription = null, tint = MousaAccentBright, modifier = Modifier.size(14.dp))
-                        Text(
-                            "Playing on ${elsewhere.name.ifBlank { "another device" }}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MousaAccentBright,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.padding(start = 4.dp),
-                        )
-                    }
-                } else {
-                    Text(
-                        track?.artist?.takeIf { it.isNotBlank() } ?: "Pick something from your library",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MousaTextDim,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            if (elsewhere != null && track != null) {
-                TextButton(onClick = { vm.listenHere() }) { Text("Play here") }
-            }
-            IconButton(onClick = { vm.previous() }, enabled = track != null) {
-                Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = MousaText)
-            }
-            IconButton(onClick = { vm.toggle() }, enabled = track != null) {
-                Icon(
-                    if (player?.isPlaying == true) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                    contentDescription = if (player?.isPlaying == true) "Pause" else "Play",
-                    tint = MousaText,
-                    modifier = Modifier.size(32.dp),
-                )
-            }
-            IconButton(onClick = { vm.next() }, enabled = track != null) {
-                Icon(Icons.Filled.SkipNext, contentDescription = "Next", tint = MousaText)
-            }
+        IconButton(onClick = { navigator.open(Route.Account) }) {
+            Icon(Icons.Filled.AccountCircle, contentDescription = "Account", tint = MousaText)
         }
     }
 }
