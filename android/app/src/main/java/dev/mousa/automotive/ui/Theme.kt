@@ -4,38 +4,79 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-val MousaBackground = Color(0xFF0B0B0D)
-val MousaSurface = Color(0xFF121215)
-val MousaSurfaceHigh = Color(0xFF1B1B20)
-val MousaLine = Color(0xFF26262C)
-val MousaAccent = Color(0xFF1DB954)
-val MousaAccentBright = Color(0xFF1ED760)
-val MousaOnAccent = Color(0xFF05230F)
-val MousaText = Color(0xFFF2F2F4)
-val MousaTextDim = Color(0xFFA5A5AD)
-val MousaDanger = Color(0xFFE5484D)
+/** One color per role; the account theme (web: Theme view) fills these in at runtime. */
+data class Palette(
+    val background: Color,
+    val surface: Color,
+    val surfaceHigh: Color,
+    val line: Color,
+    val accent: Color,
+    val accentBright: Color,
+    val onAccent: Color,
+    val text: Color,
+    val textDim: Color,
+    val danger: Color,
+) {
+    companion object {
+        val Default = Palette(
+            background = Color(0xFF0B0B0D),
+            surface = Color(0xFF121215),
+            surfaceHigh = Color(0xFF1B1B20),
+            line = Color(0xFF26262C),
+            accent = Color(0xFF1DB954),
+            accentBright = Color(0xFF1ED760),
+            onAccent = Color(0xFF05230F),
+            text = Color(0xFFF2F2F4),
+            textDim = Color(0xFFA5A5AD),
+            danger = Color(0xFFE5484D),
+        )
+    }
+}
 
-private val colors = darkColorScheme(
-    primary = MousaAccent,
-    onPrimary = MousaOnAccent,
-    primaryContainer = MousaAccent,
-    onPrimaryContainer = MousaOnAccent,
-    secondary = MousaTextDim,
-    onSecondary = MousaBackground,
-    background = MousaBackground,
-    onBackground = MousaText,
-    surface = MousaSurface,
-    onSurface = MousaText,
-    surfaceVariant = MousaSurfaceHigh,
-    onSurfaceVariant = MousaTextDim,
-    outline = MousaLine,
-    error = MousaDanger,
+/** The colors in use. Reads are snapshot-state reads, so the UI follows changes. */
+object ThemeColors {
+    var palette by mutableStateOf(Palette.Default)
+
+    /** A background image URL the shell draws, faded, behind the content (null: none). */
+    var backgroundImage: String? by mutableStateOf(null)
+}
+
+val MousaBackground: Color get() = ThemeColors.palette.background
+val MousaSurface: Color get() = ThemeColors.palette.surface
+val MousaSurfaceHigh: Color get() = ThemeColors.palette.surfaceHigh
+val MousaLine: Color get() = ThemeColors.palette.line
+val MousaAccent: Color get() = ThemeColors.palette.accent
+val MousaAccentBright: Color get() = ThemeColors.palette.accentBright
+val MousaOnAccent: Color get() = ThemeColors.palette.onAccent
+val MousaText: Color get() = ThemeColors.palette.text
+val MousaTextDim: Color get() = ThemeColors.palette.textDim
+val MousaDanger: Color get() = ThemeColors.palette.danger
+
+private fun colorsFor(p: Palette) = darkColorScheme(
+    primary = p.accent,
+    onPrimary = p.onAccent,
+    primaryContainer = p.accent,
+    onPrimaryContainer = p.onAccent,
+    secondary = p.textDim,
+    onSecondary = p.background,
+    background = p.background,
+    onBackground = p.text,
+    surface = p.surface,
+    onSurface = p.text,
+    surfaceVariant = p.surfaceHigh,
+    onSurfaceVariant = p.textDim,
+    outline = p.line,
+    error = p.danger,
 )
 
 /**
@@ -72,7 +113,7 @@ private val phoneTypography = Typography(
 @Composable
 fun MousaTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = colors,
+        colorScheme = remember(ThemeColors.palette) { colorsFor(ThemeColors.palette) },
         typography = if (Dims.phone) phoneTypography else carTypography,
         content = content,
     )

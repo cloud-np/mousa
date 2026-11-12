@@ -49,7 +49,7 @@ import kotlinx.coroutines.delay
  * seek bar moves smoothly between the server's 5-second heartbeats.
  */
 @Composable
-fun PlayerBar(ui: UiState, vm: MousaViewModel) {
+fun PlayerBar(ui: UiState, vm: MousaViewModel, onQueue: () -> Unit) {
     val player = ui.player
     val track = player?.track
 
@@ -204,7 +204,7 @@ fun PlayerBar(ui: UiState, vm: MousaViewModel) {
                     ),
                     modifier = Modifier.width(120.dp),
                 )
-                IconButton(onClick = { vm.setScreen(dev.mousa.automotive.vm.Screen.Queue) }) {
+                IconButton(onClick = { onQueue() }) {
                     Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = "Queue", tint = MousaTextDim)
                 }
             }
