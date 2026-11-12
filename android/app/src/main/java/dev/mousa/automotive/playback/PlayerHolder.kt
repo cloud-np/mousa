@@ -15,11 +15,26 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import dev.mousa.automotive.AppContainer
+import dev.mousa.automotive.data.ApiException
+import dev.mousa.automotive.data.Device
 import dev.mousa.automotive.data.MousaApi
 import dev.mousa.automotive.data.PlayerState
 import dev.mousa.automotive.data.QueueItem
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.offline.Offline
+import dev.mousa.automotive.ui.Toasts
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.io.IOException
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.abs
 
 /**
@@ -36,6 +51,11 @@ import kotlin.math.abs
  * - What only ExoPlayer knows goes to the server: a song that ended on its own
  *   (`/finished`), where the audio really is once it plays (`/sync`), and a pause the
  *   system imposed (headphones unplugged, another app took the audio).
+ *
+ * With the server out of reach ([Offline.serverReachable] false) the phone drives itself (web
+ * local-player.ts): play/pause/next/previous act on ExoPlayer, skipping songs that are not
+ * downloaded, and what happened is handed back through `/sync` (or `/play`) when the server
+ * answers again. Downloaded songs play from their file ([Offline.localFile]) whatever the mode.
  */
 @OptIn(UnstableApi::class)
 object PlayerHolder {
@@ -61,9 +81,37 @@ object PlayerHolder {
     /** Songs skipped in a row because they would not play; reset by one that plays. */
     private var errorSkips = 0
 
+    // ---- offline mode (see the class comment)
+
+    /** True while the phone drives itself because the server can't be reached. */
+    @Volatile
+    private var localMode = false
+
+    /** Something was played, paused, skipped here since local mode began: worth handing back. */
+    private var localDirty = false
+
+    private var reconcileJob: Job? = null
+    private var snapshotJob: Job? = null
+    private var watching = false
+
+    private val snapshotJson = Json { ignoreUnknownKeys = true; explicitNulls = false; encodeDefaults = true }
+
+    /** Log lines written with the server out of reach, sent once it answers. */
+    private val pendingLogs = ArrayDeque<String>()
+
     fun attach(context: Context, container: AppContainer) {
         appContext = context.applicationContext
         this.container = container
+        Offline.attach(context)
+        if (watching) return
+        watching = true
+        container.appScope.launch(Dispatchers.Main) {
+            Offline.serverReachable.collect { onReachability(it) }
+        }
+        container.appScope.launch(Dispatchers.Main) {
+            // a download finished: the songs coming up play from their file, not the stream
+            Offline.downloaded.collect { refreshLocalItems() }
+        }
     }
 
     fun get(context: Context): ExoPlayer {
@@ -95,13 +143,33 @@ object PlayerHolder {
 
     private fun isActive(state: PlayerState?): Boolean {
         val c = container ?: return false
-        return state?.activeDevice?.id == c.settings.deviceId
+        return localMode || state?.activeDevice?.id == c.settings.deviceId
     }
 
     fun log(message: String) {
         Log.i("mousa", message)
         val c = container ?: return
-        c.appScope.launch { runCatching { c.api.clientLog(message) } }
+        if (!Offline.serverReachable.value) {
+            keepLog(message)
+            return
+        }
+        c.appScope.launch { runCatching { c.api.clientLog(message) }.onFailure { keepLog(message) } }
+    }
+
+    /** Written while the server is out of reach: stamped now, sent when it answers (the web client's playback log). */
+    private fun keepLog(message: String) {
+        val stamp = SimpleDateFormat("HH:mm:ss", Locale.US).format(Date())
+        synchronized(pendingLogs) {
+            pendingLogs.addLast("[offline $stamp] $message")
+            while (pendingLogs.size > 200) pendingLogs.removeFirst()
+        }
+    }
+
+    private fun flushLogs() {
+        val c = container ?: return
+        val lines = synchronized(pendingLogs) { pendingLogs.toList().also { pendingLogs.clear() } }
+        if (lines.isEmpty()) return
+        c.appScope.launch { for (line in lines) runCatching { c.api.clientLog(line) } }
     }
 
     // ------------------------------------------------------------ server -> player
@@ -111,7 +179,10 @@ object PlayerHolder {
         val context = appContext ?: return
         val c = container ?: return
         val player = get(context)
+        // the phone drives itself: the server's states wait (reconcile takes them back)
+        if (localMode) return
         lastState = state
+        saveSnapshot(state)
         val active = isActive(state)
 
         pendingFinish?.let { (queueIndex, deadline) ->
@@ -199,6 +270,10 @@ object PlayerHolder {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val previous = currentRef
             currentRef = mediaItem?.let { parseMediaId(it.mediaId) }
+            if (localMode) {
+                if (!applying) onLocalTransition(player, mediaItem)
+                return
+            }
             if (applying || previous == null || !isActive(lastState)) return
             if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO) {
                 pendingFinish = previous.first to SystemClock.elapsedRealtime() + PENDING_FINISH_MS
@@ -210,6 +285,11 @@ object PlayerHolder {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (playbackState == Player.STATE_READY) errorSkips = 0
+            if (localMode) {
+                // no autoplay offline: the queue simply ends
+                if (playbackState == Player.STATE_ENDED) pushLocalState()
+                return
+            }
             // the last song of the queue ended (repeat off): the server stops, or autoplay goes on
             if (playbackState == Player.STATE_ENDED && !applying && isActive(lastState)) {
                 currentRef?.let { reportFinished(it) }
@@ -218,6 +298,11 @@ object PlayerHolder {
 
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             // the audio really started (after buffering): let the server clock follow it
+            if (localMode) {
+                localDirty = true
+                pushLocalState()
+                return
+            }
             if (!isPlaying || !isActive(lastState)) return
             val state = lastState ?: return
             val (queueIndex, trackId) = currentRef ?: return
@@ -230,6 +315,11 @@ object PlayerHolder {
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (localMode) {
+                localDirty = true
+                pushLocalState()
+                return
+            }
             if (playWhenReady || applying || !isActive(lastState)) return
             if (reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_BECOMING_NOISY ||
                 reason == Player.PLAY_WHEN_READY_CHANGE_REASON_AUDIO_FOCUS_LOSS
@@ -243,6 +333,11 @@ object PlayerHolder {
 
         override fun onPlayerError(error: PlaybackException) {
             log("player error ${error.errorCodeName}: ${error.message}")
+            if (localMode) {
+                onLocalError(player, error)
+                return
+            }
+            if (error.cause is IOException) Offline.reportNetworkFailure()
             if (!isActive(lastState)) return
             val sync = container?.playerSync ?: return
             if (errorSkips < MAX_ERROR_SKIPS) {
@@ -255,6 +350,7 @@ object PlayerHolder {
         }
 
         private fun reportFinished(ref: Pair<Int, Long>) {
+            if (localMode) return
             val (queueIndex, trackId) = ref
             container?.playerSync?.command("Finished") { finished(trackId, queueIndex) }
         }
@@ -269,6 +365,7 @@ object PlayerHolder {
         private fun sync() = container?.playerSync
 
         override fun play() {
+            if (localMode) return localPlay(player)
             val sync = sync() ?: return
             if (isActive(lastState)) {
                 sync.command("Play") { play() }
@@ -279,6 +376,7 @@ object PlayerHolder {
         }
 
         override fun pause() {
+            if (localMode) return localPause(player)
             val sync = sync() ?: return
             if (isActive(lastState)) {
                 val position = player.currentPosition
@@ -295,18 +393,25 @@ object PlayerHolder {
         override fun stop() = pause()
 
         override fun seekToNext() {
+            if (localMode) return localNext(player)
             sync()?.command("Next") { next() }
         }
 
         override fun seekToNextMediaItem() = seekToNext()
 
         override fun seekToPrevious() {
+            if (localMode) return localPrevious(player, skip = false)
             sync()?.command("Previous") { previous() }
         }
 
         override fun seekToPreviousMediaItem() = seekToPrevious()
 
         override fun seekTo(positionMs: Long) {
+            if (localMode) {
+                localDirty = true
+                player.seekTo(positionMs.coerceAtLeast(0))
+                return
+            }
             sync()?.command("Seek") { seek(positionMs.coerceAtLeast(0)) }
         }
 
@@ -359,6 +464,328 @@ object PlayerHolder {
         override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
     }
 
+    // ------------------------------------------------------------ offline mode
+
+    /** Main thread: the server became (un)reachable. */
+    private fun onReachability(reachable: Boolean) {
+        if (!reachable) {
+            enterLocalMode()
+        } else {
+            flushLogs()
+            if (localMode) reconcile()
+        }
+    }
+
+    private fun enterLocalMode() {
+        if (localMode) return
+        val player = exoPlayer ?: return
+        if (lastState == null) return
+        // nothing loaded: nothing to drive
+        if (player.mediaItemCount == 0) return
+        localMode = true
+        localDirty = false
+        errorSkips = 0
+        log("server unreachable (${Offline.reachabilityReason()}): playing what is downloaded on this device until it answers")
+        refreshLocalItems()
+        pushLocalState()
+    }
+
+    private fun trackIdOf(item: MediaItem): Long? = parseMediaId(item.mediaId)?.second
+
+    private fun isLocalItem(item: MediaItem): Boolean = trackIdOf(item)?.let { Offline.localFile(it) != null } == true
+
+    /** Songs coming up that are on the phone now play from the file (the one playing keeps what it has). */
+    private fun refreshLocalItems() {
+        val player = exoPlayer ?: return
+        if (player.mediaItemCount == 0) return
+        val playing = player.currentMediaItemIndex
+        applying = true
+        try {
+            for (i in 0 until player.mediaItemCount) {
+                if (i == playing) continue
+                val item = player.getMediaItemAt(i)
+                val uri = item.localConfiguration?.uri ?: continue
+                if (uri.scheme == "file") continue
+                val id = trackIdOf(item) ?: continue
+                val file = Offline.localFile(id) ?: continue
+                player.replaceMediaItem(i, item.buildUpon().setUri(Uri.fromFile(file)).build())
+            }
+        } finally {
+            applying = false
+        }
+    }
+
+    /**
+     * The next (step 1) or previous (step -1) item the phone can play: downloaded. [wrap] goes round
+     * the end of the list (repeat all), and then the walk ends on the current item itself.
+     */
+    private fun localIndex(player: ExoPlayer, step: Int, wrap: Boolean): Int? {
+        val count = player.mediaItemCount
+        if (count == 0) return null
+        val from = player.currentMediaItemIndex
+        for (k in 1..count) {
+            var position = from + k * step
+            if (position < 0 || position >= count) {
+                if (!wrap) return null
+                position = ((position % count) + count) % count
+            }
+            if (isLocalItem(player.getMediaItemAt(position))) return position
+        }
+        return null
+    }
+
+    private fun startLocal(player: ExoPlayer, index: Int) {
+        localDirty = true
+        player.seekTo(index, 0)
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        player.play()
+    }
+
+    private fun localPlay(player: ExoPlayer) {
+        if (player.mediaItemCount == 0) return
+        localDirty = true
+        val current = player.getMediaItemAt(player.currentMediaItemIndex)
+        if (isLocalItem(current) && player.playbackState != Player.STATE_ENDED) {
+            if (player.playbackState == Player.STATE_IDLE) player.prepare()
+            player.play()
+            return
+        }
+        // not on this phone (or finished): the next song that is, going round if need be
+        val index = localIndex(player, 1, wrap = true)
+        if (index == null) {
+            Toasts.show("Not downloaded on this device")
+            return
+        }
+        startLocal(player, index)
+    }
+
+    private fun localPause(player: ExoPlayer) {
+        localDirty = true
+        player.pause()
+    }
+
+    private fun localNext(player: ExoPlayer) {
+        val index = localIndex(player, 1, wrap = player.repeatMode == Player.REPEAT_MODE_ALL)
+        if (index == null) {
+            Toasts.show(
+                if (player.mediaItemCount > 1) "Nothing further in the queue is downloaded on this device"
+                else "Nothing further in the queue",
+            )
+            return
+        }
+        startLocal(player, index)
+    }
+
+    /** [skip]: back to the previous song even well into this one (a swipe). */
+    private fun localPrevious(player: ExoPlayer, skip: Boolean) {
+        if (player.mediaItemCount == 0) return
+        if (!skip && player.currentPosition > RESTART_THRESHOLD_MS) {
+            localDirty = true
+            player.seekTo(0)
+            return
+        }
+        val index = localIndex(player, -1, wrap = false)
+        if (index == null) {
+            localDirty = true
+            player.seekTo(0)
+        } else {
+            startLocal(player, index)
+        }
+    }
+
+    /** A queue command from the app's own buttons while offline; true when it was handled here (Main thread). */
+    fun runLocal(label: String): Boolean {
+        if (!localMode) return false
+        val player = exoPlayer ?: return false
+        when (label) {
+            "Play", "Listen here", "Play here" -> localPlay(player)
+            "Pause" -> localPause(player)
+            "Toggle" -> if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) localPause(player) else localPlay(player)
+            "Next" -> localNext(player)
+            "Previous" -> localPrevious(player, skip = false)
+            else -> Toasts.show("Needs the server")
+        }
+        return true
+    }
+
+    /** ExoPlayer moved on (or was moved) offline: a song that is not downloaded is skipped; the UI follows. */
+    private fun onLocalTransition(player: ExoPlayer, mediaItem: MediaItem?) {
+        localDirty = true
+        if (mediaItem != null && !isLocalItem(mediaItem)) {
+            val index = localIndex(player, 1, wrap = player.repeatMode == Player.REPEAT_MODE_ALL)
+            if (index != null) {
+                player.seekTo(index, 0)
+            } else {
+                player.pause()
+            }
+        }
+        pushLocalState()
+    }
+
+    private fun onLocalError(player: ExoPlayer, error: PlaybackException) {
+        val id = player.currentMediaItem?.let { trackIdOf(it) }
+        // a broken download is deleted (and fetched again once); a stream that failed may mean the server is gone
+        if (id != null && Offline.localFile(id) != null) Offline.evictBroken(id) else Offline.reportNetworkFailure()
+        if (errorSkips >= MAX_ERROR_SKIPS) {
+            player.pause()
+            return
+        }
+        errorSkips++
+        val index = localIndex(player, 1, wrap = false)
+        if (index == null) {
+            player.pause()
+            return
+        }
+        startLocal(player, index)
+    }
+
+    /** What the player holds, as a server state, so the app's screens follow what plays offline. */
+    private fun pushLocalState() {
+        val c = container ?: return
+        val player = exoPlayer ?: return
+        val base = lastState ?: return
+        val ref = player.currentMediaItem?.let { parseMediaId(it.mediaId) } ?: return
+        val track = base.queue.firstOrNull { it.index == ref.first }?.track ?: base.track
+        val state = base.copy(
+            track = track,
+            queueIndex = ref.first,
+            playOrderIndex = player.currentMediaItemIndex,
+            isPlaying = player.playWhenReady && player.playbackState != Player.STATE_ENDED,
+            positionMs = player.currentPosition.coerceAtLeast(0),
+            positionUpdatedAt = System.currentTimeMillis(),
+            durationMs = track?.durationMs ?: base.durationMs,
+            activeDevice = Device(c.settings.deviceId, c.settings.deviceName),
+        )
+        c.appScope.launch { c.playerSync.publish(state) }
+    }
+
+    private class LocalSnapshot(
+        val sessionId: String,
+        val trackIds: List<Long>,
+        val index: Int,
+        val queueIndex: Int,
+        val trackId: Long,
+        val positionMs: Long,
+        val isPlaying: Boolean,
+    ) {
+        val key get() = "$queueIndex:$trackId:$isPlaying"
+    }
+
+    private fun snapshotLocal(): LocalSnapshot? {
+        val player = exoPlayer ?: return null
+        val base = lastState ?: return null
+        if (player.mediaItemCount == 0) return null
+        val ref = player.currentMediaItem?.let { parseMediaId(it.mediaId) } ?: return null
+        val ids = (0 until player.mediaItemCount).mapNotNull { trackIdOf(player.getMediaItemAt(it)) }
+        return LocalSnapshot(
+            sessionId = base.sessionId,
+            trackIds = ids,
+            index = player.currentMediaItemIndex,
+            queueIndex = ref.first,
+            trackId = ref.second,
+            positionMs = player.currentPosition.coerceAtLeast(0),
+            isPlaying = player.playWhenReady && player.playbackState != Player.STATE_ENDED,
+        )
+    }
+
+    /** The server answers again: hand back what happened here (or take its state), then leave local mode. */
+    private fun reconcile() {
+        val c = container ?: return
+        if (reconcileJob?.isActive == true) return
+        reconcileJob = c.appScope.launch {
+            while (true) {
+                try {
+                    var server = c.api.player()
+                    var result = server
+                    // the phone may move on while the requests are out (a song ends): hand back again then
+                    for (round in 0 until 3) {
+                        val local = withContext(Dispatchers.Main) { snapshotLocal() }
+                        result = if (local != null && localDirty) handBack(c, local, server) else server
+                        val after = withContext(Dispatchers.Main) { snapshotLocal() }
+                        if (after?.key == local?.key) break
+                        server = result
+                    }
+                    withContext(Dispatchers.Main) {
+                        localMode = false
+                        localDirty = false
+                    }
+                    log("the server drives playback again")
+                    c.playerSync.publish(result)
+                    return@launch
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    // out of reach again: stay local; the next time it answers, this runs again
+                    log("could not hand playback back to the server: ${error.message}")
+                    if (error is IOException && error !is ApiException) Offline.reportNetworkFailure()
+                    delay(RECONCILE_RETRY_MS)
+                    if (!localMode || !Offline.serverReachable.value) return@launch
+                }
+            }
+        }
+    }
+
+    private suspend fun handBack(c: AppContainer, local: LocalSnapshot, server: PlayerState): PlayerState {
+        val elsewhere = server.activeDevice != null && server.activeDevice.id != c.settings.deviceId
+        val sameSession = local.sessionId.isNotEmpty() && local.sessionId == server.sessionId
+        suspend fun sync() = c.api.playerSync(local.sessionId, local.trackId, local.queueIndex, local.positionMs, local.isPlaying)
+        if (local.isPlaying) {
+            // what this phone played is what is heard now: it becomes the device that plays (the server
+            // takes reports only from that one), and the others fall silent
+            if (elsewhere) c.api.transfer()
+            if (!sameSession) return replay(c, local)
+            return try {
+                sync()
+            } catch (error: ApiException) {
+                // the queue moved on elsewhere meanwhile: a playing phone brings its own back
+                if (error.status != 409) throw error
+                replay(c, local)
+            }
+        }
+        // paused here: the other device has someone listening to it, and this phone was only its remote
+        if (elsewhere) return server
+        val itemChanged = server.queueIndex != local.queueIndex || server.track?.id != local.trackId
+        if (sameSession && (server.isPlaying || itemChanged)) {
+            return try {
+                sync()
+            } catch (error: ApiException) {
+                if (error.status != 409) throw error
+                server
+            }
+        }
+        return server
+    }
+
+    /** The phone's queue as a fresh server queue: PUT /play in queue order, then the position. */
+    private suspend fun replay(c: AppContainer, local: LocalSnapshot): PlayerState {
+        var next = c.api.playQueue(local.trackIds, lastState?.context, startIndex = local.index, keepOrder = true)
+        if (local.positionMs > 1000 && next.track?.id == local.trackId) next = c.api.seek(local.positionMs)
+        return next
+    }
+
+    // ------------------------------------------------------------ snapshot (the app opens offline)
+
+    private fun snapshotFile(): File? = appContext?.let { File(it.filesDir, SNAPSHOT_FILE) }
+
+    /** Keep the last state the server gave, so the app opens on it with the server out of reach. */
+    private fun saveSnapshot(state: PlayerState) {
+        val c = container ?: return
+        snapshotJob?.cancel()
+        snapshotJob = c.appScope.launch {
+            delay(SNAPSHOT_DELAY_MS)
+            if (localMode) return@launch
+            runCatching {
+                val frozen = state.copy(isPlaying = false, positionMs = state.livePosition(), positionUpdatedAt = System.currentTimeMillis())
+                snapshotFile()?.writeText(snapshotJson.encodeToString(PlayerState.serializer(), frozen))
+            }
+        }
+    }
+
+    /** The last state saved, for a start with the server out of reach (null when there is none). */
+    fun loadSnapshot(): PlayerState? = runCatching {
+        snapshotFile()?.takeIf { it.exists() }?.let { snapshotJson.decodeFromString(PlayerState.serializer(), it.readText()) }
+    }.getOrNull()
+
     // ------------------------------------------------------------ media items
 
     /** `q:<queueIndex>:<trackId>`: the same song can sit in the queue twice. */
@@ -372,9 +799,13 @@ object PlayerHolder {
         return index to track
     }
 
+    /** The downloaded file when the song is on this phone, else the server's stream. */
+    private fun sourceUri(api: MousaApi, trackId: Long): Uri =
+        Offline.localFile(trackId)?.let { Uri.fromFile(it) } ?: Uri.parse(api.streamUrl(trackId))
+
     private fun mediaItem(api: MousaApi, item: QueueItem): MediaItem = MediaItem.Builder()
         .setMediaId(mediaId(item))
-        .setUri(api.streamUrl(item.track.id))
+        .setUri(sourceUri(api, item.track.id))
         .setMediaMetadata(metadata(api, item.track, playable = true))
         .build()
 
@@ -392,4 +823,8 @@ object PlayerHolder {
     private const val DRIFT_TOLERANCE_MS = 3000L
     private const val PENDING_FINISH_MS = 5000L
     private const val MAX_ERROR_SKIPS = 3
+    private const val RESTART_THRESHOLD_MS = 3000L
+    private const val RECONCILE_RETRY_MS = 10_000L
+    private const val SNAPSHOT_DELAY_MS = 1500L
+    const val SNAPSHOT_FILE = "player-snapshot.json"
 }
