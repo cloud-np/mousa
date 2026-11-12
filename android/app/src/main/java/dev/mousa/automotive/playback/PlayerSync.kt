@@ -1,7 +1,9 @@
 package dev.mousa.automotive.playback
 
+import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.MousaApi
 import dev.mousa.automotive.data.PlayerState
+import dev.mousa.automotive.offline.Offline
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -10,6 +12,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.IOException
 
 /**
  * The server's player state for this process: one event stream, opened by the playback
@@ -31,7 +34,10 @@ class PlayerSync(private val api: MousaApi, private val scope: CoroutineScope) {
     fun start() {
         if (stream?.isActive == true) return
         stream = scope.launch {
-            runCatching { publish(api.player()) }
+            runCatching { publish(api.player()) }.onFailure {
+                // the server can't be reached: open on the last state it gave (the phone then drives itself)
+                if (_state.value == null) PlayerHolder.loadSnapshot()?.let { snapshot -> publish(snapshot) }
+            }
             api.playerEvents().collect { publish(it) }
         }
     }
@@ -59,8 +65,13 @@ class PlayerSync(private val api: MousaApi, private val scope: CoroutineScope) {
     /** Run a player command and apply the state it returns; failures are reported, not thrown. */
     fun command(label: String, action: suspend MousaApi.() -> PlayerState) {
         scope.launch {
+            // with the server out of reach the phone drives itself: the same buttons act on the player
+            if (withContext(Dispatchers.Main) { PlayerHolder.runLocal(label) }) return@launch
             runCatching { publish(api.action()) }
-                .onFailure { PlayerHolder.log("$label failed: ${it.message}") }
+                .onFailure {
+                    PlayerHolder.log("$label failed: ${it.message}")
+                    if (it is IOException && it !is ApiException) Offline.reportNetworkFailure()
+                }
         }
     }
 }
