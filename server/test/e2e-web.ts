@@ -482,6 +482,20 @@ class Page {
     await this.session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
 
+  /** A finger down `selector` by `px`, from just under its top edge, in a quarter second. */
+  async swipeDown(selector: string, px: number): Promise<void> {
+    const box = await this.eval<{ x: number; y: number }>(
+      `const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + 12 };`,
+    );
+    const at = (dy: number) => [{ x: box.x, y: box.y + dy, id: 1 }];
+    await this.session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: at(0) });
+    for (let k = 1; k <= 10; k++) {
+      await this.session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: at((px * k) / 10) });
+      await Bun.sleep(25);
+    }
+    await this.session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+
   /** Type into an input the way a person would (value + input event, keeping focus). */
   type(selector: string, text: string): Promise<void> {
     return this.eval<void>(
@@ -1189,6 +1203,22 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
     layout.title && layout.play && layout.devices && !layout.overflow && !layout.overlap,
     JSON.stringify(layout),
   );
+
+  // a playlist's page: up and down only, and a song's sheet goes away with a swipe down
+  await phone.click('#tabbar [data-view="playlists"]');
+  await phone.is("document.querySelector('#view [data-action=\"open-playlist\"]')", 5_000);
+  await phone.click('#view [data-action="open-playlist"]');
+  const listed = await phone.is("document.querySelector('#view .track-row [data-action=\"track-menu\"]')", 5_000);
+  check(
+    "phone: a playlist's page does not scroll sideways",
+    listed && (await phone.eval<boolean>("const v = document.getElementById('view'); return v.scrollWidth <= v.clientWidth")),
+  );
+  await phone.click('#view .track-row [data-action="track-menu"]');
+  await phone.is("document.querySelector('#modal.open .action-sheet')", 3_000);
+  await Bun.sleep(300); // it slides up
+  await phone.swipeDown("#modal .action-sheet", 220);
+  check("phone: a swipe down closes a song's sheet", await phone.is("!document.querySelector('#modal').classList.contains('open')", 3_000));
+  await phone.click('#tabbar [data-view="home"]');
 
   await phone.click("#playerbar .pb-left");
   const sheet = await phone.is(SHEET, 5_000);

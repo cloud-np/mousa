@@ -786,6 +786,7 @@ h2 {
 }
 .search-bar input {
   flex: 1;
+  min-width: 0;
   background: none;
   border: 0;
   padding: 6px 0;
@@ -1076,12 +1077,16 @@ body.queue-dragging * {
 }
 .playlist-search {
   flex: 1;
+  /* a flex item will not shrink below its content (the input's own width) unless told: on a
+     phone that pushed the sort button past the edge and the whole page scrolled sideways */
+  min-width: 0;
   max-width: 420px;
 }
 .sort-button {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex: none;
   margin-left: auto;
   white-space: nowrap;
 }
@@ -2899,6 +2904,9 @@ body[data-auth="gate"] .netbar {
   }
   .view {
     padding: 4px max(16px, var(--safe-right)) 28px max(16px, var(--safe-left));
+    /* a phone's pages scroll up and down only: anything a few pixels too wide is cut off
+       rather than letting the whole page slide sideways (rows of cards scroll on their own) */
+    overflow-x: hidden;
     overscroll-behavior-y: contain;
     scroll-behavior: auto;
   }
