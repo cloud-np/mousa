@@ -140,6 +140,7 @@ ScanState {
 
 | Method | Path | Notes |
 | --- | --- | --- |
+| GET | `/api/youtube/{videoId}/audio` | A search result's audio, without downloading it: relayed from YouTube (yt-dlp names the URL, kept until it expires), passing the request's `Range` through (`206` + `Content-Range`; without one, a plain `200`). Nothing is stored. Honors `?token=`. `400` for a bad video id, `503 ytdlp_unavailable`, `502 preview_failed` when YouTube will not give the audio. |
 | GET | `/api/tracks/{id}/stream` | Audio bytes. **Must** support HTTP `Range` (respond `206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`), `HEAD`, and honor `?token=` when the server has a token. Also `Content-Type` from `Track.mime`, and `ETag` + `Last-Modified` on `GET` and `HEAD` (see below). |
 | GET | `/api/tracks/{id}/cover` | JPEG/PNG/WEBP cover art (`Content-Type` from the file), a `307` to the YouTube thumbnail when only that is known, `404` when there is none. |
 
@@ -504,6 +505,7 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | PUT | `/api/player/next` | – | `PlayerState` — a skip: ignores `repeat=one` |
 | PUT | `/api/player/previous` | – (restarts the current item past its first 3s) or `{"skip":true}` (always the previous item: a swipe) | `PlayerState` |
 | PUT | `/api/player/finished` | `{"trackId":12,"queueIndex":3}` — the client's audio for that item ended on its own | `PlayerState` — natural-end rules (see below); a no-op when that item is no longer current, or when it comes from a device that is not the one playing |
+| POST | `/api/client-log` | `{"entries":[{"at":1762940000000,"msg":"advance from=1 reason=ended to=2 source=prefetch"}]}` — the calling device's playback log (at most 100 entries per request, 400 characters each; control characters are dropped) | `{"received":2}` — each entry is printed to the server's log as `[playback] <device name> (<id>) <ISO time> <msg>`; nothing is stored. `400 invalid_body` without an `entries` array. See docs/PLAYBACK.md |
 | PUT | `/api/player/sync` | `{"sessionId":"uuid","trackId":12,"queueIndex":3,"positionMs":41250,"isPlaying":true}` — where this device's audio actually is; optional `"ifUpdatedAt":<updatedAt>` applies it only while the server still holds that state (a plain position correction must not undo a command given meanwhile) | `PlayerState`; `409 session_changed` / `queue_changed` / `track_unavailable` (see below) |
 | PUT | `/api/player/volume` | `{"volume":0.65}` (0..1) | `PlayerState` |
 | PUT | `/api/player/mute` | `{"muted":true}` | `PlayerState` — `volume` is preserved, so unmuting returns to the previous level |

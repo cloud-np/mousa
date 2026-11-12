@@ -15,7 +15,9 @@
  * - track rows get a "⋯" button and a long press that open an action sheet (play next, add
  *   to queue / playlist, remove, delete) instead of the desktop's hover buttons — the same
  *   menus a right-click opens on wider screens (menu.ts draws both); playlists, search results
- *   and the songs in the queue have one too.
+ *   and the songs in the queue have one too;
+ * - every dialog is a sheet from the bottom, which a swipe down closes (as a tap outside it,
+ *   Cancel, or back does).
  *
  * The actions on the sheet are the ordinary data-action buttons, handled by main.ts. Wider
  * screens never see any of this: the CSS keeps it hidden and the handlers check isPhone().
@@ -646,6 +648,114 @@ function followBackButton(): void {
   if (modal) new MutationObserver(() => syncHistory()).observe(modal, { attributes: true, attributeFilter: ["class"] });
 }
 
+// ---------------------------------------------------------------- dialogs: swipe down to close
+
+/**
+ * A dialog on a phone is a sheet from the bottom (styles.css), and dragging it down closes it,
+ * as on every phone's own sheets: from its handle, or from anywhere on it while what it holds
+ * is scrolled to the top (scrolled down, the drag scrolls it back up first). It follows the
+ * finger, and lets go past SHEET_CLOSE_PX — or on a flick — else springs back. Closing goes
+ * through closeModal(), as a tap outside it does, so back and history stay as they were.
+ */
+const SHEET_CLOSE_PX = 110;
+const SHEET_FLICK_SPEED = 0.5; // px per ms
+const SHEET_OUT_MS = 180;
+
+function followSheetDrag(): void {
+  const host = document.getElementById("modal");
+  if (!host) return;
+  let drag: { card: HTMLElement; x0: number; y0: number; t0: number; dy: number; moving: boolean } | null = null;
+  let draggedAt = -Infinity;
+  const reset = (card: HTMLElement) => {
+    card.style.transition = "";
+    card.style.transform = "";
+    host.style.backgroundColor = "";
+  };
+  host.addEventListener(
+    "touchstart",
+    (event) => {
+      drag = null;
+      if (!isPhone() || event.touches.length !== 1) return;
+      const target = event.target as Element;
+      const card = target.closest<HTMLElement>(".modal-card");
+      // a text field or a slider keeps its own gestures
+      if (!card || card.parentElement !== host || target.closest("input, textarea, select")) return;
+      const touch = event.touches[0]!;
+      drag = { card, x0: touch.clientX, y0: touch.clientY, t0: performance.now(), dy: 0, moving: false };
+    },
+    { passive: true },
+  );
+  host.addEventListener(
+    "touchmove",
+    (event) => {
+      if (!drag) return;
+      const touch = event.touches[0]!;
+      const dx = touch.clientX - drag.x0;
+      const dy = touch.clientY - drag.y0;
+      if (!drag.moving) {
+        if (Math.max(Math.abs(dx), Math.abs(dy)) < 8) return;
+        // down, more than sideways, with nothing above to scroll back to: the sheet moves
+        if (dy <= 0 || Math.abs(dx) > Math.abs(dy) || drag.card.scrollTop > 0) {
+          drag = null;
+          return;
+        }
+        drag.moving = true;
+        // no opening animation to fight the finger (it only runs as the sheet comes in)
+        drag.card.style.animation = "none";
+        drag.card.style.transition = "none";
+      }
+      // the sheet moves, not what it holds (nor the page under it)
+      if (event.cancelable) event.preventDefault();
+      drag.dy = Math.max(0, dy);
+      drag.card.style.transform = `translateY(${drag.dy}px)`;
+      const left = 1 - Math.min(1, drag.dy / Math.max(1, drag.card.offsetHeight));
+      host.style.backgroundColor = `rgba(0, 0, 0, ${(0.6 * left).toFixed(3)})`;
+    },
+    { passive: false },
+  );
+  const end = (cancelled: boolean) => {
+    const done = drag;
+    drag = null;
+    if (!done?.moving) return;
+    draggedAt = performance.now();
+    const { card, dy, t0 } = done;
+    const speed = dy / Math.max(1, performance.now() - t0);
+    if (!cancelled && (dy > SHEET_CLOSE_PX || (dy > 30 && speed > SHEET_FLICK_SPEED))) {
+      card.style.transition = `transform ${SHEET_OUT_MS}ms ease-in`;
+      card.style.transform = "translateY(100%)";
+      host.style.transition = `background-color ${SHEET_OUT_MS}ms ease-in`;
+      host.style.backgroundColor = "rgba(0, 0, 0, 0)";
+      window.setTimeout(() => {
+        host.style.transition = "";
+        host.style.backgroundColor = "";
+        // still the same sheet (nothing else opened meanwhile): close it
+        if (card.isConnected && card.parentElement === host) closeModal();
+      }, SHEET_OUT_MS);
+      return;
+    }
+    card.style.transition = "transform 0.2s ease";
+    card.style.transform = "";
+    host.style.transition = "background-color 0.2s ease";
+    host.style.backgroundColor = "";
+    window.setTimeout(() => {
+      host.style.transition = "";
+      if (card.isConnected) reset(card);
+    }, 220);
+  };
+  host.addEventListener("touchend", () => end(false));
+  host.addEventListener("touchcancel", () => end(true));
+  // the click some browsers send at the end of a drag must not pick what the finger started on
+  host.addEventListener(
+    "click",
+    (event) => {
+      if (performance.now() - draggedAt > 350) return;
+      event.stopPropagation();
+      event.preventDefault();
+    },
+    true,
+  );
+}
+
 // ---------------------------------------------------------------- track action sheet
 
 /**
@@ -789,6 +899,7 @@ export function installMobile(): void {
     phoneQuery.addEventListener("change", measure);
   }
   followLongPress();
+  followSheetDrag();
   followBackButton();
   phoneQuery.addEventListener("change", () => {
     if (!isPhone()) closeNowPlaying(true);

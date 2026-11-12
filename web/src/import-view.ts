@@ -378,7 +378,7 @@ function jobMainHtml(job: ImportJob, state: AppState): string {
     ${note ? `<p class="small ij-note">${icon("check")} ${esc(note)}</p>` : ""}
     <div class="ij-actions">
       ${actions.join("")}
-      <button class="btn small ghost" data-action="open-playlist" data-id="${job.playlistId}" title="Open the playlist this import fills">Open playlist</button>
+      <button class="btn small ghost" data-action="open-playlist" data-id="${job.playlistId}" title="Open the playlist this import fills">${icon("playlists")}<span>Open playlist</span></button>
     </div>`;
 }
 
@@ -404,8 +404,8 @@ function truncatedHtml(job: ImportJob, state: AppState): string {
       <p class="small"><strong>Only part of this playlist could be read.</strong> ${esc(job.truncatedReason ?? "The source gave only part of the list.")}</p>
       ${reconnectHint}
       <div class="ij-actions">
-        ${canConnect ? `<button class="btn small" data-action="spotify-connect">Connect Spotify</button>` : ""}
-        ${extend ? "" : `<button class="btn small primary" data-action="import-extend-open" data-id="${job.id}">Add the rest</button>`}
+        ${canConnect ? `<button class="btn small" data-action="spotify-connect">${icon("link")}<span>Connect Spotify</span></button>` : ""}
+        ${extend ? "" : `<button class="btn small primary" data-action="import-extend-open" data-id="${job.id}">${icon("plus")}<span>Add the rest</span></button>`}
       </div>
       ${
         extend
@@ -454,7 +454,7 @@ function reviewTabsHtml(job: ImportJob, review: Review): string {
 function reviewBodyHtml(job: ImportJob, review: Review): string {
   if (review.error) {
     return `<p class="small ij-error-text">${esc(review.error)}</p>
-            <button class="btn small" data-action="import-review-page" data-id="${job.id}" data-offset="${review.offset}">Try again</button>`;
+            <button class="btn small" data-action="import-review-page" data-id="${job.id}" data-offset="${review.offset}">${icon("refresh")}<span>Try again</span></button>`;
   }
   if (review.loading && review.tracks.length === 0) return `<p class="small muted ij-loading"><span class="spinner tiny"></span> Loading…</p>`;
   if (review.tracks.length === 0) {
@@ -469,9 +469,9 @@ function reviewBodyHtml(job: ImportJob, review: Review): string {
   const pager =
     review.total > REVIEW_PAGE
       ? `<div class="ij-pager">
-           <button class="btn small" data-action="import-review-page" data-id="${job.id}" data-offset="${Math.max(0, review.offset - REVIEW_PAGE)}" ${review.offset === 0 ? "disabled" : ""}>Previous</button>
+           <button class="btn small" data-action="import-review-page" data-id="${job.id}" data-offset="${Math.max(0, review.offset - REVIEW_PAGE)}" ${review.offset === 0 ? "disabled" : ""}>${icon("back")}<span>Previous</span></button>
            <span class="small muted">${first}–${last} of ${review.total}</span>
-           <button class="btn small" data-action="import-review-page" data-id="${job.id}" data-offset="${review.offset + REVIEW_PAGE}" ${last >= review.total ? "disabled" : ""}>Next</button>
+           <button class="btn small" data-action="import-review-page" data-id="${job.id}" data-offset="${review.offset + REVIEW_PAGE}" ${last >= review.total ? "disabled" : ""}><span>Next</span>${icon("chevronRight")}</button>
          </div>`
       : `<p class="small muted ij-range">${review.total} track${review.total === 1 ? "" : "s"}</p>`;
   return `
@@ -553,8 +553,8 @@ function reviewItem(job: ImportJob, track: ImportJobTrack, tab: "review" | "fail
         <input id="ij-manual-${job.id}-${track.position}" class="ij-manual-input" data-bind="manual:${key}" data-job="${job.id}"
                data-position="${track.position}" type="text" inputmode="url" placeholder="YouTube link or video id" autocomplete="off"
                autocapitalize="off" spellcheck="false" aria-label="YouTube link or video id for ${esc(track.title)}" />
-        <button class="btn small" data-action="import-pick-manual" data-id="${job.id}" data-position="${track.position}">Use</button>
-        <button class="btn small ghost" data-action="import-skip" data-id="${job.id}" data-position="${track.position}">Skip</button>
+        <button class="btn small" data-action="import-pick-manual" data-id="${job.id}" data-position="${track.position}">${icon("check")}<span>Use</span></button>
+        <button class="btn small ghost" data-action="import-skip" data-id="${job.id}" data-position="${track.position}">${icon("next")}<span>Skip</span></button>
       </div>
     </li>`;
 }
@@ -568,7 +568,7 @@ function connectHtml(state: AppState): string {
     return `${head}${
       state.spotifyError
         ? `<p class="small ij-error-text">Could not ask the server about Spotify: ${esc(state.spotifyError)}</p>
-           <button class="btn small" data-action="spotify-refresh">Try again</button>`
+           <button class="btn small" data-action="spotify-refresh">${icon("refresh")}<span>Try again</span></button>`
         : `<p class="muted small">Checking Spotify…</p>`
     }`;
   }
@@ -593,7 +593,7 @@ function connectHtml(state: AppState): string {
         Sign in with your Spotify account to import the whole of any playlist you own or collaborate on, and your Liked Songs.
         The Spotify app's owner has to add your Spotify email under <em>User Management</em> first (at most 5 people).
       </p>
-      <button class="btn primary" data-action="spotify-connect">Connect Spotify</button>`;
+      <button class="btn primary" data-action="spotify-connect">${icon("link")}<span>Connect Spotify</span></button>`;
   }
   return `${head}
     <div class="sp-who small">
@@ -655,7 +655,7 @@ function spotifyPlaylistsHtml(state: AppState): string {
       ? `<button class="btn small" data-action="spotify-more" ${list.loading ? "disabled" : ""}>${list.loading ? "Loading…" : `Show more (${list.items.length} of ${list.total})`}</button>`
       : "";
   return `
-    ${list.error ? `<p class="small ij-error-text">${esc(list.error)}</p><button class="btn small" data-action="spotify-refresh">Try again</button>` : ""}
+    ${list.error ? `<p class="small ij-error-text">${esc(list.error)}</p><button class="btn small" data-action="spotify-refresh">${icon("refresh")}<span>Try again</span></button>` : ""}
     ${list.loading && list.items.length === 0 && !list.likedSongs ? `<p class="muted small">Loading your playlists…</p>` : ""}
     ${liked || rows ? `<ul class="sp-list">${liked}${rows}</ul>` : !list.loading && !list.error ? `<p class="muted small">No playlists on this Spotify account.</p>` : ""}
     ${more}`;

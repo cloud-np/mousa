@@ -45,6 +45,7 @@ import {
   ytdlpAvailability,
 } from "./downloads.ts";
 import * as player from "./player.ts";
+import { relayPreview } from "./preview.ts";
 import {
   bearerToken,
   createDeviceToken,
@@ -121,6 +122,7 @@ import {
   asString,
   fail,
   HttpError,
+  isPlainObject,
   json,
   log,
   readJson,
@@ -452,6 +454,19 @@ on("HEAD", "/api/tracks/:id/stream", ({ params }) => {
       "Last-Modified": lastModified,
     },
   });
+});
+
+/**
+ * A search result's audio, before (or instead of) downloading it: relayed from YouTube, with
+ * Range, nothing stored (preview.ts). The web client's "Play" on a song that is not in the
+ * library. 503 without yt-dlp; 502 `preview_failed` when YouTube will not give the audio.
+ */
+on("GET", "/api/youtube/:videoId/audio", async ({ req, params }) => {
+  const videoId = videoIdOf(params.videoId, "videoId");
+  let status = await ytdlpAvailability();
+  if (!status.available) status = await checkYtdlp();
+  if (!status.available) fail(503, "ytdlp_unavailable", status.error ?? "yt-dlp is not available on this server");
+  return relayPreview(req, videoId);
 });
 
 const IMAGE_TYPES: Record<string, string> = { png: "image/png", webp: "image/webp", gif: "image/gif" };
@@ -1334,6 +1349,45 @@ on("PUT", "/api/player/previous", async ({ req, userId }) => {
 on("PUT", "/api/player/finished", async ({ req, userId }) => {
   const body = await readJson(req);
   return json(player.finished(userId, asInt(body.trackId, "trackId"), asInt(body.queueIndex, "queueIndex"), callerDevice(req)));
+});
+
+/** Entries one POST /api/client-log may carry (a client sends more in turns), and how long each may be. */
+export const CLIENT_LOG_MAX_ENTRIES = 100;
+const CLIENT_LOG_MAX_CHARS = 400;
+
+/**
+ * The lines a device's playback log (POST /api/client-log) prints: one per entry, the device
+ * first, then when it happened on the device, then what. Control characters are dropped, so an
+ * entry cannot forge lines of its own (or colour the terminal); anything malformed is skipped.
+ */
+export function clientLogLines(entries: unknown, device: DeviceInfo | null): string[] {
+  if (!Array.isArray(entries)) return [];
+  const who = device ? `${device.name} (${device.id.slice(0, 8)})` : "unknown device";
+  const lines: string[] = [];
+  for (const entry of entries.slice(0, CLIENT_LOG_MAX_ENTRIES)) {
+    if (!isPlainObject(entry) || typeof entry.msg !== "string") continue;
+    const msg = entry.msg.replace(/[\u0000-\u001f\u007f]+/g, " ").trim().slice(0, CLIENT_LOG_MAX_CHARS);
+    if (!msg) continue;
+    const at = typeof entry.at === "number" && Number.isFinite(entry.at) && Math.abs(entry.at) < 8.64e15 ? new Date(entry.at).toISOString() : "?";
+    lines.push(`${who} ${at} ${msg}`);
+  }
+  return lines;
+}
+
+/**
+ * A device's playback log (web/src/playback-log.ts): what its audio engine did and why — a song
+ * ended and the next one started from where, a stop, a stall, the server going out of reach,
+ * the app going to the background — sent once the device can reach the server. Printed here
+ * under the device's name, so the music stopping on a phone nobody was looking at can be
+ * explained afterwards: `docker logs mousa 2>&1 | grep '\[playback\]'` (docs/PLAYBACK.md).
+ * Nothing is stored.
+ */
+on("POST", "/api/client-log", async ({ req }) => {
+  const body = await readJson(req);
+  if (!Array.isArray(body.entries)) fail(400, "invalid_body", "entries must be an array");
+  const lines = clientLogLines(body.entries, callerDevice(req));
+  for (const line of lines) log("playback", line);
+  return json({ received: lines.length });
 });
 
 /** A JSON integer of at least `min`. Unlike asInt, a fraction or a numeric string is refused, not truncated. */
