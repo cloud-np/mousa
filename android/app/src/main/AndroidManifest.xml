@@ -9,7 +9,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <!--
-      Android Automotive OS declarations.
+      Android Automotive OS declarations (the same APK runs on a phone, where it is the
+      Android Auto app, and on a car that runs Android itself).
 
       `android.hardware.type.automotive` marks this as an automotive app. It is
       required="false" on purpose: the same APK then also installs on a phone or
@@ -54,15 +55,25 @@
         </activity>
 
         <!--
-          MediaSessionService: this is what puts mousa in the car's media panel,
-          on the home-screen media widget and on steering-wheel controls.
+          Android Auto: mousa is a media app. Android Auto finds it through this, then browses
+          the library through PlaybackService.
+        -->
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
+
+        <!--
+          MediaLibraryService: the notification and lock screen on the phone, Android Auto's
+          media app (browse, voice search, now playing) and the steering-wheel controls.
+          Android Auto connects through the older MediaBrowserService action.
         -->
         <service
             android:name=".playback.PlaybackService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
-                <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="androidx.media3.session.MediaLibraryService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
 

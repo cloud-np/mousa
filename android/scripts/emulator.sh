@@ -123,7 +123,11 @@ case "${1:-status}" in
 
     # Seeding SharedPreferences needs a debuggable package (run-as). Release builds are
     # not debuggable, so say so plainly instead of failing with a bare run-as error.
-    if "$ADB" shell "run-as $PACKAGE true" > /dev/null 2>&1; then
+    # Android Automotive runs apps as a secondary user (10), not user 0: seed that user's
+    # copy, or the app starts with no server and no token (and every call answers 401).
+    USER_ID="$("$ADB" shell am get-current-user 2>/dev/null | tr -d '\r' || echo 0)"
+    RUN_AS="run-as $PACKAGE --user ${USER_ID:-0}"
+    if "$ADB" shell "$RUN_AS true" > /dev/null 2>&1; then
       log "pointing the app at $SERVER_URL"
       PREFS="<?xml version='1.0' encoding='utf-8' standalone='yes' ?>
 <map>
@@ -132,8 +136,8 @@ case "${1:-status}" in
 </map>"
       printf '%s' "$PREFS" > /tmp/mousa-prefs.xml
       "$ADB" push /tmp/mousa-prefs.xml /data/local/tmp/mousa-prefs.xml > /dev/null
-      "$ADB" shell "run-as $PACKAGE mkdir -p shared_prefs"
-      "$ADB" shell "run-as $PACKAGE cp /data/local/tmp/mousa-prefs.xml shared_prefs/mousa.xml"
+      "$ADB" shell "$RUN_AS mkdir -p shared_prefs"
+      "$ADB" shell "$RUN_AS cp /data/local/tmp/mousa-prefs.xml shared_prefs/mousa.xml"
       "$ADB" shell "rm -f /data/local/tmp/mousa-prefs.xml"
       log "installed and configured"
     else

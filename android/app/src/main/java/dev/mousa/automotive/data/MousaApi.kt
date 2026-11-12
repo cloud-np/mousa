@@ -41,10 +41,14 @@ class MousaApi(private val settings: SettingsStore) {
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
-    /** Long-lived SSE connection: no read timeout. */
+    /**
+     * Long-lived SSE connection. The server pings every 15 s, so a stream silent for 45 s is
+     * dead (a phone that changed networks keeps a half-open socket forever): time it out and
+     * reconnect.
+     */
     private val streamClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.MILLISECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
     // ------------------------------------------------------------ plumbing
@@ -62,6 +66,10 @@ class MousaApi(private val settings: SettingsStore) {
         if (settings.token.isNotBlank()) {
             builder.header("Authorization", "Bearer ${settings.token.trim()}")
         }
+        // name this device on every call: the server lets one device play and the rest
+        // be remote controls, and tells them apart by this id
+        builder.header("X-Mousa-Device", settings.deviceId)
+        builder.header("X-Mousa-Device-Name", encode(settings.deviceName))
         when (method) {
             "GET" -> builder.get()
             "POST" -> builder.post((body ?: "{}").toRequestBody(jsonMedia))
@@ -121,10 +129,33 @@ class MousaApi(private val settings: SettingsStore) {
 
     suspend fun playlist(id: Long): PlaylistDetail = decode(execute("GET", "/api/playlists/$id"))
 
+    suspend fun recent(limit: Int = 50): RecentResponse = decode(execute("GET", "/api/recent?limit=$limit"))
+
     suspend fun player(): PlayerState = decode(execute("GET", "/api/player"))
 
     suspend fun play(): PlayerState = mutate("PUT", "/api/player/play", "{}")
     suspend fun pause(): PlayerState = mutate("PUT", "/api/player/pause")
+
+    /** Pause, telling the server where this device's audio stopped (only the device that plays). */
+    suspend fun pause(positionMs: Long): PlayerState =
+        mutate("PUT", "/api/player/pause", """{"positionMs":${positionMs.coerceAtLeast(0)}}""")
+
+    /** "Listen here": move playback to this device, resuming as well when [play]. */
+    suspend fun transferHere(play: Boolean): PlayerState =
+        mutate("PUT", "/api/player/transfer", """{"play":$play}""")
+
+    /** This device's audio for the item ended on its own: the server applies the natural-end rules. */
+    suspend fun finished(trackId: Long, queueIndex: Int): PlayerState =
+        mutate("PUT", "/api/player/finished", """{"trackId":$trackId,"queueIndex":$queueIndex}""")
+
+    /** Where this device's audio actually is, so the server clock follows what is heard. */
+    suspend fun sync(state: PlayerState, trackId: Long, queueIndex: Int, positionMs: Long, isPlaying: Boolean): PlayerState =
+        mutate(
+            "PUT",
+            "/api/player/sync",
+            """{"sessionId":${quote(state.sessionId)},"trackId":$trackId,"queueIndex":$queueIndex,""" +
+                """"positionMs":${positionMs.coerceAtLeast(0)},"isPlaying":$isPlaying,"ifUpdatedAt":${state.updatedAt}}""",
+        )
     suspend fun toggle(): PlayerState = mutate("PUT", "/api/player/toggle")
     suspend fun next(): PlayerState = mutate("PUT", "/api/player/next")
     suspend fun previous(): PlayerState = mutate("PUT", "/api/player/previous")
@@ -151,6 +182,11 @@ class MousaApi(private val settings: SettingsStore) {
 
     suspend fun queueAdd(trackId: Long, next: Boolean = true): PlayerState =
         mutate("POST", "/api/player/queue", """{"trackId":$trackId,"next":$next}""")
+
+    /** One line of this device's playback log, printed by the server as `[playback] …` (docs/PLAYBACK.md). */
+    suspend fun clientLog(message: String) {
+        execute("POST", "/api/client-log", """{"entries":[{"at":${System.currentTimeMillis()},"msg":${quote(message.take(400))}}]}""")
+    }
 
     suspend fun downloads(): DownloadsResponse = decode(execute("GET", "/api/downloads"))
 
@@ -192,6 +228,8 @@ class MousaApi(private val settings: SettingsStore) {
 
     private fun quote(value: String): String = json.encodeToString(String.serializer(), value)
 
+    private fun encode(value: String): String = java.net.URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
     // ------------------------------------------------------------ live state
 
     /**
@@ -202,19 +240,28 @@ class MousaApi(private val settings: SettingsStore) {
         var backoff = 1_000L
         while (currentCoroutineContext().isActive) {
             try {
-                val call = streamClient.newCall(request("/api/player/events", "GET"))
+                val path = "/api/player/events?device=${encode(settings.deviceId)}&deviceName=${encode(settings.deviceName)}"
+                val call = streamClient.newCall(request(path, "GET"))
                 call.execute().use { response ->
                     if (!response.isSuccessful) throw IOException("SSE HTTP ${response.code}")
                     val source = response.body?.source() ?: throw IOException("SSE had no body")
                     backoff = 1_000L
+                    // Only `state` frames carry a PlayerState. `hello`, `clock` and `devices`
+                    // carry other shapes, and decoding one of those as a PlayerState (unknown
+                    // keys ignored) would yield an empty queue and stop the music.
+                    var event = "message"
                     while (currentCoroutineContext().isActive) {
                         val line = source.readUtf8Line() ?: break
-                        if (line.startsWith("data:")) {
-                            val payload = line.removePrefix("data:").trim()
-                            if (payload.isNotEmpty() && payload != "null") {
-                                runCatching { json.decodeFromString<PlayerState>(payload) }
-                                    .getOrNull()
-                                    ?.let { emit(it) }
+                        when {
+                            line.isEmpty() -> event = "message"
+                            line.startsWith("event:") -> event = line.removePrefix("event:").trim()
+                            line.startsWith("data:") && event == "state" -> {
+                                val payload = line.removePrefix("data:").trim()
+                                if (payload.isNotEmpty() && payload != "null") {
+                                    runCatching { json.decodeFromString<PlayerState>(payload) }
+                                        .getOrNull()
+                                        ?.let { emit(it) }
+                                }
                             }
                         }
                     }
@@ -223,6 +270,7 @@ class MousaApi(private val settings: SettingsStore) {
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
+                android.util.Log.w("mousa", "player events: ${error.javaClass.simpleName}: ${error.message}")
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(15_000L)
             }
@@ -231,6 +279,6 @@ class MousaApi(private val settings: SettingsStore) {
     }.flowOn(Dispatchers.IO)
 
     companion object {
-        const val DEFAULT_SERVER = "http://192.168.1.191:8787"
+        const val DEFAULT_SERVER = "https://music.cloud-np.eu"
     }
 }

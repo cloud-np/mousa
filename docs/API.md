@@ -818,11 +818,17 @@ and the Connect Spotify link (`spotify_links`, plus sign-ins in flight in
 `spotify_auth_states`). The music library (`tracks`) is shared: the audio files belong to the
 machine.
 
-## Android Automotive OS client notes
+## Android app notes (Android Auto / Android Automotive OS)
 
 - Talks to the same base URL (user-configurable in a settings screen, persisted).
-- Uses Media3 `MediaSessionService` so the car's system media panel/steering-wheel controls work;
-  the session's queue should mirror `/api/player`'s queue.
+- Uses a Media3 `MediaLibraryService`, so Android Auto lists it as a media app (browse tree,
+  search) and the system media controls work; the session's queue mirrors `/api/player`'s
+  queue in play order.
+- Is a device like a browser tab: `X-Mousa-Device` / `X-Mousa-Device-Name` on every call and
+  `?device=&deviceName=` on the event stream. It plays only while it is `activeDevice`; play
+  pressed in the car while another device plays is a `transfer` with `play: true`.
+- Reports a natural end with `/finished`, the audible position with `/sync` once audio starts,
+  and a system-imposed pause (headphones out, audio focus lost) with `pause` + `positionMs`.
 - Player state must be driven by `PUT /api/player/*` (never a private local queue), and the
   `GET /api/player/events` SSE stream keeps the car UI in sync with the phone/browser.
 - `GET /api/player/events` is a long-lived connection: the server sends `event: ping` every 15s,

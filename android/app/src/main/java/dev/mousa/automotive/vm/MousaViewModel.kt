@@ -11,8 +11,6 @@ import dev.mousa.automotive.data.PlaylistDetail
 import dev.mousa.automotive.data.PlayerState
 import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.data.Track
-import dev.mousa.automotive.playback.PlayerHolder
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,7 +18,6 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 
 enum class Screen { Home, Search, Library, Playlists, Playlist, Queue, Settings }
 
@@ -57,8 +54,11 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
     val ui: StateFlow<UiState> = _ui.asStateFlow()
 
     init {
+        // the playback service owns the server's event stream; show what it hears
         viewModelScope.launch {
-            api.playerEvents().collect { state -> applyServerState(state) }
+            container.playerSync.state.collect { state ->
+                if (state != null) _ui.update { it.copy(player = state, connected = true) }
+            }
         }
         viewModelScope.launch {
             while (isActive) {
@@ -72,8 +72,7 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
     // ------------------------------------------------------------ helpers
 
     private suspend fun applyServerState(state: PlayerState) {
-        _ui.update { it.copy(player = state, connected = true) }
-        withContext(Dispatchers.Main) { PlayerHolder.applyState(state) }
+        container.playerSync.publish(state)
     }
 
     private fun report(error: Throwable) {
@@ -136,7 +135,14 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
 
     // ------------------------------------------------------------ transport
 
-    fun toggle() = playerAction("Play/pause") { api.toggle() }
+    /** Play/pause sent as what it means (remote controls never send toggle; see docs/API.md). */
+    fun toggle() {
+        val playing = _ui.value.player?.isPlaying ?: false
+        playerAction("Play/pause") { if (playing) api.pause() else api.play() }
+    }
+
+    /** "Listen here": move playback to this phone. */
+    fun listenHere() = playerAction("Listen here") { api.transferHere(play = true) }
     fun next() = playerAction("Next") { api.next() }
     fun previous() = playerAction("Previous") { api.previous() }
     fun seek(positionMs: Long) = playerAction("Seek") { api.seek(positionMs) }
@@ -284,6 +290,7 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveSettings(serverUrl: String, token: String) = viewModelScope.launch {
         container.settings.save(serverUrl, token)
+        container.playerSync.restart()
         _ui.update { it.copy(serverUrl = container.settings.serverUrl, token = container.settings.token, connected = false) }
         loadAll()
     }

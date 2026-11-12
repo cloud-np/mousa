@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Local Spotify-style music player: search YouTube Music, download with yt-dlp, play anywhere (web + Android Automotive OS).",
+  "description": "Local Spotify-style music player: search YouTube Music, download with yt-dlp, play anywhere (web, plus an Android app for Android Auto).",
   "scripts": {
     "start": "./scripts/start.sh",
     "start:car": "./scripts/start.sh --car",
