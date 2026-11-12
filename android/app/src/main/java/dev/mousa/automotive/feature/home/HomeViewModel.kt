@@ -4,6 +4,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.mousa.automotive.AppContainer
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.state.LibraryEvents
+import dev.mousa.automotive.state.listStartIndex
 import dev.mousa.automotive.ui.Toasts
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -29,6 +31,7 @@ class HomeViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         refresh()
+        viewModelScope.launch { LibraryEvents.changed.collect { refresh() } }
     }
 
     fun refresh() {
@@ -66,7 +69,7 @@ class HomeViewModel(private val container: AppContainer) : ViewModel() {
             runCatching { container.api.scan() }
                 .onSuccess {
                     Toasts.show("Scanned ${it.files} files (+${it.added} new)")
-                    refresh()
+                    LibraryEvents.emit()
                 }
                 .onFailure { Toasts.show(it.message ?: "Scan failed") }
         }
@@ -81,13 +84,15 @@ class HomeViewModel(private val container: AppContainer) : ViewModel() {
         }
         val playable = list.filter { !it.missing }
         if (playable.isEmpty()) return
-        val index = startId?.let { id -> playable.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
+        var index = startId?.let { id -> playable.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
         if (startId != null && index == null) {
             container.playerSync.command("Play") { playTrack(startId) }
             return
         }
+        if (index == null) index = listStartIndex(playable.size, shuffle ?: container.playerSync.state.value?.shuffle ?: false)
         val ids = playable.map { it.id }
-        container.playerSync.command("Play") { playQueue(ids, context, index, shuffle) }
+        val start = index
+        container.playerSync.command("Play") { playQueue(ids, context, start, shuffle) }
     }
 
     fun playArtist(name: String) {

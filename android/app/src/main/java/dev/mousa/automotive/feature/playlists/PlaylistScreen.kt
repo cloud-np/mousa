@@ -67,6 +67,7 @@ import dev.mousa.automotive.data.PlaylistDetail
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.state.AppData
+import dev.mousa.automotive.state.listStartIndex
 import dev.mousa.automotive.ui.Artwork
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.EmptyState
@@ -164,6 +165,7 @@ fun PlaylistScreen(id: Long) {
             return
         }
         val index = startId?.let { ids.indexOf(it) }?.takeIf { it >= 0 }
+            ?: listStartIndex(ids.size, shuffle || player?.shuffle == true)
         container.playerSync.command("Play playlist") {
             playQueue(ids, context_, startIndex = index, shuffle = if (shuffle) true else null)
         }
@@ -439,6 +441,10 @@ fun PlaylistScreen(id: Long) {
                     leading = "${index + 1}",
                     onClick = {
                         if (track.missing) Toasts.show(MISSING_MESSAGE) else playFrom(track.id, false)
+                    },
+                    // a long press drags the row while the order can be changed; otherwise it opens the menu
+                    onLongClick = if (canDrag) null else {
+                        { Menus.track(track, TrackMenuContext(playlistId = id, source = "playlist")) }
                     },
                     trailing = {
                         IconButton(onClick = {

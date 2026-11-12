@@ -1,6 +1,13 @@
 package dev.mousa.automotive.ui
 
+import android.app.Activity
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.SideEffect
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalView
+import androidx.core.view.WindowCompat
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -62,22 +69,28 @@ val MousaText: Color get() = ThemeColors.palette.text
 val MousaTextDim: Color get() = ThemeColors.palette.textDim
 val MousaDanger: Color get() = ThemeColors.palette.danger
 
-private fun colorsFor(p: Palette) = darkColorScheme(
-    primary = p.accent,
-    onPrimary = p.onAccent,
-    primaryContainer = p.accent,
-    onPrimaryContainer = p.onAccent,
-    secondary = p.textDim,
-    onSecondary = p.background,
-    background = p.background,
-    onBackground = p.text,
-    surface = p.surface,
-    onSurface = p.text,
-    surfaceVariant = p.surfaceHigh,
-    onSurfaceVariant = p.textDim,
-    outline = p.line,
-    error = p.danger,
-)
+/** A light palette (relative luminance of its background above one half) gets Material's light scheme. */
+private fun isLight(p: Palette) = p.background.luminance() > 0.5f
+
+private fun colorsFor(p: Palette): ColorScheme {
+    val base = if (isLight(p)) lightColorScheme() else darkColorScheme()
+    return base.copy(
+        primary = p.accent,
+        onPrimary = p.onAccent,
+        primaryContainer = p.accent,
+        onPrimaryContainer = p.onAccent,
+        secondary = p.textDim,
+        onSecondary = p.background,
+        background = p.background,
+        onBackground = p.text,
+        surface = p.surface,
+        onSurface = p.text,
+        surfaceVariant = p.surfaceHigh,
+        onSurfaceVariant = p.textDim,
+        outline = p.line,
+        error = p.danger,
+    )
+}
 
 /**
  * Car screens are viewed at a glance from across a cabin: everything is a size
@@ -112,6 +125,18 @@ private val phoneTypography = Typography(
 
 @Composable
 fun MousaTheme(content: @Composable () -> Unit) {
+    // the status and navigation bar icons follow the palette: dark icons on a light background
+    val view = LocalView.current
+    val light = isLight(ThemeColors.palette)
+    if (!view.isInEditMode) {
+        SideEffect {
+            (view.context as? Activity)?.window?.let { window ->
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = light
+                controller.isAppearanceLightNavigationBars = light
+            }
+        }
+    }
     MaterialTheme(
         colorScheme = remember(ThemeColors.palette) { colorsFor(ThemeColors.palette) },
         typography = if (Dims.phone) phoneTypography else carTypography,

@@ -1,11 +1,17 @@
 package dev.mousa.automotive.feature.menu
 
 import dev.mousa.automotive.AppContainer
+import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.DownloadItem
 import dev.mousa.automotive.data.Playlist
+import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.feature.queue.jumpInQueue
 import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.state.AppData
+import dev.mousa.automotive.state.LibraryEvents
+import dev.mousa.automotive.state.listStartIndex
+import dev.mousa.automotive.ui.nav.Route
 import dev.mousa.automotive.ui.Toasts
 import dev.mousa.automotive.ui.menu.MenuRequest
 import kotlinx.coroutines.launch
@@ -39,6 +45,11 @@ internal class MenuActions(private val container: AppContainer) {
         Toasts.show("Added to queue")
     }
 
+    /** "Play" on a queue entry: jump to it (the queue screen's logic). */
+    fun jump(index: Int) = jumpInQueue(container, index)
+
+    fun playTrack(id: Long) = container.playerSync.command("Play") { playTrack(id) }
+
     fun removeFromQueue(index: Int) = container.playerSync.command("Remove from queue") { queueRemove(index) }
 
     fun removeFromPlaylist(playlistId: Long, trackId: Long) = run("Remove from playlist") {
@@ -49,7 +60,8 @@ internal class MenuActions(private val container: AppContainer) {
     fun playArtist(artist: String) = run("Play artist") {
         val tracks = api.tracks(query = artist, limit = 1000).tracks.filter { it.artist == artist && !it.missing }
         if (tracks.isEmpty()) return@run
-        container.playerSync.publish(api.playQueue(tracks.map { it.id }, "artist:$artist", startIndex = null))
+        val start = listStartIndex(tracks.size, container.playerSync.state.value?.shuffle ?: false)
+        container.playerSync.publish(api.playQueue(tracks.map { it.id }, "artist:$artist", startIndex = start))
     }
 
     fun downloadTrack(track: Track) {
@@ -84,13 +96,14 @@ internal class MenuActions(private val container: AppContainer) {
         }
         try {
             api.deleteTrack(track.id, true)
-        } catch (e: Exception) {
-            if (e.message?.contains("read_only") == true || e.message?.contains("409") == true) {
+        } catch (e: ApiException) {
+            if (e.status == 409 || e.code == "read_only") {
                 Toasts.show(READ_ONLY_MESSAGE)
                 return@run
             }
             throw e
         }
+        LibraryEvents.emit()
         refreshPlaylists()
         Toasts.show("Track deleted")
     }
@@ -100,8 +113,9 @@ internal class MenuActions(private val container: AppContainer) {
     fun playPlaylist(id: Long, shuffle: Boolean) = run("Play") {
         val tracks = api.playlist(id).tracks.filter { !it.missing }
         if (tracks.isEmpty()) return@run
+        val start = listStartIndex(tracks.size, shuffle || container.playerSync.state.value?.shuffle == true)
         container.playerSync.publish(
-            api.playQueue(tracks.map { it.id }, "playlist:$id", startIndex = null, shuffle = if (shuffle) true else null),
+            api.playQueue(tracks.map { it.id }, "playlist:$id", startIndex = start, shuffle = if (shuffle) true else null),
         )
     }
 
@@ -155,7 +169,9 @@ internal class MenuActions(private val container: AppContainer) {
             listOf(DownloadItem(video.videoId, video.title, video.artist, video.thumbnailUrl)),
             playlistId,
         )
-        return response.jobs.isEmpty() && response.inLibrary.any { it.videoId == video.videoId }
+        val ready = response.jobs.isEmpty() && response.inLibrary.any { it.videoId == video.videoId }
+        if (ready) LibraryEvents.emit()
+        return ready
     }
 
     private fun addedMessage(ready: Boolean, name: String) =
@@ -185,5 +201,18 @@ internal class MenuActions(private val container: AppContainer) {
         val playlist = api.createPlaylist(name, request.trackIds)
         refreshPlaylists()
         Toasts.show("Added ${request.trackIds.size} to ${playlist.name}")
+        container.navigator.open(Route.Playlist(playlist.id))
+    }
+
+    /** A search result's Download: into the library, or queued (then the Downloads page shows it). */
+    fun downloadVideo(video: SearchResult) = run("Download") {
+        val response = api.downloadItems(listOf(DownloadItem(video.videoId, video.title, video.artist, video.thumbnailUrl)), null)
+        if (response.jobs.isEmpty() && response.inLibrary.any { it.videoId == video.videoId }) {
+            LibraryEvents.emit()
+            Toasts.show("Added to your library")
+        } else {
+            Toasts.show("Queued for download")
+            container.navigator.open(Route.Downloads)
+        }
     }
 }

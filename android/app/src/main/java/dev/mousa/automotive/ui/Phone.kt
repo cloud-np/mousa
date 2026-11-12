@@ -92,15 +92,7 @@ fun AppRoot(car: @Composable () -> Unit) {
 
     CompositionLocalProvider(LocalContainer provides container, LocalNavigator provides navigator) {
         Box(Modifier.fillMaxSize().background(MousaBackground)) {
-            val image = ThemeColors.backgroundImage
-            if (image != null) {
-                AsyncImage(
-                    model = image,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize().alpha(0.25f),
-                )
-            }
+            ThemeBackdropLayer()
             if (!signedIn) {
                 Box(
                     Modifier

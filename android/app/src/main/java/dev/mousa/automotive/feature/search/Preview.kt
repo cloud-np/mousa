@@ -39,7 +39,7 @@ object Preview {
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build(),
-            /* handleAudioFocus = */ false,
+            /* handleAudioFocus = */ true,
         )
         exo.setHandleAudioBecomingNoisy(true)
         exo.addListener(object : Player.Listener {

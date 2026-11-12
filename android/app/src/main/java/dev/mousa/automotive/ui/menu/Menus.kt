@@ -12,11 +12,14 @@ data class TrackMenuContext(
     val playlistId: Long? = null,
     val queueIndex: Int? = null,
     val source: String = "library",
+    /** The queue entry is the song that plays (it gets no "Play" item). */
+    val current: Boolean = false,
 )
 
 sealed interface MenuRequest {
     data class Track(val track: dev.mousa.automotive.data.Track, val context: TrackMenuContext) : MenuRequest
     data class Playlist(val playlist: dev.mousa.automotive.data.Playlist) : MenuRequest
+    data class Video(val result: SearchResult) : MenuRequest
     data class PickPlaylist(val trackIds: List<Long>, val video: SearchResult? = null) : MenuRequest
 }
 
@@ -31,6 +34,10 @@ object Menus {
 
     fun playlist(playlist: Playlist) {
         request = MenuRequest.Playlist(playlist)
+    }
+
+    fun video(result: SearchResult) {
+        request = MenuRequest.Video(result)
     }
 
     fun pickPlaylist(trackIds: List<Long>, video: SearchResult? = null) {

@@ -2,7 +2,9 @@ package dev.mousa.automotive.feature.discover
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,6 +65,9 @@ import dev.mousa.automotive.data.Shelf
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.data.YtItem
 import dev.mousa.automotive.offline.Offline
+import dev.mousa.automotive.state.SearchIntent
+import dev.mousa.automotive.ui.menu.Menus
+import dev.mousa.automotive.ui.menu.TrackMenuContext
 import dev.mousa.automotive.ui.Artwork
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaAccent
@@ -233,6 +238,7 @@ private fun androidx.compose.foundation.lazy.LazyListScope.shelfCards(store: Dis
 
 // ---------------------------------------------------------------- cards
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CardFrame(
     title: String,
@@ -242,8 +248,9 @@ private fun CardFrame(
     round: Boolean = false,
     art: @Composable (Dp) -> Unit,
     overlay: @Composable androidx.compose.foundation.layout.BoxScope.() -> Unit = {},
+    onLongClick: (() -> Unit)? = null,
 ) {
-    Column(modifier.clickable(onClick = onClick)) {
+    Column(modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
         Box(Modifier.size(CardWidth)) {
             Box(Modifier.size(CardWidth).clip(if (round) CircleShape else RoundedCornerShape(10.dp))) { art(CardWidth) }
             overlay()
@@ -269,6 +276,7 @@ private fun TrackCardView(store: DiscoverStore, shelf: Shelf, track: Track) {
         sub = track.artist.ifEmpty { "Unknown artist" },
         onClick = { store.playShelf(shelf, track.id) },
         modifier = Modifier.width(CardWidth).alphaIf(track.missing),
+        onLongClick = { Menus.track(track, TrackMenuContext(source = "library")) },
         art = { Artwork(api.coverUrl(track), it) },
         overlay = { PlayDot("Play ${track.title}", { store.playShelf(shelf, track.id) }, Modifier.align(Alignment.BottomEnd)) },
     )
@@ -326,7 +334,7 @@ private fun YtCardView(store: DiscoverStore, d: DiscoverState, item: YtItem) {
     val art: @Composable (Dp) -> Unit = { Artwork(item.thumbnailUrl, it) }
     val w = Modifier.width(CardWidth)
     when {
-        item.type == "artist" -> CardFrame(item.title, item.subtitle.ifEmpty { "Artist" }, { nav.tab(Route.Search) }, w, round = true, art = art)
+        item.type == "artist" -> CardFrame(item.title, item.subtitle.ifEmpty { "Artist" }, { SearchIntent.query = item.title; nav.tab(Route.Search) }, w, round = true, art = art)
         item.type == "album" || item.type == "playlist" ->
             CardFrame(item.title, item.subtitle.ifEmpty { typeLabel[item.type] ?: "" }, { store.openItemList(item) }, w, art = art)
         item.trackId != null -> CardFrame(
@@ -339,7 +347,7 @@ private fun YtCardView(store: DiscoverStore, d: DiscoverState, item: YtItem) {
                 ) { Icon(Icons.Filled.Check, "In your library", tint = MousaOnAccent, modifier = Modifier.size(14.dp)) }
             },
         )
-        d.downloadBlocked != null -> CardFrame(item.title, item.artist.ifEmpty { item.subtitle }, { nav.tab(Route.Search) }, w, art = art)
+        d.downloadBlocked != null -> CardFrame(item.title, item.artist.ifEmpty { item.subtitle }, { SearchIntent.query = "${item.artist} ${item.title}".trim(); nav.tab(Route.Search) }, w, art = art)
         else -> CardFrame(
             item.title, item.artist.ifEmpty { item.subtitle }, { store.downloadAndPlay(item) }, w, art = art,
             overlay = {
