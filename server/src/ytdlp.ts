@@ -157,30 +157,43 @@ export async function probe(videoId: string): Promise<VideoMeta> {
   return metaFromInfo(info, videoId);
 }
 
-/** How long yt-dlp may take to name a video's audio URL before it is given up on. */
-const RESOLVE_TIMEOUT_MS = 30_000;
+/** How long yt-dlp may take to fetch a song to listen to (preview.ts) before it is given up on. */
+const PREVIEW_TIMEOUT_MS = 120_000;
 
 /**
- * A direct URL of the video's audio stream, without downloading anything (preview.ts relays it
- * to a browser that wants to listen first). m4a (AAC) first: every browser plays it, Safari
- * included. The URL is signed for this server's address and expires after some hours (its
- * `expire=` parameter).
+ * Fetch a video's audio as it is, into `dir`, to listen to before (or instead of) downloading it
+ * (preview.ts). m4a first (AAC, which every browser plays, Safari included); no conversion, no
+ * tags, no cover. Resolves to the file's path. yt-dlp does the fetching itself: the stream URL
+ * it can print is refused from some addresses, depending on which YouTube client it used.
  */
-export async function resolveAudioUrl(videoId: string): Promise<{ url: string; ext: string }> {
+export async function fetchPreviewAudio(videoId: string, dir: string): Promise<string> {
   if (!VIDEO_ID.test(videoId)) throw new Error(`not a video id: ${videoId}`);
+  mkdirSync(dir, { recursive: true });
   const proc = Bun.spawn({
-    cmd: [YTDLP, ...baseArgs(), "-f", "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio", "--print", "%(ext)s", "--print", "urls", watchUrl(videoId)],
+    cmd: [
+      YTDLP,
+      ...baseArgs(),
+      "-f",
+      "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/bestaudio",
+      "--paths",
+      dir,
+      "-o",
+      "%(id)s.%(ext)s",
+      "--print",
+      "after_move:filepath",
+      watchUrl(videoId),
+    ],
     stdout: "pipe",
     stderr: "pipe",
   });
-  const timer = setTimeout(() => proc.kill(), RESOLVE_TIMEOUT_MS);
+  const timer = setTimeout(() => proc.kill(), PREVIEW_TIMEOUT_MS);
   try {
     const [out, errText, code] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited]);
-    const [ext = "", url = ""] = out.trim().split("\n").map((line) => line.trim());
-    if (code !== 0 || !/^https:\/\//.test(url)) {
-      throw new Error(`yt-dlp could not find the audio (${code}): ${stripAnsi(errText).trim().split("\n").pop() ?? ""}`);
+    const path = out.trim().split("\n").pop()?.trim() ?? "";
+    if (code !== 0 || !path || !existsSync(path)) {
+      throw new Error(`yt-dlp could not fetch the audio (${code}): ${stripAnsi(errText).trim().split("\n").pop() ?? ""}`);
     }
-    return { url, ext };
+    return path;
   } finally {
     clearTimeout(timer);
   }

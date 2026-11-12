@@ -679,8 +679,12 @@ h2 {
 .result-play.active {
   color: var(--accent);
 }
-.result-play.loading svg {
+.result-play.loading svg,
+.preview-wait {
   animation: preview-wait 1s ease-in-out infinite alternate;
+}
+.preview-wait {
+  color: var(--accent);
 }
 @keyframes preview-wait {
   to {
@@ -688,7 +692,8 @@ h2 {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .result-play.loading svg {
+  .result-play.loading svg,
+  .preview-wait {
     animation: none;
   }
 }

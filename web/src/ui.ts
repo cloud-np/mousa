@@ -398,7 +398,12 @@ function searchResultRow(result: SearchResult, index: number): string {
       <div class="col-main">
         <div class="t-title">${esc(result.title)}</div>
         <div class="t-artist small muted">
-          ${esc(result.artist || result.channel || "")}
+          ${
+            // the server fetches it first (a few seconds): say so, where the eye is
+            mine?.status === "loading"
+              ? `<span class="preview-wait">Loading…</span> · `
+              : ""
+          }${esc(result.artist || result.channel || "")}
           ${result.viewCount ? `· ${fmtCount(result.viewCount)} views` : ""}
         </div>
       </div>

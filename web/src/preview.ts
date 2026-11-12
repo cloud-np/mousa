@@ -1,7 +1,8 @@
 /**
- * Listening to a search result before downloading it. The server relays its audio from
- * YouTube (GET /api/youtube/:videoId/audio, server/src/preview.ts). Nothing is stored, and
- * nothing goes into the library or the queue.
+ * Listening to a search result before downloading it. The server fetches its audio with yt-dlp
+ * into a short-lived cache (GET /api/youtube/:videoId/audio, server/src/preview.ts), which takes
+ * a few seconds the first time: the row says "Loading…" meanwhile. Nothing goes into the library
+ * or the queue.
  *
  * A preview has its own <audio> element, apart from the player's (audio.ts): it is not in the
  * queue, the server's player knows nothing of it, and the other devices see nothing. Starting

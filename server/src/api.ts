@@ -45,7 +45,8 @@ import {
   ytdlpAvailability,
 } from "./downloads.ts";
 import * as player from "./player.ts";
-import { relayPreview } from "./preview.ts";
+import { previewFile } from "./preview.ts";
+import { rangedFile } from "./ranges.ts";
 import {
   bearerToken,
   createDeviceToken,
@@ -382,61 +383,25 @@ function audioFileInfo(track: { id: number; filePath: string }): { size: number;
   };
 }
 
-/** Audio bytes with full HTTP Range support — required for seeking on every client. */
+/** Audio bytes with full HTTP Range support — required for seeking on every client (ranges.ts). */
 on("GET", "/api/tracks/:id/stream", ({ req, params }) => {
   const track = getTrack(Number(params.id));
   if (!track) fail(404, "not_found", "track not found");
   if (!existsSync(track.filePath)) fail(410, "file_missing", "audio file is missing from disk");
 
   const { size, etag, lastModified } = audioFileInfo(track);
-  const file = Bun.file(track.filePath);
-  const type = mimeForRange(track.mime);
-  const baseHeaders: Record<string, string> = {
-    "Content-Type": type,
-    "Accept-Ranges": "bytes",
-    "Cache-Control": "private, max-age=3600",
-    ETag: etag,
-    "Last-Modified": lastModified,
-  };
-
-  // If-Range: resume only the file the client already holds part of. Any other validator
-  // (an older ETag, or a date) means the file changed, so the whole new file goes back.
-  const ifRange = req.headers.get("if-range");
-  const range = ifRange !== null && ifRange.trim() !== etag ? null : req.headers.get("range");
-  if (range) {
-    const match = range.match(/bytes=(\d*)-(\d*)/);
-    if (match) {
-      const hasStart = match[1] !== "";
-      const hasEnd = match[2] !== "";
-      let start = hasStart ? Number(match[1]) : 0;
-      let end = hasEnd ? Number(match[2]) : size - 1;
-      if (!hasStart && hasEnd) {
-        // suffix range: last N bytes
-        start = Math.max(0, size - Number(match[2]));
-        end = size - 1;
-      }
-      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= size) {
-        return new Response("range not satisfiable", {
-          status: 416,
-          headers: { "Content-Range": `bytes */${size}` },
-        });
-      }
-      end = Math.min(end, size - 1);
-      return new Response(file.slice(start, end + 1), {
-        status: 206,
-        headers: {
-          ...baseHeaders,
-          "Content-Range": `bytes ${start}-${end}/${size}`,
-          "Content-Length": String(end - start + 1),
-        },
-      });
-    }
-  }
-
-  return new Response(file, {
-    status: 200,
-    headers: { ...baseHeaders, "Content-Length": String(size) },
-  });
+  return rangedFile(
+    req,
+    track.filePath,
+    size,
+    {
+      "Content-Type": mimeForRange(track.mime),
+      "Cache-Control": "private, max-age=3600",
+      ETag: etag,
+      "Last-Modified": lastModified,
+    },
+    etag,
+  );
 });
 
 on("HEAD", "/api/tracks/:id/stream", ({ params }) => {
@@ -457,16 +422,18 @@ on("HEAD", "/api/tracks/:id/stream", ({ params }) => {
 });
 
 /**
- * A search result's audio, before (or instead of) downloading it: relayed from YouTube, with
- * Range, nothing stored (preview.ts). The web client's "Play" on a song that is not in the
- * library. 503 without yt-dlp; 502 `preview_failed` when YouTube will not give the audio.
+ * A search result's audio, before (or instead of) downloading it: fetched by yt-dlp into a
+ * short-lived cache (preview.ts, not the library) and served with Range. The web client's "Play"
+ * on a song that is not in the library. 503 without yt-dlp; 502 `preview_failed` when YouTube
+ * will not give the audio.
  */
 on("GET", "/api/youtube/:videoId/audio", async ({ req, params }) => {
   const videoId = videoIdOf(params.videoId, "videoId");
   let status = await ytdlpAvailability();
   if (!status.available) status = await checkYtdlp();
   if (!status.available) fail(503, "ytdlp_unavailable", status.error ?? "yt-dlp is not available on this server");
-  return relayPreview(req, videoId);
+  const audio = await previewFile(videoId);
+  return rangedFile(req, audio.path, audio.size, { "Content-Type": audio.mime, "Cache-Control": "private, no-store" });
 });
 
 const IMAGE_TYPES: Record<string, string> = { png: "image/png", webp: "image/webp", gif: "image/gif" };

@@ -1,128 +1,136 @@
 /**
- * Listening to a search result before downloading it: its audio is relayed from YouTube
- * through the server, and nothing is stored.
+ * Listening to a search result before downloading it.
  *
- * yt-dlp turns the video into a direct URL of its audio stream (ytdlp.ts resolveAudioUrl). That
- * URL is signed for the server's address, so the browser cannot fetch it itself: GET
- * /api/youtube/:videoId/audio relays it, passing the browser's Range through. Safari will not
- * play media from a server without byte ranges, and seeking needs them. Upstream is always
- * asked for a range: asked for the whole file, YouTube sends it at playback speed; asked for a
- * range, at full speed.
+ * yt-dlp fetches the video's audio as it is (ytdlp.ts fetchPreviewAudio: m4a first, no
+ * conversion) into a small cache beside the database, and GET /api/youtube/:videoId/audio
+ * serves that file with byte ranges, as a library song is served (ranges.ts). This is not a
+ * download: nothing goes into the library, and the cache forgets a song after TTL_MS, or sooner
+ * once it holds MAX_FILES (oldest first).
  *
- * Resolving takes yt-dlp a couple of seconds, so a URL is kept until a few minutes before it
- * expires (its `expire=` parameter, hours away), and a seek or a replay costs nothing more. A URL
- * that stops working (403/404/410) is resolved again, once.
+ * Why not relay YouTube's own URL, which yt-dlp can print and which would start sooner: it
+ * worked from one machine and was refused (403) from the homeserver, depending on which YouTube
+ * client yt-dlp picked. yt-dlp keeps up with YouTube's changes; a relay of its URLs would break
+ * every time YouTube changed something. The price is the wait: a few seconds (on the homeserver
+ * about 9, nearly all of it yt-dlp talking to YouTube) before the first note, which the web
+ * client shows as "Loading…". Asking again for the same song costs nothing.
  */
-import { fail } from "./util.ts";
-import { resolveAudioUrl } from "./ytdlp.ts";
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { DATA_DIR } from "./config.ts";
+import { fail, log } from "./util.ts";
+import { fetchPreviewAudio } from "./ytdlp.ts";
 
-interface Source {
-  url: string;
+export const PREVIEW_DIR = join(DATA_DIR, "previews");
+/** Songs kept to listen to again (a few MB each). */
+const MAX_FILES = 30;
+/** How long one is kept. */
+const TTL_MS = 6 * 60 * 60_000;
+/** A half-fetched file older than this was left by a fetch that died. */
+const STALE_PART_MS = 10 * 60_000;
+/** yt-dlp runs at once for songs to listen to (more wait their turn). */
+const MAX_PARALLEL = 2;
+const MIME_BY_EXT: Record<string, string> = { m4a: "audio/mp4", mp4: "audio/mp4", webm: "audio/webm", opus: "audio/ogg", ogg: "audio/ogg", mp3: "audio/mpeg" };
+
+export interface PreviewAudio {
+  path: string;
+  size: number;
   mime: string;
-  /** ms since the epoch */
-  expiresAt: number;
 }
 
-type Resolve = (videoId: string) => Promise<{ url: string; ext: string }>;
-type Fetch = (url: string, init: RequestInit) => Promise<Response>;
+type Fetch = (videoId: string, dir: string) => Promise<string>;
 
-/** URLs kept, newest last (one per video listened to). */
-const MAX_KEPT = 64;
-/** A URL this close to its expiry is resolved again rather than used. */
-const EXPIRY_MARGIN_MS = 5 * 60_000;
-/** For a URL that does not say when it expires. */
-const FALLBACK_TTL_MS = 60 * 60_000;
-const MIME_BY_EXT: Record<string, string> = { m4a: "audio/mp4", mp4: "audio/mp4", webm: "audio/webm", opus: "audio/ogg", mp3: "audio/mpeg" };
+let fetchAudio: Fetch = fetchPreviewAudio;
+/** The fetch under way for each song: a second request for it waits for the same one. */
+const pending = new Map<string, Promise<PreviewAudio>>();
+let running = 0;
+const queue: (() => void)[] = [];
 
-let resolve: Resolve = resolveAudioUrl;
-let upstreamFetch: Fetch = (url, init) => fetch(url, init);
-const kept = new Map<string, Source>();
-const resolving = new Map<string, Promise<Source>>();
-
-/** Test hooks: a fake yt-dlp and a fake YouTube. */
-export function setPreviewHooks(hooks: { resolve?: Resolve; fetch?: Fetch }): void {
-  if (hooks.resolve) resolve = hooks.resolve;
-  if (hooks.fetch) upstreamFetch = hooks.fetch;
-  kept.clear();
+/** Test hook: a fake yt-dlp. */
+export function setPreviewFetch(fetch: Fetch): void {
+  fetchAudio = fetch;
 }
 
-/** When a googlevideo URL stops working: its `expire=` (seconds), else an hour from `now`. */
-export function expiryOf(url: string, now = Date.now()): number {
-  let expire = Number.NaN;
-  try {
-    expire = Number(new URL(url).searchParams.get("expire"));
-  } catch {
-    // not a URL: the fallback
-  }
-  return Number.isFinite(expire) && expire > 0 ? expire * 1000 : now + FALLBACK_TTL_MS;
+function isFinished(name: string): boolean {
+  return !name.endsWith(".part") && !name.endsWith(".ytdl") && !name.includes(".temp");
 }
 
-async function sourceFor(videoId: string, fresh: boolean): Promise<Source> {
-  const known = kept.get(videoId);
-  if (!fresh && known && known.expiresAt - EXPIRY_MARGIN_MS > Date.now()) return known;
-  const pending = resolving.get(videoId);
-  if (pending) return pending;
-  const next = resolve(videoId)
-    .then(({ url, ext }) => {
-      const source = { url, mime: MIME_BY_EXT[ext] ?? "audio/mp4", expiresAt: expiryOf(url) };
-      kept.delete(videoId);
-      kept.set(videoId, source);
-      while (kept.size > MAX_KEPT) kept.delete(kept.keys().next().value as string);
-      return source;
-    })
-    .finally(() => resolving.delete(videoId));
-  resolving.set(videoId, next);
-  return next;
+function describe(path: string): PreviewAudio {
+  const ext = path.slice(path.lastIndexOf(".") + 1).toLowerCase();
+  return { path, size: statSync(path).size, mime: MIME_BY_EXT[ext] ?? "audio/mp4" };
 }
 
-/** The browser's Range, when it is one we can pass on (a single `bytes=a-b`). */
-function askedRange(req: Request): string | null {
-  const range = req.headers.get("range")?.trim() ?? "";
-  return /^bytes=\d*-\d*$/.test(range) && range !== "bytes=-" ? range : null;
-}
-
-/** The answer to the browser's request for a video's audio: upstream's bytes, with the headers a media element needs. */
-export async function relayPreview(req: Request, videoId: string): Promise<Response> {
-  const range = askedRange(req);
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let source: Source;
+/** The song's file in the cache, when there is one and it is not too old. */
+function cached(videoId: string): PreviewAudio | null {
+  if (!existsSync(PREVIEW_DIR)) return null;
+  for (const name of readdirSync(PREVIEW_DIR)) {
+    if (!name.startsWith(`${videoId}.`) || !isFinished(name)) continue;
+    const path = join(PREVIEW_DIR, name);
     try {
-      source = await sourceFor(videoId, attempt > 0);
-    } catch (err) {
-      fail(502, "preview_failed", (err as Error).message);
+      if (Date.now() - statSync(path).mtimeMs < TTL_MS) return describe(path);
+    } catch {
+      // gone meanwhile
     }
-    const upstream = await upstreamFetch(source.url, { headers: { Range: range ?? "bytes=0-" }, signal: req.signal });
-    if (attempt === 0 && (upstream.status === 403 || upstream.status === 404 || upstream.status === 410)) {
-      // the URL went stale (expired early, the server's address changed): once more, freshly resolved
-      await upstream.body?.cancel().catch(() => undefined);
-      kept.delete(videoId);
-      continue;
-    }
-    if (upstream.status === 416) {
-      await upstream.body?.cancel().catch(() => undefined);
-      return new Response("range not satisfiable", { status: 416, headers: { "Content-Range": upstream.headers.get("content-range") ?? "bytes */0" } });
-    }
-    if (upstream.status !== 200 && upstream.status !== 206) {
-      await upstream.body?.cancel().catch(() => undefined);
-      fail(502, "preview_failed", `YouTube answered HTTP ${upstream.status}`);
-    }
-    const type = upstream.headers.get("content-type") ?? "";
-    const headers = new Headers({
-      "Content-Type": type.startsWith("audio/") ? type : source.mime,
-      "Accept-Ranges": "bytes",
-      "Cache-Control": "no-store",
-    });
-    const contentRange = upstream.headers.get("content-range");
-    const length = upstream.headers.get("content-length");
-    if (range && upstream.status === 206 && contentRange) {
-      headers.set("Content-Range", contentRange);
-      if (length) headers.set("Content-Length", length);
-      return new Response(upstream.body, { status: 206, headers });
-    }
-    // no range asked for: the whole file, as a plain answer
-    const total = contentRange ? /\/(\d+)\s*$/.exec(contentRange)?.[1] : length;
-    if (total) headers.set("Content-Length", total);
-    return new Response(upstream.body, { status: 200, headers });
   }
-  fail(502, "preview_failed", "YouTube refused the audio twice");
+  return null;
+}
+
+/** Forget what is too old, half-fetched and abandoned, or more than MAX_FILES (oldest first). */
+export function prunePreviews(now = Date.now()): void {
+  if (!existsSync(PREVIEW_DIR)) return;
+  const files: { path: string; mtime: number }[] = [];
+  for (const name of readdirSync(PREVIEW_DIR)) {
+    const path = join(PREVIEW_DIR, name);
+    try {
+      const mtime = statSync(path).mtimeMs;
+      if (!isFinished(name)) {
+        if (now - mtime > STALE_PART_MS) unlinkSync(path);
+        continue;
+      }
+      if (now - mtime > TTL_MS) unlinkSync(path);
+      else files.push({ path, mtime });
+    } catch {
+      // gone meanwhile
+    }
+  }
+  files.sort((a, b) => b.mtime - a.mtime);
+  for (const { path } of files.slice(MAX_FILES)) {
+    try {
+      unlinkSync(path);
+    } catch {
+      // gone meanwhile
+    }
+  }
+}
+
+async function withSlot<T>(work: () => Promise<T>): Promise<T> {
+  if (running >= MAX_PARALLEL) await new Promise<void>((resolve) => queue.push(resolve));
+  running++;
+  try {
+    return await work();
+  } finally {
+    running--;
+    queue.shift()?.();
+  }
+}
+
+/** The song's audio to serve: from the cache, or fetched now (once, however many ask). */
+export async function previewFile(videoId: string): Promise<PreviewAudio> {
+  const ready = cached(videoId);
+  if (ready) return ready;
+  let job = pending.get(videoId);
+  if (!job) {
+    job = withSlot(async () => {
+      mkdirSync(PREVIEW_DIR, { recursive: true });
+      const started = Date.now();
+      const path = await fetchAudio(videoId, PREVIEW_DIR);
+      const audio = describe(path);
+      log("preview", `fetched ${videoId} to listen to (${Math.round(audio.size / 1024)} KB in ${Date.now() - started} ms)`);
+      prunePreviews();
+      return audio;
+    })
+      .catch((err: unknown) => fail(502, "preview_failed", (err as Error).message || String(err)))
+      .finally(() => pending.delete(videoId));
+    pending.set(videoId, job);
+  }
+  return job;
 }

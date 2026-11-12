@@ -1,106 +1,90 @@
 /**
- * Listening to a search result before downloading it (server/src/preview.ts): the audio is
- * relayed from YouTube with the browser's Range, against a fake yt-dlp and a fake YouTube.
+ * Listening to a search result before downloading it (server/src/preview.ts): yt-dlp fetches
+ * the audio into a short-lived cache, served with byte ranges (ranges.ts). Against a fake yt-dlp.
  *
  *   bun test server/test/preview.test.ts
  */
-import { beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-const { expiryOf, relayPreview, setPreviewHooks } = await import("../src/preview.ts");
+const { PREVIEW_DIR, previewFile, prunePreviews, setPreviewFetch } = await import("../src/preview.ts");
+const { rangedFile } = await import("../src/ranges.ts");
 const { handleApi } = await import("../src/api.ts");
 await (await import("../src/auth.ts")).ensureAuthTables();
 
 const AUDIO = new Uint8Array(1000).map((_, i) => i % 256);
-let resolved = 0;
-/** What the fake YouTube was asked, and its answer to the next request (once). */
-let asked: { url: string; range: string | null }[] = [];
-let nextStatus: number | null = null;
+/** How often the fake yt-dlp ran, per video. */
+const fetched = new Map<string, number>();
+let failNext = false;
 
-function fakeYouTube(url: string, init: RequestInit): Promise<Response> {
-  const range = new Headers(init.headers).get("range");
-  asked.push({ url, range });
-  if (nextStatus !== null) {
-    const status = nextStatus;
-    nextStatus = null;
-    return Promise.resolve(new Response("nope", { status }));
+setPreviewFetch(async (videoId, dir) => {
+  fetched.set(videoId, (fetched.get(videoId) ?? 0) + 1);
+  await Bun.sleep(20);
+  if (failNext) {
+    failNext = false;
+    throw new Error("ERROR: [youtube] Video unavailable");
   }
-  const match = /^bytes=(\d*)-(\d*)$/.exec(range ?? "");
-  if (!match) return Promise.resolve(new Response(AUDIO, { headers: { "Content-Type": "audio/mp4", "Content-Length": String(AUDIO.length) } }));
-  const start = Number(match[1] || 0);
-  const end = match[2] ? Math.min(Number(match[2]), AUDIO.length - 1) : AUDIO.length - 1;
-  return Promise.resolve(
-    new Response(AUDIO.slice(start, end + 1), {
-      status: 206,
-      headers: { "Content-Type": "audio/mp4", "Content-Range": `bytes ${start}-${end}/${AUDIO.length}`, "Content-Length": String(end - start + 1) },
-    }),
-  );
-}
-
-function request(range?: string): Request {
-  return new Request("http://localhost/api/youtube/abcdefghijk/audio", { headers: range ? { Range: range } : {} });
-}
-
-beforeEach(() => {
-  resolved = 0;
-  asked = [];
-  nextStatus = null;
-  setPreviewHooks({
-    resolve: async () => {
-      resolved++;
-      return { url: `https://rr1.googlevideo.test/videoplayback?expire=${Math.floor(Date.now() / 1000) + 21600}&n=${resolved}`, ext: "m4a" };
-    },
-    fetch: fakeYouTube,
-  });
+  const path = join(dir, `${videoId}.m4a`);
+  writeFileSync(path, AUDIO);
+  return path;
 });
 
-describe("relaying a video's audio", () => {
-  test("the browser's Range goes through: 206 with the part asked for, typed", async () => {
-    const res = await relayPreview(request("bytes=100-199"), "abcdefghijk");
-    expect(res.status).toBe(206);
-    expect(res.headers.get("content-range")).toBe("bytes 100-199/1000");
-    expect(res.headers.get("content-length")).toBe("100");
-    expect(res.headers.get("content-type")).toBe("audio/mp4");
-    expect(res.headers.get("accept-ranges")).toBe("bytes");
-    expect(new Uint8Array(await res.arrayBuffer())).toEqual(AUDIO.slice(100, 200));
+async function serve(videoId: string, range?: string): Promise<Response> {
+  const audio = await previewFile(videoId);
+  const req = new Request(`http://localhost/api/youtube/${videoId}/audio`, { headers: range ? { Range: range } : {} });
+  return rangedFile(req, audio.path, audio.size, { "Content-Type": audio.mime });
+}
+
+describe("a song to listen to", () => {
+  test("fetched once, then served with byte ranges, typed for Safari", async () => {
+    const first = await serve("aaaaaaaaaaa", "bytes=100-199");
+    expect(first.status).toBe(206);
+    expect(first.headers.get("content-range")).toBe("bytes 100-199/1000");
+    expect(first.headers.get("content-type")).toBe("audio/mp4");
+    expect(new Uint8Array(await first.arrayBuffer())).toEqual(AUDIO.slice(100, 200));
+    // a seek, a replay: from the cache
+    const whole = await serve("aaaaaaaaaaa");
+    expect(whole.status).toBe(200);
+    expect(whole.headers.get("content-length")).toBe("1000");
+    expect(fetched.get("aaaaaaaaaaa")).toBe(1);
   });
 
-  test("no Range asked: YouTube is asked for one all the same (whole, it sends at playback speed), the browser gets a plain 200", async () => {
-    const res = await relayPreview(request(), "abcdefghijk");
-    expect(asked[0]?.range).toBe("bytes=0-");
-    expect(res.status).toBe(200);
-    expect(res.headers.get("content-length")).toBe("1000");
-    expect((await res.arrayBuffer()).byteLength).toBe(1000);
+  test("asked for twice while it is being fetched: one yt-dlp run", async () => {
+    const [a, b] = await Promise.all([previewFile("bbbbbbbbbbb"), previewFile("bbbbbbbbbbb")]);
+    expect(a.path).toBe(b.path);
+    expect(fetched.get("bbbbbbbbbbb")).toBe(1);
   });
 
-  test("yt-dlp runs once per video: seeks and replays reuse the URL", async () => {
-    await (await relayPreview(request("bytes=0-"), "abcdefghijk")).arrayBuffer();
-    await (await relayPreview(request("bytes=500-"), "abcdefghijk")).arrayBuffer();
-    expect(resolved).toBe(1);
-    expect(asked).toHaveLength(2);
+  test("YouTube refusing it is a 502 preview_failed, and the next ask tries again", async () => {
+    failNext = true;
+    await expect(previewFile("ccccccccccc")).rejects.toMatchObject({ status: 502, code: "preview_failed" });
+    expect((await previewFile("ccccccccccc")).size).toBe(1000);
+    expect(fetched.get("ccccccccccc")).toBe(2);
   });
 
-  test("a URL that stopped working is resolved again, once", async () => {
-    await (await relayPreview(request("bytes=0-9"), "abcdefghijk")).arrayBuffer();
-    nextStatus = 403;
-    const res = await relayPreview(request("bytes=0-9"), "abcdefghijk");
-    expect(res.status).toBe(206);
-    expect(resolved).toBe(2);
-    expect(asked.at(-1)?.url).toContain("n=2");
-  });
-
-  test("YouTube failing, or yt-dlp finding nothing, is a 502 preview_failed", async () => {
-    nextStatus = 500;
-    await expect(relayPreview(request(), "abcdefghijk")).rejects.toMatchObject({ status: 502, code: "preview_failed" });
-    setPreviewHooks({
-      resolve: () => Promise.reject(new Error("Video unavailable")),
-      fetch: fakeYouTube,
-    });
-    await expect(relayPreview(request(), "zzzzzzzzzzz")).rejects.toMatchObject({ status: 502, code: "preview_failed" });
-  });
-
-  test("a URL is kept until its expire= (minus a margin)", () => {
-    expect(expiryOf("https://x.test/v?expire=1794502325")).toBe(1794502325000);
-    expect(expiryOf("https://x.test/v", 1000)).toBe(1000 + 60 * 60_000);
+  test("the cache forgets what is old, abandoned half-fetched files, and all but the newest 30", () => {
+    mkdirSync(PREVIEW_DIR, { recursive: true });
+    const now = Date.now();
+    const at = (name: string, ageMs: number) => {
+      const path = join(PREVIEW_DIR, name);
+      writeFileSync(path, "x");
+      const when = (now - ageMs) / 1000;
+      utimesSync(path, when, when);
+    };
+    at("old00000000.m4a", 7 * 60 * 60_000);
+    at("half0000000.m4a.part", 20 * 60_000);
+    at("fresh000000.m4a.part", 60_000);
+    for (let i = 0; i < 35; i++) at(`many${String(i).padStart(7, "0")}.m4a`, (i + 1) * 60_000);
+    prunePreviews(now);
+    const left = readdirSync(PREVIEW_DIR);
+    expect(left).not.toContain("old00000000.m4a");
+    expect(left).not.toContain("half0000000.m4a.part");
+    // a fetch still under way keeps its part file
+    expect(left).toContain("fresh000000.m4a.part");
+    expect(left.filter((name) => !name.endsWith(".part"))).toHaveLength(30);
+    expect(existsSync(join(PREVIEW_DIR, "many0000000.m4a"))).toBe(true);
+    expect(existsSync(join(PREVIEW_DIR, "many0000034.m4a"))).toBe(false);
   });
 });
 
