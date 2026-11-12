@@ -13,6 +13,7 @@
 import type { Playlist, SearchResult } from "../../server/src/types.ts";
 import { coverUrl, type Track } from "./api.ts";
 import { isCached, isQueued, listDownloadState, manifestPlaylist } from "./offline.ts";
+import { isPreviewing } from "./preview.ts";
 import { placeAtPoint, placeBeside, placeUnder } from "./placement.ts";
 import { getState, subscribe } from "./store.ts";
 import { filterWords, textMatches } from "./text-filter.ts";
@@ -86,10 +87,24 @@ function playlistMenu(playlist: Playlist): Menu {
   return { head: { art: cover(null, playlist.name), title: playlist.name, sub: `Playlist · ${songs}` }, entries };
 }
 
+/**
+ * A search result's menu. One not in the library can be listened to first (preview.ts),
+ * downloaded, or added to a playlist, which downloads it into the playlist.
+ */
 function resultMenu(result: SearchResult): Menu {
   const head = { art: cover(result.thumbnailUrl, result.title), title: result.title, sub: result.artist || result.channel || "" };
   if (!result.downloaded || !result.trackId) {
-    return { head, entries: [{ label: "Download", icon: "download", action: "download-video", data: { video: result.videoId } }] };
+    const video = result.videoId;
+    const playing = isPreviewing(video);
+    return {
+      head,
+      entries: [
+        { label: playing ? "Pause" : "Play", icon: playing ? "pause" : "play", action: "preview-video", data: { video }, hint: playing ? undefined : "Not downloaded" },
+        { label: "Download", icon: "download", action: "download-video", data: { video } },
+        SEPARATOR,
+        { label: "Add to playlist", icon: "plus", action: "add-to-playlist", data: { video }, playlists: true },
+      ],
+    };
   }
   const id = result.trackId;
   return {
@@ -345,21 +360,23 @@ function itemsOf(panel: Element): HTMLElement[] {
   return [...panel.querySelectorAll<HTMLElement>(".ctx-item")].filter((item) => !item.hidden);
 }
 
-function playlistsPanel(trackId: string): string {
+/** "Add to playlist ›": songs of the library (`data-tracks`), or a search result (`data-video`, downloaded into it). */
+function playlistsPanel(owner: HTMLElement): string {
   const playlists = getState().playlists;
+  const what = owner.dataset.video ? `data-video="${esc(owner.dataset.video)}"` : `data-tracks="${esc(owner.dataset.id ?? "")}"`;
   return `
     ${
       playlists.length > 6
         ? `<label class="ctx-find">${icon("search")}<input type="search" placeholder="Find a playlist" aria-label="Find a playlist" autocomplete="off" spellcheck="false" /></label>`
         : ""
     }
-    <button class="ctx-item" role="menuitem" data-action="new-playlist-with" data-tracks="${esc(trackId)}">${icon("plus")}<span class="ctx-label">New playlist</span></button>
+    <button class="ctx-item" role="menuitem" data-action="new-playlist-with" ${what}>${icon("plus")}<span class="ctx-label">New playlist</span></button>
     ${playlists.length > 0 ? `<div class="ctx-sep" role="separator"></div>` : ""}
     <div class="ctx-scroll">
       ${playlists
         .map(
           (p) =>
-            `<button class="ctx-item" role="menuitem" data-action="pick-playlist" data-id="${p.id}" data-tracks="${esc(trackId)}" data-name="${esc(p.name)}"><span class="ctx-label">${esc(p.name)}</span></button>`,
+            `<button class="ctx-item" role="menuitem" data-action="pick-playlist" data-id="${p.id}" ${what} data-name="${esc(p.name)}">${icon("playlists")}<span class="ctx-label">${esc(p.name)}</span></button>`,
         )
         .join("")}
       <p class="ctx-none small muted" hidden>No playlist by that name</p>
@@ -379,7 +396,7 @@ function openSub(owner: HTMLElement, focus = false): void {
   sub.setAttribute("role", "menu");
   sub.setAttribute("aria-label", "Add to playlist");
   sub.tabIndex = -1;
-  sub.innerHTML = playlistsPanel(owner.dataset.id ?? "");
+  sub.innerHTML = playlistsPanel(owner);
   open.layer.appendChild(sub);
   const spot = placeBeside(owner.getBoundingClientRect(), open.main.getBoundingClientRect(), { width: sub.offsetWidth, height: sub.offsetHeight }, viewport());
   sub.style.left = `${spot.left}px`;
@@ -454,7 +471,7 @@ export function installMenus(): void {
   // the "⋯" buttons: under themselves on wider screens, the sheet on a phone; a second press closes
   document.addEventListener("click", (event) => {
     const button = (event.target as Element).closest<HTMLElement>(
-      '[data-action="track-menu"], [data-action="playlist-menu"], [data-action="now-playing-menu"], [data-action="sort-menu"], [data-action="queue-sort-menu"]',
+      '[data-action="track-menu"], [data-action="result-menu"], [data-action="playlist-menu"], [data-action="now-playing-menu"], [data-action="sort-menu"], [data-action="queue-sort-menu"]',
     );
     if (!button) return;
     event.preventDefault();
@@ -468,7 +485,7 @@ export function installMenus(): void {
       closeMenu();
       return;
     }
-    const target = button.closest(".track-row") ?? button;
+    const target = button.closest(".track-row, .result-row") ?? button;
     openFloating(menu, button, { keyboard: event.detail === 0, target, opener: button });
   });
 

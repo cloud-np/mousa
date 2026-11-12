@@ -577,6 +577,12 @@ export function streamUrl(trackId: number): string {
   return `/api/tracks/${trackId}/stream${current ? `?token=${encodeURIComponent(current)}` : ""}`;
 }
 
+/** A search result's audio, relayed from YouTube without downloading it (preview.ts). */
+export function previewUrl(videoId: string): string {
+  const current = token();
+  return `/api/youtube/${encodeURIComponent(videoId)}/audio${current ? `?token=${encodeURIComponent(current)}` : ""}`;
+}
+
 /** Cover art for a track: our own cached cover first, then the remote thumbnail. */
 export function coverUrl(track: Pick<Track, "artUrl" | "thumbnailUrl">): string | null {
   if (track.artUrl) {

@@ -92,6 +92,7 @@ import {
 } from "./offline.ts";
 import { prefetchFor } from "./prefetch.ts";
 import { startPlaybackLog } from "./playback-log.ts";
+import { installPreview, togglePreview } from "./preview.ts";
 import { registerServiceWorker } from "./pwa.ts";
 import { installMobile, onTrackSwipe } from "./mobile.ts";
 import { installMenus } from "./menu.ts";
@@ -122,6 +123,7 @@ import { defaultDesc, isTrackSortKey } from "../../server/src/track-sort.ts";
 import {
   closeModal,
   fmtBytes,
+  icon,
   noteSliderInput,
   paintVolume,
   previewSeek,
@@ -152,6 +154,8 @@ subscribe(render);
 installMobile();
 // right-click (and "⋯") menus on songs, playlists and search results; action sheets on a phone
 installMenus();
+// a search result listened to before downloading it: the player pauses for it, and playing again stops it
+installPreview({ playerElement: audio.el, pausePlayer: () => mediaCommands.pause() });
 // a swipe across the playing song: the next / previous buttons' path, inside the touch (iOS);
 // back is always the previous song, never a restart — that song is what slid into view
 onTrackSwipe((step) => {
@@ -832,6 +836,28 @@ async function pickPlaylistForTrack(trackIds: number[]): Promise<void> {
 }
 
 /**
+ * Download a search result — into a playlist too, when one is given (it goes in once it is in the
+ * library). A song the server has already is in this library at once: `ready`, no job.
+ */
+async function downloadResult(videoId: string, playlistId?: number): Promise<{ ready: boolean }> {
+  const result = searchResultFor(videoId);
+  const { jobs, inLibrary = [] } = await api.download({
+    videoIds: [{ videoId, title: result?.title, artist: result?.artist, thumbnailUrl: result?.thumbnailUrl ?? undefined }],
+    ...(playlistId !== undefined ? { playlistId } : {}),
+  });
+  const ready = inLibrary.find((entry) => entry.videoId === videoId);
+  if (jobs.length === 0 && ready) {
+    setState({
+      searchResults: getState().searchResults.map((r) => (r.videoId === videoId ? { ...r, downloaded: true, trackId: ready.trackId } : r)),
+    });
+    await Promise.all([refreshLibrary(), refreshHome()]);
+    return { ready: true };
+  }
+  await refreshDownloads();
+  return { ready: false };
+}
+
+/**
  * Lock screen, headphones, Bluetooth head units and CarPlay all land here. Offline the same
  * buttons drive the local transport — synchronously, inside the handler, which is what lets
  * a locked iPhone change track.
@@ -1100,7 +1126,14 @@ document.addEventListener("click", (event) => {
     }
 
     case "add-to-playlist":
-      if (id !== undefined) void pickPlaylistForTrack([id]);
+      // a search result not in the library: downloaded into the playlist picked
+      if (target.dataset.video) renderPlaylistPicker([], target.dataset.video);
+      else if (id !== undefined) void pickPlaylistForTrack([id]);
+      break;
+
+    // a search result not in the library: listen before downloading it (inside the tap)
+    case "preview-video":
+      if (target.dataset.video) togglePreview(target.dataset.video);
       break;
 
     case "delete-track":
@@ -1204,30 +1237,14 @@ document.addEventListener("click", (event) => {
 
     case "download-video": {
       const videoId = target.dataset.video ?? "";
-      const result = searchResultFor(videoId);
       stopAnd(async () => {
-        const { jobs, inLibrary = [] } = await api.download({
-          videoIds: [
-            {
-              videoId,
-              title: result?.title,
-              artist: result?.artist,
-              thumbnailUrl: result?.thumbnailUrl ?? undefined,
-            },
-          ],
-        });
         // someone else downloaded it already: it is in this library now, nothing to wait for
-        const ready = inLibrary.find((entry) => entry.videoId === videoId);
-        if (jobs.length === 0 && ready) {
-          setState({
-            searchResults: getState().searchResults.map((r) => (r.videoId === videoId ? { ...r, downloaded: true, trackId: ready.trackId } : r)),
-          });
+        const { ready } = await downloadResult(videoId);
+        if (ready) {
           toast("Added to your library", "ok");
-          await Promise.all([refreshLibrary(), refreshHome()]);
           return;
         }
         toast("Queued for download", "ok");
-        await refreshDownloads();
         setState({ view: "downloads" });
       });
       break;
@@ -1548,6 +1565,18 @@ document.addEventListener("click", (event) => {
       break;
 
     case "pick-playlist":
+      if (target.dataset.video) {
+        const videoId = target.dataset.video;
+        const playlistId = Number(target.dataset.id);
+        const name = target.dataset.name ?? "the playlist";
+        stopAnd(async () => {
+          const { ready } = await downloadResult(videoId, playlistId);
+          closeModal();
+          await refreshPlaylistData();
+          toast(ready ? `Added to ${name}` : `Downloading — it goes into ${name} once it's in your library`, "ok");
+        });
+        break;
+      }
       stopAnd(async () => {
         const tracks = (target.dataset.tracks ?? "").split(",").map(Number).filter(Number.isFinite);
         const playlistId = Number(target.dataset.id);
@@ -1566,6 +1595,16 @@ document.addEventListener("click", (event) => {
           toast("Give the playlist a name", "error");
           return;
         }
+        // a search result: a new playlist, and the song downloaded into it (the search stays on screen)
+        const videoId = target.dataset.video;
+        if (videoId) {
+          const playlist = await api.createPlaylist(name);
+          const { ready } = await downloadResult(videoId, playlist.id);
+          closeModal();
+          await refreshPlaylists();
+          toast(ready ? `Added to ${playlist.name}` : `Downloading — it goes into ${playlist.name} once it's in your library`, "ok");
+          return;
+        }
         const tracks = (target.dataset.tracks ?? "").split(",").map(Number).filter(Number.isFinite);
         const playlist = await api.createPlaylist(name, tracks);
         closeModal();
@@ -1580,7 +1619,10 @@ document.addEventListener("click", (event) => {
 
     // a context menu's "Add to playlist › New playlist": a new one with the song in it
     case "new-playlist-with":
-      renderNewPlaylistModal((target.dataset.tracks ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0));
+      renderNewPlaylistModal(
+        (target.dataset.tracks ?? "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0),
+        target.dataset.video,
+      );
       break;
 
     case "create-playlist":
@@ -2194,7 +2236,7 @@ function showConfigHint(): void {
     host.className = "banner error";
     host.innerHTML = `
       <span>This server requires a token. Open it once as <code>${window.location.origin}/?token=…</code>, or</span>
-      <button class="btn small primary" data-action="token-prompt">Enter the token</button>`;
+      <button class="btn small primary" data-action="token-prompt">${icon("key")}<span>Enter the token</span></button>`;
   } else {
     host.className = "banner hidden";
     host.textContent = "";

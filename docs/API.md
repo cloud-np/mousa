@@ -140,6 +140,7 @@ ScanState {
 
 | Method | Path | Notes |
 | --- | --- | --- |
+| GET | `/api/youtube/{videoId}/audio` | A search result's audio, without downloading it: relayed from YouTube (yt-dlp names the URL, kept until it expires), passing the request's `Range` through (`206` + `Content-Range`; without one, a plain `200`). Nothing is stored. Honors `?token=`. `400` for a bad video id, `503 ytdlp_unavailable`, `502 preview_failed` when YouTube will not give the audio. |
 | GET | `/api/tracks/{id}/stream` | Audio bytes. **Must** support HTTP `Range` (respond `206 Partial Content`, `Accept-Ranges: bytes`, `Content-Range`), `HEAD`, and honor `?token=` when the server has a token. Also `Content-Type` from `Track.mime`, and `ETag` + `Last-Modified` on `GET` and `HEAD` (see below). |
 | GET | `/api/tracks/{id}/cover` | JPEG/PNG/WEBP cover art (`Content-Type` from the file), a `307` to the YouTube thumbnail when only that is known, `404` when there is none. |
 

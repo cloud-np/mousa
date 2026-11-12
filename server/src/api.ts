@@ -45,6 +45,7 @@ import {
   ytdlpAvailability,
 } from "./downloads.ts";
 import * as player from "./player.ts";
+import { relayPreview } from "./preview.ts";
 import {
   bearerToken,
   createDeviceToken,
@@ -453,6 +454,19 @@ on("HEAD", "/api/tracks/:id/stream", ({ params }) => {
       "Last-Modified": lastModified,
     },
   });
+});
+
+/**
+ * A search result's audio, before (or instead of) downloading it: relayed from YouTube, with
+ * Range, nothing stored (preview.ts). The web client's "Play" on a song that is not in the
+ * library. 503 without yt-dlp; 502 `preview_failed` when YouTube will not give the audio.
+ */
+on("GET", "/api/youtube/:videoId/audio", async ({ req, params }) => {
+  const videoId = videoIdOf(params.videoId, "videoId");
+  let status = await ytdlpAvailability();
+  if (!status.available) status = await checkYtdlp();
+  if (!status.available) fail(503, "ytdlp_unavailable", status.error ?? "yt-dlp is not available on this server");
+  return relayPreview(req, videoId);
 });
 
 const IMAGE_TYPES: Record<string, string> = { png: "image/png", webp: "image/webp", gif: "image/gif" };

@@ -49,6 +49,11 @@ export interface AppState {
   /** YouTube Music completions for what is in the search box. */
   searchSuggestions: string[];
   searchLoading: boolean;
+  /**
+   * A search result being listened to before it is downloaded (preview.ts): which one, and
+   * whether its audio is still coming, playing or paused. Null when none is.
+   */
+  preview: { videoId: string; status: "loading" | "playing" | "paused" } | null;
   downloads: DownloadJob[];
   downloadsActive: number;
   player: PlayerState | null;
@@ -192,6 +197,7 @@ const state: AppState = {
   searchResults: [],
   searchSuggestions: [],
   searchLoading: false,
+  preview: null,
   downloads: [],
   downloadsActive: 0,
   player: null,

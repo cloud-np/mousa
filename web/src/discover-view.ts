@@ -289,8 +289,8 @@ function renderRoot(state: AppState): string {
              <h2>Nothing to discover yet</h2>
              <p class="muted">Play a few songs, or search YouTube Music and download something — this page fills up from what you listen to.</p>
              <div class="row gap">
-               <button class="btn primary" data-action="set-view" data-view="search">Search YouTube Music</button>
-               <button class="btn" data-action="set-view" data-view="import">Import from Spotify</button>
+               <button class="btn primary" data-action="set-view" data-view="search">${icon("search")}<span>Search YouTube Music</span></button>
+               <button class="btn" data-action="set-view" data-view="import">${icon("import")}<span>Import from Spotify</span></button>
              </div>
            </div>`
         : ""

@@ -177,7 +177,7 @@ select:focus {
 .nav-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  gap: 14px;
   padding: 10px 12px;
   border-radius: var(--radius);
   color: var(--text-dim);
@@ -190,6 +190,15 @@ select:focus {
 .nav-item.active {
   background: var(--bg-raised);
   color: var(--text);
+}
+.nav-item svg {
+  width: 22px;
+  height: 22px;
+  fill: currentColor;
+  flex: none;
+}
+.nav-item .badge {
+  margin-left: auto;
 }
 .badge {
   min-width: 20px;
@@ -654,6 +663,34 @@ h2 {
 }
 .icon-btn.menu-open {
   color: var(--text);
+}
+/* a search result: its "⋯" with the row's hover, as a song's */
+.result-row:hover .row-more,
+.result-row.menu-open .row-more {
+  opacity: 1;
+}
+/* listened to before downloading (preview.ts): lit, with how far it has got along the bottom */
+.result-row.previewing {
+  background:
+    linear-gradient(var(--accent), var(--accent)) no-repeat left bottom / calc(var(--preview-progress, 0) * 100%) 2px,
+    var(--bg-hover);
+}
+.result-row.previewing .t-title,
+.result-play.active {
+  color: var(--accent);
+}
+.result-play.loading svg {
+  animation: preview-wait 1s ease-in-out infinite alternate;
+}
+@keyframes preview-wait {
+  to {
+    opacity: 0.35;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .result-play.loading svg {
+    animation: none;
+  }
 }
 .col-index {
   color: var(--text-dim);
@@ -1274,12 +1311,30 @@ body.queue-dragging * {
 .modal-item:hover {
   background: var(--bg-hover);
 }
+.modal-item svg {
+  width: 18px;
+  height: 18px;
+  fill: var(--text-dim);
+  flex: none;
+}
+.modal-item-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .modal-new {
   display: flex;
   gap: 8px;
 }
 .modal-new input {
   flex: 1;
+  /* gives way to the button beside it (a field will not shrink below its own width unless told) */
+  min-width: 0;
+}
+.modal-new .btn {
+  flex: none;
 }
 
 .toasts {
@@ -1362,6 +1417,10 @@ body.queue-dragging * {
     gap: 6px;
     padding: 8px 11px;
     white-space: nowrap;
+  }
+  .nav-item svg {
+    width: 18px;
+    height: 18px;
   }
   .playlists {
     grid-area: playlists;
@@ -1480,7 +1539,7 @@ body.queue-dragging * {
     display: none;
   }
   .result-row {
-    grid-template-columns: 30px 44px minmax(0, 1fr) auto;
+    grid-template-columns: 30px 44px minmax(0, 1fr) auto auto;
     gap: 10px;
   }
   .result-row .col-duration {
@@ -3130,11 +3189,23 @@ body[data-auth="gate"] .netbar {
   .track-row .col-actions > :not(.row-more),
   .result-row .col-index,
   .result-row .col-badge,
-  .result-row .col-duration {
+  .result-row .col-duration,
+  .result-row .col-actions > :not(.row-more):not(.result-play) {
     display: none;
   }
   .result-row {
     grid-template-columns: 48px minmax(0, 1fr) auto;
+  }
+  /* a search result on a phone: play, and its "⋯" (download and add to playlist are in the sheet) */
+  .result-row .result-play {
+    width: 44px;
+    height: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+  .result-row .result-play svg {
+    width: 22px;
+    height: 22px;
   }
   .track-row:hover,
   .result-row:hover,

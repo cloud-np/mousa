@@ -272,15 +272,15 @@ function paintCurrent(host: HTMLElement | null, current: OfflineStats["downloadi
 function controlsHtml(stats: OfflineStats): string {
   const stop =
     stats.queuedCount > 0
-      ? `<button class="btn small block" data-action="offline-stop">Stop downloading (${stats.queuedCount} left)</button>`
+      ? `<button class="btn small block" data-action="offline-stop">${icon("close")}<span>Stop downloading (${stats.queuedCount} left)</span></button>`
       : "";
   const retry =
-    stats.blockedReason === "storage_full" ? `<button class="btn small block" data-action="offline-retry">Try again</button>` : "";
+    stats.blockedReason === "storage_full" ? `<button class="btn small block" data-action="offline-retry">${icon("refresh")}<span>Try again</span></button>` : "";
 
   // null: the browser cannot say (or keep) it, so there is nothing to offer
   const keep =
     stats.persisted === false
-      ? `<button class="btn small block wrap" data-action="offline-persist">Keep downloads (don't let the browser clear them)</button>`
+      ? `<button class="btn small block wrap" data-action="offline-persist">${icon("offlinePin")}<span>Keep downloads (don't let the browser clear them)</span></button>`
       : "";
 
   const count = `${stats.cachedCount} downloaded song${stats.cachedCount === 1 ? "" : "s"}`;
@@ -291,7 +291,7 @@ function controlsHtml(stats: OfflineStats): string {
            Remove all ${count} from this device and free ${freed}? Your music on the server stays.
          </div>
          <div class="row gap">
-           <button class="btn small danger" data-action="offline-remove-confirm">Remove</button>
+           <button class="btn small danger" data-action="offline-remove-confirm">${icon("trash")}<span>Remove</span></button>
            <button class="btn small ghost" data-action="offline-remove-cancel">Cancel</button>
          </div>
        </div>`

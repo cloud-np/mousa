@@ -121,6 +121,13 @@ const ICON_PATHS: Record<string, string> = {
   // the Theme page (Material's palette, add_photo_alternate)
   palette: '<path d="M12,2C6.49,2,2,6.49,2,12s4.49,10,10,10c1.38,0,2.5-1.12,2.5-2.5c0-0.61-0.23-1.2-0.64-1.67c-0.08-0.1-0.13-0.21-0.13-0.33 c0-0.28,0.22-0.5,0.5-0.5H16c3.31,0,6-2.69,6-6C22,6.04,17.51,2,12,2z M17.5,13c-0.83,0-1.5-0.67-1.5-1.5c0-0.83,0.67-1.5,1.5-1.5 s1.5,0.67,1.5,1.5C19,12.33,18.33,13,17.5,13z M14.5,9C13.67,9,13,8.33,13,7.5C13,6.67,13.67,6,14.5,6S16,6.67,16,7.5 C16,8.33,15.33,9,14.5,9z M5,11.5C5,10.67,5.67,10,6.5,10S8,10.67,8,11.5C8,12.33,7.33,13,6.5,13S5,12.33,5,11.5z M11,7.5 C11,8.33,10.33,9,9.5,9S8,8.33,8,7.5C8,6.67,8.67,6,9.5,6S11,6.67,11,7.5z"/>',
   addImage: '<path d="M19 7v2.99s-1.99.01-2 0V7h-3s.01-1.99 0-2h3V2h2v3h3v2h-3zm-3 4V8h-3V5H5c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-8h-3zM5 19l3-4 2 3 3-4 4 5H5z"/>',
+  // the sidebar and buttons (Material's music_note, playlist_play, move_to_inbox, logout, vpn_key, link)
+  musicNote: '<path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>',
+  playlists: '<path d="M19 9H2v2h17V9zm0-4H2v2h17V5zM2 15h13v-2H2v2zm15-2v6l5-3-5-3z"/>',
+  import: '<path d="M19 3H4.99c-1.11 0-1.98.9-1.98 2L3 19c0 1.1.88 2 1.99 2H19c1.1 0 2-.9 2-2V5c0-1.1-.9-2-2-2zm0 12h-4c0 1.66-1.35 3-3 3s-3-1.34-3-3H4.99V5H19v10zm-3-5h-2V7h-4v3H8l4 4 4-4z"/>',
+  logout: '<path d="M17 7l-1.41 1.41L18.17 11H8v2h10.17l-2.58 2.58L17 17l5-5zM4 5h8V3H4c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h8v-2H4V5z"/>',
+  key: '<path d="M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>',
+  link: '<path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/>',
   // the queue's drag grips (Material's drag_indicator)
   dragHandle: '<path d="M11 18c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm-2-8c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0-6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm6 4c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
 };
@@ -143,16 +150,16 @@ function button(action: string, label: string, extra: Record<string, string | nu
 function renderSidebar(state: AppState): void {
   const nav = document.getElementById("nav");
   if (nav) {
-    const items: { view: AppState["view"]; label: string; badge?: number }[] = [
-      { view: "home", label: "Home" },
-      { view: "discover", label: "Discover" },
-      { view: "search", label: "Search" },
-      { view: "library", label: "Library" },
-      { view: "playlists", label: "Playlists" },
+    const items: { view: AppState["view"]; label: string; icon: string; badge?: number }[] = [
+      { view: "home", label: "Home", icon: "home" },
+      { view: "discover", label: "Discover", icon: "explore" },
+      { view: "search", label: "Search", icon: "search" },
+      { view: "library", label: "Library", icon: "musicNote" },
+      { view: "playlists", label: "Playlists", icon: "playlists" },
       // imports run in the background: the badge says how many are still working
-      { view: "import", label: "Import", badge: state.importJobs.filter(jobWorking).length },
-      { view: "downloads", label: "Downloads", badge: state.downloadsActive },
-      { view: "theme", label: "Theme" },
+      { view: "import", label: "Import", icon: "import", badge: state.importJobs.filter(jobWorking).length },
+      { view: "downloads", label: "Downloads", icon: "download", badge: state.downloadsActive },
+      { view: "theme", label: "Theme", icon: "palette" },
     ];
     setHtml(
       nav,
@@ -160,7 +167,7 @@ function renderSidebar(state: AppState): void {
         .map(
           (item) => `
       <button class="nav-item ${state.view === item.view ? "active" : ""}" data-action="set-view" data-view="${item.view}">
-        <span>${esc(item.label)}</span>
+        ${icon(item.icon)}<span class="nav-label">${esc(item.label)}</span>
         ${item.badge ? `<span class="badge">${item.badge}</span>` : ""}
       </button>`,
         )
@@ -302,8 +309,8 @@ function renderHome(state: AppState): string {
              <h2>Your library is empty</h2>
              <p class="muted">Search YouTube Music and download something, or import a Spotify playlist.</p>
              <div class="row gap">
-               <button class="btn primary" data-action="set-view" data-view="search">Search YouTube Music</button>
-               <button class="btn" data-action="set-view" data-view="import">Import from Spotify</button>
+               <button class="btn primary" data-action="set-view" data-view="search">${icon("search")}<span>Search YouTube Music</span></button>
+               <button class="btn" data-action="set-view" data-view="import">${icon("import")}<span>Import from Spotify</span></button>
              </div>
            </div>`
         : `
@@ -358,12 +365,34 @@ function renderHome(state: AppState): string {
     }`;
 }
 
+/**
+ * A search result: play (a song in the library plays as any other; one that is not is listened
+ * to before downloading, preview.ts), add to a playlist (one not in the library is downloaded
+ * into it), download, and its menu. On a phone, play and the "⋯" (the rest is in the sheet).
+ */
 function searchResultRow(result: SearchResult, index: number): string {
   const badge = result.downloaded
     ? `<span class="pill ok">${icon("check")} In library</span>`
     : `<span class="pill">${result.kind === "song" ? "Song" : "Video"}</span>`;
+  const preview = getState().preview;
+  const mine = preview?.videoId === result.videoId ? preview : null;
+  const sounding = mine !== null && mine.status !== "paused";
+  const inLibrary = result.downloaded && result.trackId !== null;
+  const play = inLibrary
+    ? button("play-track", "Play", { id: result.trackId as number }, "btn small primary result-play", "play")
+    : `<button class="icon-btn result-play${mine ? " active" : ""}${mine?.status === "loading" ? " loading" : ""}" data-action="preview-video" data-video="${esc(result.videoId)}"
+               title="${sounding ? "Pause" : "Play without downloading"}" aria-label="${sounding ? "Pause" : "Play without downloading"}: ${esc(result.title)}">${icon(sounding ? "pause" : "play")}</button>`;
+  const add = inLibrary
+    ? button("add-to-playlist", "Add to playlist", { id: result.trackId as number }, "icon-btn result-add", "plus")
+    : button("add-to-playlist", "Add to playlist (downloads it)", { video: result.videoId }, "icon-btn result-add", "plus");
+  const download = inLibrary
+    ? ""
+    : downloadBlocked()
+      ? `<button class="btn small primary" disabled title="${esc(downloadBlocked())}" aria-label="Download (unavailable)">${icon("download")}</button>`
+      : button("download-video", "Download", { video: result.videoId }, "btn small primary", "download");
+  const more = `<button class="icon-btn row-more" data-action="result-menu" title="More" aria-label="More options for ${esc(result.title)}">${icon("more")}</button>`;
   return `
-    <li class="result-row" data-video="${esc(result.videoId)}">
+    <li class="result-row${mine ? " previewing" : ""}" data-video="${esc(result.videoId)}">
       <span class="col-index">${index + 1}</span>
       <div class="col-art">${art({ artUrl: null, thumbnailUrl: result.thumbnailUrl, title: result.title }, "art art-sm")}</div>
       <div class="col-main">
@@ -375,15 +404,7 @@ function searchResultRow(result: SearchResult, index: number): string {
       </div>
       <div class="col-badge">${badge}</div>
       <div class="col-duration small muted">${fmtDuration(result.durationMs)}</div>
-      <div class="col-actions">
-        ${
-          result.downloaded && result.trackId
-            ? button("play-track", "Play", { id: result.trackId }, "btn small primary", "play")
-            : downloadBlocked()
-              ? `<button class="btn small primary" disabled title="${esc(downloadBlocked())}" aria-label="Download (unavailable)">${icon("download")}</button>`
-              : button("download-video", "Download", { video: result.videoId }, "btn small primary", "download")
-        }
-      </div>
+      <div class="col-actions">${play}${add}${download}${more}</div>
     </li>`;
 }
 
@@ -419,7 +440,7 @@ function renderSearch(state: AppState): string {
     <header class="view-head">
       <div>
         <h1>Search</h1>
-        <p class="muted">Searches the YouTube Music catalogue. Downloading saves the audio to your library.</p>
+        <p class="muted">Searches the YouTube Music catalogue. Play a song to listen before downloading it; downloading saves it to your library.</p>
       </div>
     </header>
 
@@ -539,7 +560,7 @@ function renderPlaylists(state: AppState): string {
         ? `<div class="empty">
              <h2>No playlists yet</h2>
              <p class="muted">Create one, then add songs from your library or search results.</p>
-             <button class="btn primary" data-action="create-playlist-prompt">New playlist</button>
+             <button class="btn primary" data-action="create-playlist-prompt">${icon("plus")}<span>New playlist</span></button>
            </div>`
         : `<div class="card-grid playlist-grid">
              ${playlists
@@ -609,8 +630,8 @@ function renderPlaylist(state: AppState): string {
         <button class="btn primary" data-action="play-all" data-source="playlist" data-id="${playlist.id}">${icon("play")}<span>Play</span></button>
         <button class="btn" data-action="shuffle-play" data-source="playlist" data-id="${playlist.id}">${icon("shuffle")}<span>Shuffle</span></button>
         ${playlistDownloadButton(playlist.id, tracks)}
-        <button class="btn" data-action="rename-playlist" data-id="${playlist.id}">Rename</button>
-        <button class="btn danger" data-action="delete-playlist" data-id="${playlist.id}">Delete</button>
+        <button class="btn" data-action="rename-playlist" data-id="${playlist.id}">${icon("edit")}<span>Rename</span></button>
+        <button class="btn danger" data-action="delete-playlist" data-id="${playlist.id}">${icon("trash")}<span>Delete</span></button>
         <button class="icon-btn" data-action="playlist-menu" data-id="${playlist.id}" title="More options" aria-label="More options for ${esc(playlist.name)}">${icon("more")}</button>
       </div>
     </header>
@@ -746,7 +767,7 @@ function renderDownloads(state: AppState): string {
         <p class="muted">${active.length} active · ${finished.length} finished</p>
       </div>
       <div class="head-actions">
-        <button class="btn" data-action="clear-downloads">Clear finished</button>
+        <button class="btn" data-action="clear-downloads">${icon("trash")}<span>Clear finished</span></button>
       </div>
     </header>
     ${
@@ -773,7 +794,7 @@ const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   home: ["home", "recent", "health"],
   discover: ["discover", "health", "reachable"],
   // the server-only views turn into a "needs the server" page while it is out of reach
-  search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "health", "reachable"],
+  search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "preview", "health", "reachable"],
   library: ["library", "libraryTotal", "librarySort"],
   // (+ what the phone layout's Your Library shortcuts count: songs, imports, downloads)
   playlists: ["playlists", "home", "importJobs", "downloadsActive"],
@@ -1051,7 +1072,7 @@ export function renderDevicesModal({ rename = false }: { rename?: boolean } = {}
   const renameForm = `
       <div class="modal-new device-rename-form">
         <input id="device-name-input" type="text" maxlength="40" value="${esc(thisDevice.name)}" aria-label="This device's name" autocomplete="off" />
-        <button class="btn primary" data-action="save-device-name">Save</button>
+        <button class="btn primary" data-action="save-device-name">${icon("check")}<span>Save</span></button>
       </div>`;
   host.classList.add("open");
   host.innerHTML = `
@@ -1210,7 +1231,7 @@ function buildQueueDrawer(drawer: HTMLElement): void {
         <button class="btn small ghost sort-button queue-sort" data-action="queue-sort-menu" aria-haspopup="menu" title="Sort the songs that come next">Sort${icon("sort")}</button>
         <button class="btn small ghost queue-autoplay" data-action="toggle-autoplay" aria-pressed="false"
                 title="When the queue runs out, keep playing songs picked from your library">Autoplay</button>
-        <button class="btn small ghost queue-clear" data-action="clear-queue" title="Remove every song but the one playing">Clear queue</button>
+        <button class="btn small ghost queue-clear" data-action="clear-queue" title="Remove every song but the one playing">${icon("close")}<span>Clear queue</span></button>
         <button class="icon-btn" data-action="toggle-queue" title="Close (q)" aria-label="Close the queue">${icon("close")}</button>
       </div>
     </header>
@@ -1410,34 +1431,42 @@ export function previewSeek(positionMs: number, durationMs: number): void {
 
 // ---------------------------------------------------------------- playlist picker
 
-export function renderPlaylistPicker(tracks: number[]): void {
+/** What a playlist pick adds: songs of the library (their ids), or a search result (downloaded into it). */
+function pickWhat(tracks: number[], video?: string): string {
+  return video ? `data-video="${esc(video)}"` : `data-tracks="${tracks.join(",")}"`;
+}
+
+/** "Add to…": the account's playlists, and a new one. `video`: a search result, downloaded into the one picked. */
+export function renderPlaylistPicker(tracks: number[], video?: string): void {
   const state = getState();
   const host = document.getElementById("modal");
   if (!host) return;
+  const what = pickWhat(tracks, video);
   host.classList.add("open");
   host.innerHTML = `
     <div class="modal-card">
-      <h2>Add ${tracks.length > 1 ? `${tracks.length} tracks` : "track"} to…</h2>
+      <h2>Add ${tracks.length > 1 ? `${tracks.length} tracks` : video ? "song" : "track"} to…</h2>
+      ${video ? `<p class="small muted">It is downloaded, and goes into the playlist once it is in your library.</p>` : ""}
       <ul class="modal-list">
         ${state.playlists
           .map(
             (p: Playlist) =>
-              `<li><button class="modal-item" data-action="pick-playlist" data-id="${p.id}" data-tracks="${tracks.join(",")}">
-                 ${esc(p.name)} <span class="muted small">${p.trackCount}</span>
+              `<li><button class="modal-item" data-action="pick-playlist" data-id="${p.id}" data-name="${esc(p.name)}" ${what}>
+                 ${icon("playlists")}<span class="modal-item-name">${esc(p.name)}</span> <span class="muted small">${p.trackCount}</span>
                </button></li>`,
           )
           .join("")}
       </ul>
       <div class="modal-new">
         <input id="new-playlist-name" type="text" placeholder="New playlist name" />
-        <button class="btn primary" data-action="create-playlist-for" data-tracks="${tracks.join(",")}">Create</button>
+        <button class="btn primary" data-action="create-playlist-for" ${what}>${icon("plus")}<span>Create</span></button>
       </div>
       <button class="btn ghost" data-action="close-modal">Cancel</button>
     </div>`;
 }
 
 /** A new, empty playlist — or, given tracks (a context menu's "Add to playlist › New playlist"), one with them in it. */
-export function renderNewPlaylistModal(tracks: number[] = []): void {
+export function renderNewPlaylistModal(tracks: number[] = [], video?: string): void {
   const host = document.getElementById("modal");
   if (!host) return;
   host.classList.add("open");
@@ -1447,9 +1476,9 @@ export function renderNewPlaylistModal(tracks: number[] = []): void {
       <div class="modal-new">
         <input id="new-playlist-name" type="text" placeholder="Playlist name" autofocus />
         ${
-          tracks.length > 0
-            ? `<button class="btn primary" data-action="create-playlist-for" data-tracks="${tracks.join(",")}">Create</button>`
-            : `<button class="btn primary" data-action="create-playlist">Create</button>`
+          tracks.length > 0 || video
+            ? `<button class="btn primary" data-action="create-playlist-for" ${pickWhat(tracks, video)}>${icon("plus")}<span>Create</span></button>`
+            : `<button class="btn primary" data-action="create-playlist">${icon("plus")}<span>Create</span></button>`
         }
       </div>
       <button class="btn ghost" data-action="close-modal">Cancel</button>
@@ -1518,8 +1547,8 @@ export function renderAccount(): void {
              <button class="btn ghost small block" data-action="sign-in-prompt">Sign in another way</button>`
           : `<button class="btn primary small block" data-action="sign-in-prompt">Sign in with email</button>`
         : `<div class="account-actions">
-             <button class="btn ghost small" data-action="sign-in-prompt" title="Device token for the car">Car access</button>
-             <button class="btn ghost small" data-action="sign-out">Sign out</button>
+             <button class="btn ghost small" data-action="sign-in-prompt" title="Device token for the car">${icon("key")}<span>Car access</span></button>
+             <button class="btn ghost small" data-action="sign-out">${icon("logout")}<span>Sign out</span></button>
            </div>`
     }`;
 }
@@ -1613,9 +1642,9 @@ export function renderTokenModal(reason: "rejected" | "settings"): void {
       </p>
       <form class="form-col" onsubmit="return false">
         <input id="token-input" type="password" placeholder="Server token" autocomplete="off" autocapitalize="off" spellcheck="false" />
-        <button class="btn primary block" data-action="save-token">Save and reload</button>
+        <button class="btn primary block" data-action="save-token">${icon("check")}<span>Save and reload</span></button>
       </form>
-      ${stored ? `<button class="btn block" data-action="clear-token">Clear the stored token</button>` : ""}
+      ${stored ? `<button class="btn block" data-action="clear-token">${icon("trash")}<span>Clear the stored token</span></button>` : ""}
       <button class="btn ghost block" data-action="close-modal">Close</button>
     </div>`;
   setTimeout(() => (document.getElementById("token-input") as HTMLInputElement | null)?.focus(), 0);
@@ -1703,11 +1732,11 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
                </p>
                <div class="form-row">
                  <input id="device-token-label" type="text" placeholder="Label (e.g. Car)" />
-                 <button class="btn primary" data-action="create-device-token">Create token</button>
+                 <button class="btn primary" data-action="create-device-token">${icon("plus")}<span>Create token</span></button>
                </div>
                <div id="device-token-list" class="small">Loading…</div>
              </div>
-             <button class="btn block" data-action="sign-out">Sign out</button>`
+             <button class="btn block" data-action="sign-out">${icon("logout")}<span>Sign out</span></button>`
           : ""
       }
       ${
