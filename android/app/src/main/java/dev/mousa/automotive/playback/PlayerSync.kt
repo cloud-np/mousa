@@ -48,10 +48,14 @@ class PlayerSync(private val api: MousaApi, private val scope: CoroutineScope) {
     }
 
     /** Server address or token changed: forget what the old one said and reconnect. */
-    fun restart() {
+    /**
+     * Reconnect. [forget] drops the last state first: right for a new server or account, wrong
+     * for a reconnect under a new device name (the screen would blank until the stream answers).
+     */
+    fun restart(forget: Boolean = true) {
         val wasRunning = stream?.isActive == true
         stop()
-        _state.value = null
+        if (forget) _state.value = null
         if (wasRunning) start()
     }
 
@@ -70,7 +74,12 @@ class PlayerSync(private val api: MousaApi, private val scope: CoroutineScope) {
             runCatching { publish(api.action()) }
                 .onFailure {
                     PlayerHolder.log("$label failed: ${it.message}")
-                    if (it is IOException && it !is ApiException) Offline.reportNetworkFailure()
+                    if (it is IOException && it !is ApiException) {
+                        Offline.reportNetworkFailure()
+                    } else {
+                        // the server refused: say why, as the web app's toast does
+                        dev.mousa.automotive.ui.Toasts.show(it.message?.takeIf { m -> m.isNotBlank() } ?: "$label failed")
+                    }
                 }
         }
     }

@@ -409,6 +409,7 @@ private fun ShelfPage(store: DiscoverStore, d: DiscoverState, shelf: Shelf) {
             Column {
                 BackBar(store)
                 ScreenHeader(
+                    phoneTitle = true,
                     title = shelf.title,
                     subtitle = shelf.subtitle,
                     actions = {

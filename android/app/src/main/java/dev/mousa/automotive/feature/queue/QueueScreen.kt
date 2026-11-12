@@ -286,6 +286,7 @@ fun QueueScreen() {
 
     Column(Modifier.fillMaxSize().padding(horizontal = Dims.gutter)) {
         ScreenHeader(
+            phoneTitle = true,
             title = "Queue",
             leading = {
                 IconButton(onClick = { nav.back() }) {

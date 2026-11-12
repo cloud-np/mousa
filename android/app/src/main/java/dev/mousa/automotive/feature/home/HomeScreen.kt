@@ -96,7 +96,8 @@ fun HomeScreen() {
         ) {
             item {
                 Column(Modifier.padding(bottom = 8.dp)) {
-                    Text(greeting(), style = MaterialTheme.typography.displaySmall, color = MousaText)
+                    // the phone's top bar already greets
+                    if (!Dims.phone) Text(greeting(), style = MaterialTheme.typography.displaySmall, color = MousaText)
                     Text(
                         "${data.total} tracks in your library",
                         style = MaterialTheme.typography.bodyMedium,

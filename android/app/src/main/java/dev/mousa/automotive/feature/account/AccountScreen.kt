@@ -105,6 +105,7 @@ fun AccountScreen() {
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = Dims.gutter)) {
         ScreenHeader(
+            phoneTitle = true,
             title = "Account",
             subtitle = if (signedInReal) "Account & car access" else null,
             leading = {
@@ -303,7 +304,7 @@ fun AccountScreen() {
                         deviceName = container.settings.deviceName
                         renaming = false
                         // the server lists devices by the name their stream gave: a new stream, under the new name
-                        container.playerSync.restart()
+                        container.playerSync.restart(forget = false)
                     },
                 ) { Text("Save", color = MousaAccent) }
             },

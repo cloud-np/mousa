@@ -522,14 +522,13 @@ only. It doesn't touch the shared player, so nothing pauses anywhere else.
 **In the car (Android Auto):** install the [Android app](#android-app-android-auto) on the
 phone as well (once). Android Auto then lists **mousa** among the car's media apps:
 
-1. On the phone, open the web app → account → **Car access** → create a device token, and
-   copy it.
-2. Install the APK on the phone, open **mousa**, and in **Settings** enter the server
-   (`https://music.cloud-np.eu`, the default) and paste the token. Keep Tailscale on.
-3. Android Auto hides apps that don't come from the Play Store until you allow them, once:
+1. Install the APK on the phone, open **mousa** and sign in with your email and password (the
+   server is `https://music.cloud-np.eu` by default). The app makes its own device token;
+   *Use a device token instead* takes one from the web app's **Car access**. Keep Tailscale on.
+2. Android Auto hides apps that don't come from the Play Store until you allow them, once:
    Android Auto's settings → tap *Version* about ten times → ⋮ → *Developer settings* →
    **Unknown sources** on.
-4. In the car: Android Auto's media apps → **mousa**: *Recently played*, *Playlists* and
+3. In the car: Android Auto's media apps → **mousa**: *Recently played*, *Playlists* and
    *Songs* to browse, the search button (or "Hey Google, play … on mousa"), and the
    now-playing screen with play/pause and next/previous; the steering-wheel buttons work
    too.
@@ -537,8 +536,8 @@ phone as well (once). Android Auto then lists **mousa** among the car's media ap
 The app is a device of your account like a browser tab, named "<phone model> · app" in the
 device picker. Choosing a song in the car, or pressing play there, moves playback to it, so
 the music comes out of the car; a song started in the web app plays where the web app
-says, and the car shows it. Songs stream from the server: the app has no offline
-downloads, so the car needs a connection (the next song is buffered ahead as it plays).
+says, and the car shows it. Songs downloaded in the app (*Download all* on a playlist, or
+*Download* in a song's menu) play without a connection; the rest stream.
 
 Without the app, the web app on the phone still works in the car: the audio goes to the
 car, and the phone's notification and lock screen control it, but mousa does not appear on
@@ -587,8 +586,8 @@ Nothing is downloaded to a device on its own — songs you have not downloaded s
 Songs the earlier automatic downloads left on a device are removed the first time the new
 version opens; only what you download stays.
 
-Downloads are the web app's: the Android app streams everything, so a song downloaded in
-the web app does not play offline in the car.
+Downloads belong to each app: the Android app keeps its own (in its private storage), so a
+song downloaded in the web app is not offline in the Android app, and the other way round.
 
 ## Configuration
 
@@ -931,9 +930,12 @@ another domain, and that email + password still works with Google enabled alongs
 
 One APK, two uses: on an Android **phone** it is mousa's Android Auto media app (see
 [Install on your phone / in the car](#install-on-your-phone--in-the-car)), and on a car that
-runs **Android Automotive OS** itself it is a full-screen car app. It is a native client
-next to the web app, not a replacement: the phone's own screen in the app is a small
-Compose UI for settings and quick control.
+runs **Android Automotive OS** itself it is a full-screen car app. On the phone it is also a
+full native port of the web client (`feature/`): Home, Discover, Search with previews, Your
+Library, playlists, the queue, Now Playing and the device picker, song and playlist menus,
+Spotify import, Theme, account and device tokens, and offline downloads. It translates the web
+client's phone layout and behaviour one to one, so a change to a web feature has a native
+counterpart to keep in step.
 
 How it plays (`android/app/src/main/java/dev/mousa/automotive/playback/`):
 

@@ -103,7 +103,7 @@ fun DevicePickerSheet(onDismiss: () -> Unit) {
             container.settings.deviceName = name
             thisName = container.settings.deviceName
             // the server lists devices by the name their stream gave: a new stream, under the new name
-            container.playerSync.restart()
+            container.playerSync.restart(forget = false)
             if (playingHere) container.playerSync.command("Rename") { transfer() }
         }
         renaming = false

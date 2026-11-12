@@ -4,6 +4,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -192,17 +194,26 @@ fun formatDuration(ms: Long): String {
  * A screen's title, its subtitle and its buttons. On a car screen they sit in one row; a
  * phone is too narrow for that, so the buttons go under the title.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScreenHeader(
     title: String,
     subtitle: String? = null,
+    /**
+     * On a phone the top bar already says the view's title, so the heading is left out (the
+     * web's phone CSS hides `.view-head h1` the same way). Full-screen pages without the top
+     * bar (queue, account) and sub-pages with their own title keep it.
+     */
+    phoneTitle: Boolean = false,
     leading: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit = {},
 ) {
     val titleBlock: @Composable RowScope.() -> Unit = {
         leading?.invoke()
         Column(Modifier.weight(1f).padding(start = if (leading != null) 6.dp else 0.dp)) {
-            Text(title, style = MaterialTheme.typography.displaySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (!Dims.phone || phoneTitle) {
+                Text(title, style = MaterialTheme.typography.displaySmall, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            }
             if (!subtitle.isNullOrBlank()) {
                 Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = MousaTextDim)
             }
@@ -211,10 +222,11 @@ fun ScreenHeader(
     if (Dims.phone) {
         Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, content = titleBlock)
-            Row(
+            // buttons wrap to a second line rather than squeezing their labels
+            FlowRow(
                 modifier = Modifier.padding(top = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                verticalArrangement = Arrangement.spacedBy(8.dp),
                 content = actions,
             )
         }
