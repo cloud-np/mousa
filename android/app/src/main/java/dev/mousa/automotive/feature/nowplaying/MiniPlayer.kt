@@ -11,8 +11,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.SkipNext
-import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -40,7 +38,7 @@ import dev.mousa.automotive.ui.rememberLivePosition
 
 /**
  * What plays, and where. When another device plays (the web app on a laptop, say), this
- * phone is a remote control: the line says so, and **Play here** moves the music to it.
+ * phone is a remote control: the line says so, and **Listen here** moves the music to it.
  * Tapping it opens Now Playing.
  */
 @Composable
@@ -66,6 +64,7 @@ fun MiniPlayer() {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .trackSwipe(enabled = track != null)
                 .clickable(enabled = track != null) { navigator.open(Route.NowPlaying) }
                 .padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -102,10 +101,7 @@ fun MiniPlayer() {
                 }
             }
             if (elsewhere != null && track != null) {
-                TextButton(onClick = { container.playerSync.command("Listen here") { playHere() } }) { Text("Play here") }
-            }
-            IconButton(onClick = { container.playerSync.command("Previous") { previous() } }, enabled = track != null) {
-                Icon(Icons.Filled.SkipPrevious, contentDescription = "Previous", tint = MousaText)
+                TextButton(onClick = { container.playerSync.command("Listen here") { playHere() } }) { Text("Listen here") }
             }
             IconButton(onClick = { container.playerSync.command("Toggle") { toggle() } }, enabled = track != null) {
                 Icon(
@@ -114,9 +110,6 @@ fun MiniPlayer() {
                     tint = MousaText,
                     modifier = Modifier.size(32.dp),
                 )
-            }
-            IconButton(onClick = { container.playerSync.command("Next") { next() } }, enabled = track != null) {
-                Icon(Icons.Filled.SkipNext, contentDescription = "Next", tint = MousaText)
             }
         }
     }
