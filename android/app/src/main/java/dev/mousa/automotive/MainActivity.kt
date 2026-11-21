@@ -1,8 +1,10 @@
 package dev.mousa.automotive
 
+import android.app.SearchManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.provider.MediaStore
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -49,6 +51,7 @@ class MainActivity : ComponentActivity() {
 
         // make sure the MediaSession exists so the car's media panel can see us
         startService(Intent(this, PlaybackService::class.java))
+        playFromVoice(intent)
 
         setContent {
             MousaTheme {
@@ -56,6 +59,30 @@ class MainActivity : ComponentActivity() {
                     AppRoot(car = { CarApp() })
                 }
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        playFromVoice(intent)
+    }
+
+    /**
+     * "Play road trip on mousa" handed to the app (rather than to the media session): matching
+     * songs from the library, or what was playing for an empty request, moved to this device.
+     */
+    private fun playFromVoice(intent: Intent?) {
+        if (intent?.action != MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return
+        val query = intent.getStringExtra(SearchManager.QUERY).orEmpty().trim()
+        val container = (application as MousaApplication).container
+        container.playerSync.command("Play") {
+            val tracks = if (query.isEmpty()) emptyList() else tracks(limit = 50, query = query).tracks.filter { !it.missing }
+            when {
+                tracks.isNotEmpty() -> playQueue(tracks.map { it.id }, "search", 0)
+                query.isEmpty() -> play()
+                else -> throw dev.mousa.automotive.data.ApiException(404, "not_found", "Nothing matches \"$query\"")
+            }
+            playHere()
         }
     }
 
