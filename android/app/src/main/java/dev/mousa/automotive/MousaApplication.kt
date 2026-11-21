@@ -3,10 +3,22 @@ package dev.mousa.automotive
 import android.app.Application
 import android.content.Context
 import dev.mousa.automotive.data.MousaApi
-import dev.mousa.automotive.playback.PlayerRepository
+import dev.mousa.automotive.playback.PlayerHolder
+import dev.mousa.automotive.feature.theme.startThemeSync
+import dev.mousa.automotive.offline.Offline
+import dev.mousa.automotive.playback.PlayerSync
+import dev.mousa.automotive.state.AppData
+import dev.mousa.automotive.state.DownloadsWatcher
+import dev.mousa.automotive.state.LibraryEvents
+import dev.mousa.automotive.ui.nav.Navigator
+import dev.mousa.automotive.ui.nav.Route
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /** Long-lived collaborators, created once per process. */
 class AppContainer(context: Context) {
@@ -16,8 +28,40 @@ class AppContainer(context: Context) {
     /** Outlives any Activity: downloads, retries and playback callbacks use it. */
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** The server's player, kept in sync for the whole process (not just while a screen is open). */
-    val repository = PlayerRepository(api, appScope)
+    /** The server's player state; its event stream runs while the playback service does. */
+    val playerSync = PlayerSync(api, appScope)
+
+    /** The screen stack; here so it survives the Activity being recreated. */
+    val navigator = Navigator()
+
+    private val _signedIn = MutableStateFlow(settings.token.isNotBlank())
+
+    /** False until the device has a token: the shell shows sign-in instead of the app. */
+    val signedIn: StateFlow<Boolean> = _signedIn.asStateFlow()
+
+    /** Save the server address and device token, reconnect, and reload what the app shows. */
+    fun saveCredentials(serverUrl: String, token: String) {
+        settings.save(serverUrl, token)
+        playerSync.restart()
+        _signedIn.value = settings.token.isNotBlank()
+        if (_signedIn.value) {
+            navigator.tab(Route.Home)
+            appScope.launch { AppData.refreshPlaylists(this@AppContainer) }
+        }
+    }
+
+    /** Forget the token: back to the sign-in screen. */
+    fun signOut() {
+        settings.token = ""
+        playerSync.restart()
+        _signedIn.value = false
+        navigator.tab(Route.Home)
+    }
+
+    init {
+        // the playlists' song counts follow the library
+        appScope.launch { LibraryEvents.changed.collect { if (_signedIn.value) AppData.refreshPlaylists(this@AppContainer) } }
+    }
 }
 
 class MousaApplication : Application() {
@@ -27,5 +71,10 @@ class MousaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         container = AppContainer(this)
+        PlayerHolder.attach(this, container)
+        Offline.init(container)
+        startThemeSync(container)
+        container.appScope.launch { AppData.refreshPlaylists(container) }
+        DownloadsWatcher.start(this, container)
     }
 }

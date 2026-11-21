@@ -1,12 +1,11 @@
 package dev.mousa.automotive
 
-import android.app.SearchManager
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Bundle
-import android.provider.MediaStore
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,81 +16,68 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.media3.common.MediaItem
 import dev.mousa.automotive.playback.PlaybackService
-import dev.mousa.automotive.playback.PlayerHolder
-import dev.mousa.automotive.ui.ConnectionBanner
-import dev.mousa.automotive.ui.MessageBanner
+import dev.mousa.automotive.ui.AppRoot
+import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaBackground
 import dev.mousa.automotive.ui.MousaTheme
 import dev.mousa.automotive.ui.NavRail
 import dev.mousa.automotive.ui.PlayerBar
-import dev.mousa.automotive.ui.ScreenHost
+import dev.mousa.automotive.ui.nav.LocalNavigator
+import dev.mousa.automotive.ui.nav.Route
+import dev.mousa.automotive.ui.nav.RouteHost
 import dev.mousa.automotive.vm.MousaViewModel
-import dev.mousa.automotive.vm.Screen
-import kotlinx.coroutines.launch
 
 /**
- * mousa's own full-screen car UI. It is marked distraction-optimised in the manifest, so the
- * car keeps it open while driving. Playback lives in [PlaybackService] and the process-wide
- * player, so the music and the car's media centre carry on when this screen closes.
+ * Single-activity UI. Launching from the car app grid lands here; playback itself lives in
+ * PlaybackService so it keeps running when this activity goes away. A phone gets the app
+ * shell (ui/Phone.kt); a car screen keeps its side menu and wide player bar.
  */
 class MainActivity : ComponentActivity() {
 
-    private val viewModel: MousaViewModel by viewModels()
+    // only the car layout uses it (lazy: a phone never creates it)
+    private val carViewModel: MousaViewModel by viewModels()
+    private var car = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // the same APK runs on a car screen (Android Automotive OS) and on a phone, which
+        // gets its own layout
+        car = packageManager.hasSystemFeature(PackageManager.FEATURE_AUTOMOTIVE)
+        Dims.phone = !car
+        if (!car) enableEdgeToEdge()
 
-        // the player (and its speakers) exist as soon as mousa is open, and the media session
-        // with it, so the car's media card shows mousa
-        PlayerHolder.player(this)
-        runCatching { startService(Intent(this, PlaybackService::class.java)) }
-        handleVoiceSearch(intent)
+        // make sure the MediaSession exists so the car's media panel can see us
+        startService(Intent(this, PlaybackService::class.java))
 
         setContent {
             MousaTheme {
                 Surface(color = MousaBackground, modifier = Modifier.fillMaxSize()) {
-                    val ui by viewModel.ui.collectAsStateWithLifecycle()
-
-                    BackHandler(enabled = ui.screen != Screen.Home) { viewModel.back() }
-
-                    Box(Modifier.fillMaxSize()) {
-                        Row(Modifier.fillMaxSize()) {
-                            NavRail(ui, onSelect = { viewModel.setScreen(it) })
-                            Column(Modifier.fillMaxHeight().weight(1f)) {
-                                ConnectionBanner(ui, viewModel)
-                                Box(Modifier.weight(1f)) { ScreenHost(ui, viewModel) }
-                                if (ui.screen != Screen.NowPlaying) PlayerBar(ui, viewModel)
-                            }
-                        }
-
-                        ui.message?.let { message ->
-                            MessageBanner(message) { viewModel.clearMessage() }
-                        }
-                    }
+                    AppRoot(car = { CarApp() })
                 }
             }
         }
     }
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        handleVoiceSearch(intent)
-    }
-
-    /** "Play road trip on mousa": a playlist by that name, else matching songs. */
-    private fun handleVoiceSearch(intent: Intent?) {
-        if (intent?.action != MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH) return
-        val query = intent.getStringExtra(SearchManager.QUERY).orEmpty()
-        val catalog = PlayerHolder.catalog(this)
-        (application as MousaApplication).container.appScope.launch {
-            catalog.play(MediaItem.Builder().setMediaId("voice:$query").build())
+    override fun onResume() {
+        super.onResume()
+        if (car) {
+            carViewModel.refreshHealth()
+            carViewModel.refreshLibrary()
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        viewModel.refreshAll()
+    @androidx.compose.runtime.Composable
+    private fun CarApp() {
+        val navigator = LocalNavigator.current
+        val stack by navigator.stack.collectAsStateWithLifecycle()
+        val ui by carViewModel.ui.collectAsStateWithLifecycle()
+        Row(Modifier.fillMaxSize()) {
+            NavRail(stack.last(), onSelect = { navigator.tab(it) })
+            Column(Modifier.fillMaxHeight().weight(1f)) {
+                Box(Modifier.weight(1f)) { RouteHost(stack.last()) }
+                PlayerBar(ui, carViewModel, onQueue = { navigator.tab(Route.Queue) })
+            }
+        }
     }
 }

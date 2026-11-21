@@ -2,57 +2,50 @@ package dev.mousa.automotive
 
 import android.content.Context
 import android.content.SharedPreferences
-import dev.mousa.automotive.data.ApiSettings
+import android.os.Build
 import dev.mousa.automotive.data.MousaApi
 import java.util.UUID
 
-/** Small persisted configuration: where the mousa server lives, its token, and who this car is. */
-class SettingsStore(context: Context) : ApiSettings {
+/** Small persisted configuration: where the mousa server lives, its token, and who we are. */
+class SettingsStore(context: Context) {
 
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences("mousa", Context.MODE_PRIVATE)
 
-    override var serverUrl: String
+    var serverUrl: String
         get() = prefs.getString(KEY_SERVER, MousaApi.DEFAULT_SERVER) ?: MousaApi.DEFAULT_SERVER
         set(value) = prefs.edit().putString(KEY_SERVER, value.trim()).apply()
 
-    override var token: String
+    var token: String
         get() = prefs.getString(KEY_TOKEN, "") ?: ""
         set(value) = prefs.edit().putString(KEY_TOKEN, value.trim()).apply()
 
     /**
-     * This car's id for the server's device list (`X-Mousa-Device`, 8–64 of `A-Za-z0-9_-`).
-     * Made once and kept, so the server recognises the car across restarts.
+     * This install's mousa device id (`X-Mousa-Device`): the server lets exactly one device
+     * play the audio, and tells the others apart by it. Random, made once, kept.
      */
-    override val deviceId: String
-        @Synchronized get() {
-            val stored = prefs.getString(KEY_DEVICE_ID, null)
-            if (stored != null && DEVICE_ID.matches(stored)) return stored
-            val fresh = "car-" + UUID.randomUUID().toString().replace("-", "")
-            prefs.edit().putString(KEY_DEVICE_ID, fresh).apply()
-            return fresh
+    val deviceId: String by lazy {
+        prefs.getString(KEY_DEVICE, null) ?: UUID.randomUUID().toString().replace("-", "").also {
+            prefs.edit().putString(KEY_DEVICE, it).apply()
         }
+    }
 
-    /** What the web app's "Playing on" and device list call this car. */
-    override var deviceName: String
-        get() = prefs.getString(KEY_DEVICE_NAME, null)?.takeIf { it.isNotBlank() } ?: DEFAULT_DEVICE_NAME
-        set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim().take(MAX_NAME)).apply()
+    /** What the web app's device picker shows for this phone ("Pixel 8 · app"). */
+    var deviceName: String
+        get() = prefs.getString(KEY_DEVICE_NAME, null) ?: "${Build.MODEL.ifBlank { "Android" }} · app"
+        set(value) = prefs.edit().putString(KEY_DEVICE_NAME, value.trim().take(60)).apply()
 
-    fun save(serverUrl: String, token: String, deviceName: String = this.deviceName) {
+    fun save(serverUrl: String, token: String) {
         prefs.edit()
             .putString(KEY_SERVER, serverUrl.trim())
             .putString(KEY_TOKEN, token.trim())
-            .putString(KEY_DEVICE_NAME, deviceName.trim().take(MAX_NAME))
             .apply()
     }
 
-    companion object {
-        const val DEFAULT_DEVICE_NAME = "Car"
-        private const val MAX_NAME = 40
-        private val DEVICE_ID = Regex("^[A-Za-z0-9_-]{8,64}$")
-        private const val KEY_SERVER = "server_url"
-        private const val KEY_TOKEN = "token"
-        private const val KEY_DEVICE_ID = "device_id"
-        private const val KEY_DEVICE_NAME = "device_name"
+    private companion object {
+        const val KEY_SERVER = "server_url"
+        const val KEY_TOKEN = "token"
+        const val KEY_DEVICE = "device_id"
+        const val KEY_DEVICE_NAME = "device_name"
     }
 }
