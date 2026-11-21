@@ -494,6 +494,9 @@ object Offline {
     /** Ask now whether the server answers. */
     fun probeNow() = Connectivity.probeSoon()
 
+    /** Ask now and wait: true when the server answers. */
+    suspend fun checkServer(): Boolean = Connectivity.check()
+
     private fun queueChanged() {
         saveQueue()
         publish(force = true)

@@ -11,6 +11,8 @@ import dev.mousa.automotive.data.YtItem
 import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.data.PlaylistCard
+import dev.mousa.automotive.playback.PlayerHolder
+import dev.mousa.automotive.ui.ToastKind
 import dev.mousa.automotive.ui.Toasts
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -83,7 +85,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
     private val playWhenReady = linkedMapOf<String, String>()
     private var watcher: Job? = null
 
-    private fun toast(message: String) = Toasts.show(message)
+    private fun toast(message: String, kind: ToastKind = ToastKind.Info) = Toasts.show(message, kind)
 
     private fun networkError(err: Throwable) = err !is ApiException
 
@@ -116,7 +118,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
             throw err
         } catch (err: Exception) {
             _state.update { it.copy(library = localLibraryShelves(), libraryLocal = true) }
-            if (!networkError(err)) toast("Discover: ${err.message}")
+            if (!networkError(err)) toast("Discover: ${err.message}", ToastKind.Error)
         }
     }
 
@@ -253,19 +255,28 @@ class DiscoverStore private constructor(private val container: AppContainer) {
     /** Play [tracks] as a queue from [startId] (null: the first). */
     fun playTracks(tracks: List<Track>, startId: Long?, context: String) {
         val playable = tracks.filter { !it.missing }
-        if (playable.isEmpty()) return
+        if (playable.isEmpty()) {
+            toast("Nothing to play")
+            return
+        }
         val index = startId?.let { id -> playable.indexOfFirst { it.id == id }.takeIf { it >= 0 } }
             ?: listStartIndex(playable.size, container.playerSync.state.value?.shuffle ?: false)
-        container.playerSync.command("Play") { playQueue(playable.map { it.id }, context, index) }
+        container.playerSync.command("Play", offline = { PlayerHolder.playLocal(playable, startId) }) {
+            playQueue(playable.map { it.id }, context, index)
+        }
     }
 
-    fun playTrack(id: Long) = container.playerSync.command("Play") { playTrack(id) }
+    fun playTrack(id: Long) =
+        container.playerSync.command("Play", offline = { PlayerHolder.playLocalIds(listOf(id), id) }) { playTrack(id) }
 
     /** Play library tracks known only by id (a YouTube list's downloaded songs). */
     fun playIds(ids: List<Long>, context: String) {
-        if (ids.isEmpty()) return
+        if (ids.isEmpty()) {
+            toast("Nothing to play")
+            return
+        }
         val start = listStartIndex(ids.size, container.playerSync.state.value?.shuffle ?: false)
-        container.playerSync.command("Play") { playQueue(ids, context, start) }
+        container.playerSync.command("Play", offline = { PlayerHolder.playLocalIds(ids, null) }) { playQueue(ids, context, start) }
     }
 
     fun playShelf(shelf: Shelf, startId: Long? = null) = playTracks(shelf.tracks, startId, "discover:${shelf.id}")
@@ -275,7 +286,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
             runCatching {
                 val tracks = api.tracks(limit = 1000, query = name).tracks.filter { it.artist == name }
                 playTracks(tracks, null, "artist:$name")
-            }.onFailure { toast("Play: ${it.message}") }
+            }.onFailure { toast("Play: ${it.message}", ToastKind.Error) }
         }
     }
 
@@ -284,7 +295,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
             runCatching {
                 val tracks = api.playlist(id).tracks
                 playTracks(tracks, null, "playlist:$id")
-            }.onFailure { toast("Play: ${it.message}") }
+            }.onFailure { toast("Play: ${it.message}", ToastKind.Error) }
         }
     }
 
@@ -351,7 +362,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
                         playTrack(job.trackId)
                     } else if (job.status == "error" || job.status == "canceled") {
                         playWhenReady.remove(job.videoId)
-                        if (job.status == "error") toast("“$title” could not be downloaded${job.error?.let { ": $it" } ?: ""}")
+                        if (job.status == "error") toast("“$title” could not be downloaded${job.error?.let { ": $it" } ?: ""}", ToastKind.Error)
                     }
                 }
                 markDownloaded(done)
@@ -366,7 +377,7 @@ class DiscoverStore private constructor(private val container: AppContainer) {
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Exception) {
-                toast("$label: ${if (networkError(err)) "The server is out of reach." else err.message}")
+                toast("$label: ${if (networkError(err)) "The server is out of reach." else err.message}", ToastKind.Error)
             }
         }
     }

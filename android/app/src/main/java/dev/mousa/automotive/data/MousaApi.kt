@@ -1,6 +1,7 @@
 package dev.mousa.automotive.data
 
 import dev.mousa.automotive.SettingsStore
+import dev.mousa.automotive.offline.Connectivity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -122,12 +123,34 @@ class MousaApi(private val settings: SettingsStore) {
                 .readTimeout(timeoutMs, TimeUnit.MILLISECONDS)
                 .writeTimeout(if (timeoutMs == 0L) 0 else maxOf(timeoutMs, 20_000L), TimeUnit.MILLISECONDS)
                 .build()
-            call.newCall(request).execute().use { response ->
+            val response = try {
+                call.newCall(request).execute()
+            } catch (error: IOException) {
+                // never got an answer: whether the server is gone, the health probe decides
+                Connectivity.reportFailure()
+                throw error
+            }
+            response.use {
+                noteAnswer(response.code, response.header("Content-Type"))
                 val text = response.body?.string().orEmpty()
                 if (!response.isSuccessful) throw apiError(response.code, text)
                 Reply(response.code, text, response.headers)
             }
         }
+
+    /**
+     * Every answer says whether the server is there (web api.ts): mousa's own answers, errors
+     * included, mean it is; a proxy's 502-504 page means the container is down. Without this,
+     * a moment of "unreachable" held until the next health probe, however many requests went
+     * through meanwhile, and the app stayed in offline mode ("Needs the server").
+     */
+    private fun noteAnswer(code: Int, contentType: String?) {
+        if (code in 502..504 && contentType?.contains("application/json") != true) {
+            Connectivity.reportFailure()
+        } else {
+            Connectivity.reportOk()
+        }
+    }
 
     private suspend fun execute(method: String, path: String, body: String? = null, timeoutMs: Long? = null): String =
         send(request(path, method, body), timeoutMs).text
@@ -760,7 +783,8 @@ class MousaApi(private val settings: SettingsStore) {
                 val path = "/api/player/events?device=${encode(settings.deviceId)}&deviceName=${encode(settings.deviceName)}"
                 val call = streamClient.newCall(request(path, "GET"))
                 call.execute().use { response ->
-                    if (!response.isSuccessful) throw IOException("SSE HTTP ${response.code}")
+                    noteAnswer(response.code, response.header("Content-Type"))
+                    if (!response.isSuccessful) throw ApiException(response.code, "sse", "SSE HTTP ${response.code}")
                     val source = response.body?.source() ?: throw IOException("SSE had no body")
                     backoff = 1_000L
                     // Each frame has its own shape. Decoding a `clock` or `devices` payload as a
@@ -773,6 +797,8 @@ class MousaApi(private val settings: SettingsStore) {
                             line.isEmpty() -> event = "message"
                             line.startsWith("event:") -> event = line.removePrefix("event:").trim()
                             line.startsWith("data:") -> {
+                                // a frame arrived: the server is there (pings included)
+                                Connectivity.reportOk()
                                 val payload = line.removePrefix("data:").trim()
                                 if (payload.isNotEmpty() && payload != "null") frameOf(event, payload)?.let { emit(it) }
                             }
@@ -784,6 +810,7 @@ class MousaApi(private val settings: SettingsStore) {
                 throw cancelled
             } catch (error: Exception) {
                 android.util.Log.w("mousa", "player events: ${error.javaClass.simpleName}: ${error.message}")
+                if (error is IOException && error !is ApiException) Connectivity.reportFailure()
                 delay(backoff)
                 backoff = (backoff * 2).coerceAtMost(15_000L)
             }

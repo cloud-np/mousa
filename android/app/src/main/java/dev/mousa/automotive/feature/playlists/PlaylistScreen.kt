@@ -17,12 +17,13 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DragHandle
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.MoreVert
@@ -63,9 +64,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.PlaylistDetail
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.offline.Offline
+import dev.mousa.automotive.offline.formatBytes
+import dev.mousa.automotive.playback.PlayerHolder
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.state.listStartIndex
 import dev.mousa.automotive.ui.Artwork
@@ -78,12 +82,14 @@ import dev.mousa.automotive.ui.MousaOnAccent
 import dev.mousa.automotive.ui.MousaSurface
 import dev.mousa.automotive.ui.MousaText
 import dev.mousa.automotive.ui.MousaTextDim
+import dev.mousa.automotive.ui.ToastKind
 import dev.mousa.automotive.ui.Toasts
 import dev.mousa.automotive.ui.TrackRowFor
 import dev.mousa.automotive.ui.formatDuration
 import dev.mousa.automotive.ui.menu.Menus
 import dev.mousa.automotive.ui.menu.TrackMenuContext
 import dev.mousa.automotive.ui.nav.LocalContainer
+import dev.mousa.automotive.ui.nav.Route
 import kotlinx.coroutines.launch
 
 private const val MISSING_MESSAGE = "That file is missing right now — it stays listed and plays again once it is back"
@@ -135,7 +141,17 @@ fun PlaylistScreen(id: Long) {
     suspend fun load() {
         runCatching { container.api.playlist(id) }
             .onSuccess { detail = it; notFound = false; dragOrder = null }
-            .onFailure { if (detail == null) notFound = true }
+            .onFailure {
+                if (it is ApiException && it.status == 404) {
+                    // deleted (here or elsewhere): leave the page rather than show stale data (main.ts)
+                    val wasOpen = detail != null
+                    detail = null
+                    notFound = true
+                    if (wasOpen && container.navigator.current == Route.Playlist(id)) container.navigator.back()
+                } else if (detail == null) {
+                    notFound = true
+                }
+            }
     }
 
     // opened, and again whenever the playlists change (a menu removed a song, renamed it, ...)
@@ -166,7 +182,7 @@ fun PlaylistScreen(id: Long) {
         }
         val index = startId?.let { ids.indexOf(it) }?.takeIf { it >= 0 }
             ?: listStartIndex(ids.size, shuffle || player?.shuffle == true)
-        container.playerSync.command("Play playlist") {
+        container.playerSync.command("Play playlist", offline = { PlayerHolder.playLocal(playable, startId) }) {
             playQueue(ids, context_, startIndex = index, shuffle = if (shuffle) true else null)
         }
     }
@@ -334,7 +350,7 @@ fun PlaylistScreen(id: Long) {
                                                     AppData.refreshPlaylists(container)
                                                     Toasts.show("Saved as the playlist's order")
                                                 }
-                                                .onFailure { Toasts.show("Couldn't save the order: ${it.message}") }
+                                                .onFailure { Toasts.show("Couldn't save the order: ${it.message}", ToastKind.Error) }
                                         }
                                     },
                                 )
@@ -372,8 +388,9 @@ fun PlaylistScreen(id: Long) {
         items(visible.size, key = { visible[it].value.id }) { n ->
             val (index, track) = visible[n]
             val held = draggingId == track.id
-            val dragModifier = if (!canDrag) Modifier else Modifier.pointerInput(track.id) {
-                detectDragGesturesAfterLongPress(
+            // the grip at the row's end starts the drag, so a long press is free for the menu
+            val gripModifier = Modifier.pointerInput(track.id) {
+                detectDragGestures(
                     onDragStart = {
                         draggingId = track.id
                         dragOffset = 0f
@@ -383,7 +400,7 @@ fun PlaylistScreen(id: Long) {
                         change.consume()
                         dragOffset += amount.y
                         val infos = listState.layoutInfo.visibleItemsInfo
-                        val me = infos.firstOrNull { it.key == track.id } ?: return@detectDragGesturesAfterLongPress
+                        val me = infos.firstOrNull { it.key == track.id } ?: return@detectDragGestures
                         val center = me.offset + me.size / 2 + dragOffset
                         val target = infos.firstOrNull { it.key != track.id && it.key is Long && center >= it.offset && center < it.offset + it.size }
                         val list = dragOrder?.toMutableList()
@@ -412,7 +429,7 @@ fun PlaylistScreen(id: Long) {
                         if (moved != null && moved.map { it.id } != data.tracks.map { it.id }) {
                             scope.launch {
                                 runCatching { container.api.reorderPlaylist(id, moved.map { it.id }) }
-                                    .onFailure { Toasts.show("Couldn't move the song: ${it.message}") }
+                                    .onFailure { Toasts.show("Couldn't move the song: ${it.message}", ToastKind.Error) }
                                 load()
                                 AppData.refreshPlaylists(container)
                             }
@@ -429,7 +446,6 @@ fun PlaylistScreen(id: Long) {
             }
             Box(
                 Modifier
-                    .then(dragModifier)
                     .zIndex(if (held) 1f else 0f)
                     .graphicsLayer { translationY = if (held) dragOffset else 0f; alpha = if (track.missing) 0.45f else 1f }
                     .then(if (held) Modifier.background(MousaSurface, RoundedCornerShape(12.dp)) else Modifier),
@@ -442,25 +458,18 @@ fun PlaylistScreen(id: Long) {
                     onClick = {
                         if (track.missing) Toasts.show(MISSING_MESSAGE) else playFrom(track.id, false)
                     },
-                    // a long press drags the row while the order can be changed; otherwise it opens the menu
-                    onLongClick = if (canDrag) null else {
-                        { Menus.track(track, TrackMenuContext(playlistId = id, source = "playlist")) }
-                    },
+                    onLongClick = { Menus.track(track, TrackMenuContext(playlistId = id, source = "playlist")) },
+                    // removing is in the song's menu ("Remove from this playlist"), not a button on every row
                     trailing = {
-                        IconButton(onClick = {
-                            scope.launch {
-                                runCatching { container.api.removeFromPlaylist(id, track.id) }
-                                    .onFailure { Toasts.show("Couldn't remove it: ${it.message}") }
-                                load()
-                                AppData.refreshPlaylists(container)
-                            }
-                        }) {
-                            Icon(Icons.Filled.Close, contentDescription = "Remove from playlist", tint = MousaTextDim, modifier = Modifier.size(20.dp))
-                        }
                         IconButton(onClick = {
                             Menus.track(track, TrackMenuContext(playlistId = id, source = "playlist"))
                         }) {
                             Icon(Icons.Filled.MoreVert, contentDescription = "More options", tint = MousaTextDim)
+                        }
+                        if (canDrag) {
+                            Box(gripModifier.size(40.dp), contentAlignment = Alignment.Center) {
+                                Icon(Icons.Filled.DragHandle, contentDescription = "Drag to move", tint = MousaTextDim)
+                            }
                         }
                     },
                 )
@@ -484,8 +493,9 @@ fun PlaylistScreen(id: Long) {
                 TextButton(onClick = {
                     confirmRemove = false
                     if (here.isNotEmpty()) {
+                        val freed = here.sumOf { Offline.localFile(it.id)?.length() ?: 0L }
                         Offline.remove(here.map { it.id })
-                        Toasts.show("Removed ${songCount(here.size)} from this device")
+                        Toasts.show("Removed ${songCount(here.size)} from this device, freeing ${formatBytes(freed)}", ToastKind.Ok)
                     }
                 }) { Text("Remove", color = MousaDanger) }
             },

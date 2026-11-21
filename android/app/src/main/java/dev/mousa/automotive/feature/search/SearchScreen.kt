@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -45,7 +46,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import dev.mousa.automotive.AppContainer
+import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.DownloadItem
+import dev.mousa.automotive.playback.PlayerHolder
 import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.state.LibraryEvents
@@ -59,6 +62,7 @@ import dev.mousa.automotive.ui.MousaText
 import dev.mousa.automotive.ui.MousaTextDim
 import dev.mousa.automotive.ui.ScreenHeader
 import dev.mousa.automotive.ui.SectionHeader
+import dev.mousa.automotive.ui.ToastKind
 import dev.mousa.automotive.ui.Toasts
 import dev.mousa.automotive.ui.TrackRow
 import dev.mousa.automotive.ui.formatDuration
@@ -81,6 +85,8 @@ private object SearchModel {
     var suggestions by mutableStateOf<List<String>>(emptyList())
     var loading by mutableStateOf(false)
     var failed by mutableStateOf<String?>(null)
+    /** The request never reached a server that was reachable a moment ago: not "No results". */
+    var unreachable by mutableStateOf(false)
     /** Query the shown results answer, for the "No results" text. */
     var searched by mutableStateOf("")
     var downloadBlocked by mutableStateOf("")
@@ -97,6 +103,7 @@ private object SearchModel {
             suggestions = emptyList()
             loading = false
             failed = null
+            unreachable = false
             searched = ""
             return
         }
@@ -124,12 +131,19 @@ private object SearchModel {
         suggestions = emptyList()
         loading = false
         failed = null
+        unreachable = false
         searched = ""
+    }
+
+    fun retry(container: AppContainer) {
+        val value = query.trim()
+        if (value.isNotEmpty()) submit(container, value)
     }
 
     private suspend fun search(container: AppContainer, value: String) {
         loading = true
         failed = null
+        unreachable = false
         try {
             val response = container.api.search(value, 20)
             // only the query still in the box may write results
@@ -139,11 +153,17 @@ private object SearchModel {
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
+        } catch (e: ApiException) {
+            // ApiException is an IOException too: the server answered, with an error
+            failed = e.message
+            Toasts.show("Search failed: ${e.message}", ToastKind.Error)
         } catch (e: IOException) {
-            // offline: the banner already says why nothing comes back
+            // offline: the banner already says why nothing comes back; with the server
+            // reachable the failure is its own state, not an empty result (main.ts search)
+            if (Offline.serverReachable.value) unreachable = true
         } catch (e: Exception) {
             failed = e.message ?: "unknown error"
-            Toasts.show("Search failed: ${e.message}")
+            Toasts.show("Search failed: ${e.message}", ToastKind.Error)
         } finally {
             loading = false
         }
@@ -255,7 +275,7 @@ fun SearchScreen() {
                     navigator.open(Route.Downloads)
                 }
             } catch (e: Exception) {
-                Toasts.show("Download failed: ${e.message}")
+                Toasts.show("Download failed: ${e.message}", ToastKind.Error)
             }
         }
     }
@@ -325,12 +345,17 @@ fun SearchScreen() {
                 Box(Modifier.fillMaxWidth().padding(vertical = 40.dp), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         val failed = SearchModel.failed
-                        Text(if (failed != null) "Search failed" else "No results", style = MaterialTheme.typography.headlineSmall)
-                        Text(
-                            failed ?: "Nothing on YouTube Music matched “${query.trim()}”.",
-                            color = if (failed != null) MousaDanger else MousaTextDim,
-                            modifier = Modifier.padding(top = 6.dp),
-                        )
+                        if (SearchModel.unreachable) {
+                            Text("Can't reach the server — try again", style = MaterialTheme.typography.headlineSmall)
+                            TextButton(onClick = { SearchModel.retry(container) }) { Text("Retry", color = MousaAccent) }
+                        } else {
+                            Text(if (failed != null) "Search failed" else "No results", style = MaterialTheme.typography.headlineSmall)
+                            Text(
+                                failed ?: "Nothing on YouTube Music matched “${query.trim()}”.",
+                                color = if (failed != null) MousaDanger else MousaTextDim,
+                                modifier = Modifier.padding(top = 6.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -379,7 +404,9 @@ private fun ResultRow(result: SearchResult, downloadBlocked: String, onDownload:
     }
 
     fun play() {
-        if (inLibrary) container.playerSync.command("Play") { playTrack(trackId!!) }
+        if (inLibrary) {
+            container.playerSync.command("Play", offline = { PlayerHolder.playLocalIds(listOf(trackId!!), trackId) }) { playTrack(trackId!!) }
+        }
         else Preview.toggle(context, container, result.videoId)
     }
 
@@ -416,16 +443,19 @@ private fun ResultRow(result: SearchResult, downloadBlocked: String, onDownload:
                         )
                     }
                 }
-                IconButton(onClick = {
-                    // one not in the library is downloaded into the playlist picked
-                    if (inLibrary) Menus.pickPlaylist(listOf(trackId!!))
-                    else Menus.pickPlaylist(emptyList(), video = result)
-                }) {
-                    Icon(
-                        Icons.Filled.Add,
-                        if (inLibrary) "Add to playlist" else "Add to playlist (downloads it)",
-                        tint = MousaTextDim,
-                    )
+                // a phone row has no room for a button per action: "Add" is in the ⋮ menu there
+                if (!Dims.phone) {
+                    IconButton(onClick = {
+                        // one not in the library is downloaded into the playlist picked
+                        if (inLibrary) Menus.pickPlaylist(listOf(trackId!!))
+                        else Menus.pickPlaylist(emptyList(), video = result)
+                    }) {
+                        Icon(
+                            Icons.Filled.Add,
+                            if (inLibrary) "Add to playlist" else "Add to playlist (downloads it)",
+                            tint = MousaTextDim,
+                        )
+                    }
                 }
                 IconButton(onClick = { Menus.video(result) }) {
                     Icon(Icons.Filled.MoreVert, "More options for ${result.title}", tint = MousaTextDim)

@@ -11,6 +11,7 @@ import dev.mousa.automotive.data.PlaylistDetail
 import dev.mousa.automotive.data.PlayerState
 import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.playback.PlayerHolder
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -128,32 +129,25 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
             .onFailure { /* keep the previous list; downloads are not critical */ }
     }
 
-    private fun playerAction(label: String, action: suspend () -> PlayerState) {
-        viewModelScope.launch {
-            try {
-                applyServerState(action())
-            } catch (error: Throwable) {
-                report(error)
-                _ui.update { it.copy(message = "$label failed: ${error.message}") }
-            }
-        }
-    }
-
     // ------------------------------------------------------------ transport
 
-    /** Play/pause sent as what it means (remote controls never send toggle; see docs/API.md). */
-    fun toggle() {
-        val playing = _ui.value.player?.isPlaying ?: false
-        playerAction("Play/pause") { if (playing) api.pause() else api.play() }
-    }
+    // The car's player bar presses what the phone's do: they act on the player at once where it
+    // plays, and keep working offline (PlayerHolder, PlayerSync.command).
 
-    /** "Listen here": move playback to this phone. */
-    fun listenHere() = playerAction("Listen here") { api.playHere() }
-    fun next() = playerAction("Next") { api.next() }
-    fun previous() = playerAction("Previous") { api.previous() }
-    fun seek(positionMs: Long) = playerAction("Seek") { api.seek(positionMs) }
-    fun setVolume(volume: Float) = playerAction("Volume") { api.setVolume(volume) }
-    fun toggleShuffle() = playerAction("Shuffle") { api.setShuffle(!(_ui.value.player?.shuffle ?: false)) }
+    /** Play/pause as shown (remote controls never send toggle; see docs/API.md). Main thread. */
+    fun toggle() = PlayerHolder.pressToggle()
+
+    /** "Listen here": move playback to this device. */
+    fun listenHere() = container.playerSync.command("Listen here") { playHere() }
+    fun next() = PlayerHolder.pressNext()
+    fun previous() = PlayerHolder.pressPrevious(skip = false)
+    fun seek(positionMs: Long) = PlayerHolder.seek(positionMs)
+    fun setVolume(volume: Float, commit: Boolean = true) = PlayerHolder.setVolume(volume, commit)
+    fun setMuted(muted: Boolean) = PlayerHolder.setMuted(muted)
+    fun toggleShuffle() {
+        val shuffle = !(_ui.value.player?.shuffle ?: false)
+        container.playerSync.command("Shuffle") { setShuffle(shuffle) }
+    }
     fun cycleRepeat() {
         val current = _ui.value.player?.repeat ?: "off"
         val next = when (current) {
@@ -161,10 +155,10 @@ class MousaViewModel(application: Application) : AndroidViewModel(application) {
             "all" -> "one"
             else -> "off"
         }
-        playerAction("Repeat") { api.setRepeat(next) }
+        container.playerSync.command("Repeat") { setRepeat(next) }
     }
 
-    fun queueAdd(trackId: Long) = playerAction("Queue") { api.queueAdd(trackId, next = true) }
+    fun queueAdd(trackId: Long) = container.playerSync.command("Queue") { queueAdd(trackId, next = true) }
 
     // ------------------------------------------------------------ library & playback
 

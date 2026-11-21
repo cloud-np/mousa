@@ -2,6 +2,7 @@ package dev.mousa.automotive.feature.queue
 
 import dev.mousa.automotive.AppContainer
 import dev.mousa.automotive.feature.home.MISSING_MESSAGE
+import dev.mousa.automotive.playback.PlayerHolder
 import dev.mousa.automotive.ui.Toasts
 
 /**
@@ -23,5 +24,8 @@ fun jumpInQueue(container: AppContainer, index: Int) {
     val stillQueued = (if (picked >= 0) queuedMine.drop(picked + 1) else queuedMine).filter { !it.track.missing }
     val after = ordered.drop(at + 1).filter { !it.track.missing && it !in queuedMine }
     val ids = (listOf(target) + stillQueued + after).map { it.track.id }
-    container.playerSync.command("Jump") { playQueue(ids, state.context, startIndex = 0, keepOrder = true, queued = stillQueued.size) }
+    // offline: only move to it, rebuilding the queue needs the server (web main.ts jump)
+    container.playerSync.command("Jump", offline = { PlayerHolder.localJump(index) }) {
+        playQueue(ids, state.context, startIndex = 0, keepOrder = true, queued = stillQueued.size)
+    }
 }

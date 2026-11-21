@@ -375,7 +375,6 @@ fun QueueScreen() {
                                     entry = entry,
                                     coverUrl = container.api.coverUrl(entry.item.track),
                                     onJump = { jump(entry.item.index) },
-                                    onRemove = { send("Remove") { queueRemove(entry.item.index) } },
                                     onMenu = { Menus.track(entry.item.track, TrackMenuContext(queueIndex = entry.item.index, source = "queue", current = entry.current)) },
                                     gripModifier = Modifier.pointerInput(entry.item.index) {
                                         detectDragGestures(
@@ -454,7 +453,6 @@ private fun QueueRow(
     entry: Entry.Row,
     coverUrl: String?,
     onJump: () -> Unit,
-    onRemove: () -> Unit,
     onMenu: () -> Unit,
     gripModifier: Modifier,
 ) {
@@ -468,11 +466,6 @@ private fun QueueRow(
             onClick = onJump,
             onLongClick = onMenu,
             trailing = {
-                if (entry.removable) {
-                    IconButton(onClick = onRemove, modifier = Modifier.size(40.dp)) {
-                        Icon(Icons.Filled.Close, contentDescription = "Remove ${track.title} from the queue", tint = MousaTextDim)
-                    }
-                }
                 IconButton(onClick = onMenu, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.Filled.MoreVert, contentDescription = "More", tint = MousaTextDim)
                 }

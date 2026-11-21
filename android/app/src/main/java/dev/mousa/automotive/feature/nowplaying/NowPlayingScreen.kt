@@ -1,6 +1,7 @@
 package dev.mousa.automotive.feature.nowplaying
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -18,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -49,6 +51,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -69,6 +73,8 @@ import dev.mousa.automotive.ui.menu.TrackMenuContext
 import dev.mousa.automotive.ui.nav.LocalContainer
 import dev.mousa.automotive.ui.nav.LocalNavigator
 import dev.mousa.automotive.ui.nav.Route
+import dev.mousa.automotive.playback.PlayerHolder
+import dev.mousa.automotive.ui.rememberHeldValue
 import dev.mousa.automotive.ui.rememberLivePosition
 
 /** The phone's Now Playing sheet: the cover (its colours behind everything), the controls, the devices. */
@@ -85,9 +91,15 @@ fun NowPlayingScreen() {
     val duration = (player?.durationMs ?: 0L).coerceAtLeast(1L)
     val cover = track?.let { container.api.coverUrl(it) }
     var showDevices by remember { mutableStateOf(false) }
-    var seeking by remember { mutableStateOf<Float?>(null) }
-    var volumeDrag by remember { mutableStateOf<Float?>(null) }
+    // the sliders keep what the user set until the server's state shows it (no snapping back)
+    val seeking = rememberHeldValue((position.toFloat() / duration).coerceIn(0f, 1f), tolerance = 2000f / duration)
+    val serverVolume = if (player?.muted == true) 0f else (player?.volume ?: 0.8f)
+    val volume = rememberHeldValue(serverVolume, tolerance = 0.02f)
     val enabled = track != null
+    val stopped = stoppedQueueSize(player)
+    // nobody plays it: any device can take it
+    val unclaimed = track != null && player?.isPlaying == true && player?.activeDevice == null
+    val closeDistance = with(LocalDensity.current) { 96.dp.toPx() }
     val sliderColors = SliderDefaults.colors(
         thumbColor = MousaAccentBright,
         activeTrackColor = MousaAccentBright,
@@ -107,7 +119,20 @@ fun NowPlayingScreen() {
         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)))
 
         Column(
-            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(horizontal = 24.dp),
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                // a swipe down closes the sheet (web mobile.ts)
+                .pointerInput(Unit) {
+                    var pulled = 0f
+                    detectVerticalDragGestures(
+                        onDragStart = { pulled = 0f },
+                        onDragEnd = { if (pulled > closeDistance) navigator.back() },
+                        onVerticalDrag = { _, dy -> pulled += dy },
+                    )
+                }
+                .padding(horizontal = 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -138,20 +163,43 @@ fun NowPlayingScreen() {
             Spacer(Modifier.height(16.dp))
 
             Column(Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        track?.title ?: if (stopped > 0) "Stopped" else "Nothing playing",
+                        style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
+                        color = MousaText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (track != null) {
+                        IconButton(onClick = { Menus.pickPlaylist(listOf(track.id)) }) {
+                            Icon(Icons.Filled.Add, "Add to playlist", tint = MousaText)
+                        }
+                    }
+                }
                 Text(
-                    track?.title ?: "Nothing playing",
-                    style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
-                    color = MousaText,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    if (track == null) "Pick something from your library" else track.artist.ifBlank { "Unknown" },
+                    when {
+                        track != null -> track.artist.ifBlank { "Unknown" }
+                        stopped > 0 -> "$stopped ${if (stopped == 1) "track" else "tracks"} queued — press play to start again"
+                        else -> "Pick something from your library"
+                    },
                     style = MaterialTheme.typography.bodyLarge,
                     color = MousaTextDim,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (unclaimed) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Not playing on any device",
+                            color = MousaAccentBright,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(onClick = { container.playerSync.command("Listen here") { playHere() } }) { Text("Listen here") }
+                    }
+                }
                 if (elsewhere != null && track != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Filled.Speaker, null, tint = MousaAccentBright, modifier = Modifier.size(16.dp))
@@ -169,18 +217,14 @@ fun NowPlayingScreen() {
             }
 
             Slider(
-                value = seeking ?: (position.toFloat() / duration).coerceIn(0f, 1f),
-                onValueChange = { seeking = it },
-                onValueChangeFinished = {
-                    val f = seeking
-                    seeking = null
-                    if (f != null) container.playerSync.command("Seek") { seek((f * duration).toLong()) }
-                },
+                value = seeking.shown((position.toFloat() / duration).coerceIn(0f, 1f)),
+                onValueChange = { seeking.drag(it) },
+                onValueChangeFinished = { seeking.release()?.let { PlayerHolder.seek((it * duration).toLong()) } },
                 enabled = enabled,
                 colors = sliderColors,
             )
             Row(Modifier.fillMaxWidth()) {
-                Text(formatDuration(seeking?.let { (it * duration).toLong() } ?: position), style = MaterialTheme.typography.bodySmall, color = MousaTextDim, modifier = Modifier.weight(1f))
+                Text(formatDuration(seeking.value?.let { (it * duration).toLong() } ?: position), style = MaterialTheme.typography.bodySmall, color = MousaTextDim, modifier = Modifier.weight(1f))
                 Text(formatDuration(player?.durationMs ?: 0L), style = MaterialTheme.typography.bodySmall, color = MousaTextDim)
             }
 
@@ -188,18 +232,17 @@ fun NowPlayingScreen() {
                 IconButton(onClick = { container.playerSync.command("Shuffle") { setShuffle(player?.shuffle != true) } }) {
                     Icon(Icons.Filled.Shuffle, "Shuffle", tint = if (player?.shuffle == true) MousaAccentBright else MousaText)
                 }
-                IconButton(onClick = { container.playerSync.command("Previous") { previous() } }, enabled = enabled) {
+                IconButton(onClick = { PlayerHolder.pressPrevious(skip = false) }, enabled = enabled) {
                     Icon(Icons.Filled.SkipPrevious, "Previous", tint = MousaText, modifier = Modifier.size(36.dp))
                 }
-                IconButton(onClick = { container.playerSync.command("Toggle") { toggle() } }, enabled = enabled, modifier = Modifier.size(68.dp)) {
-                    Icon(
-                        if (player?.isPlaying == true) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        if (player?.isPlaying == true) "Pause" else "Play",
-                        tint = MousaText,
-                        modifier = Modifier.size(56.dp),
-                    )
-                }
-                IconButton(onClick = { container.playerSync.command("Next") { next() } }, enabled = enabled) {
+                PlayPauseButton(
+                    playing = player?.isPlaying == true,
+                    enabled = canPlay(player),
+                    tint = MousaText,
+                    iconSize = 56.dp,
+                    modifier = Modifier.size(68.dp),
+                )
+                IconButton(onClick = { PlayerHolder.pressNext() }, enabled = enabled) {
                     Icon(Icons.Filled.SkipNext, "Next", tint = MousaText, modifier = Modifier.size(36.dp))
                 }
                 val repeat = player?.repeat ?: "off"
@@ -217,7 +260,7 @@ fun NowPlayingScreen() {
 
             // volume is the account's, shared by every device
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { container.playerSync.command("Mute") { setMuted(player?.muted != true) } }) {
+                IconButton(onClick = { PlayerHolder.setMuted(player?.muted != true) }) {
                     Icon(
                         if (player?.muted == true) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                         if (player?.muted == true) "Unmute" else "Mute",
@@ -225,13 +268,13 @@ fun NowPlayingScreen() {
                     )
                 }
                 Slider(
-                    value = volumeDrag ?: if (player?.muted == true) 0f else (player?.volume ?: 0.8f),
-                    onValueChange = { volumeDrag = it },
-                    onValueChangeFinished = {
-                        val v = volumeDrag
-                        volumeDrag = null
-                        if (v != null) container.playerSync.command("Volume") { setVolume(v) }
+                    value = volume.shown(serverVolume),
+                    onValueChange = {
+                        volume.drag(it)
+                        // heard while dragging on the phone that plays; sent when the finger lifts
+                        PlayerHolder.setVolume(it, commit = false)
                     },
+                    onValueChangeFinished = { volume.release()?.let { PlayerHolder.setVolume(it, commit = true) } },
                     colors = sliderColors,
                     modifier = Modifier.weight(1f),
                 )

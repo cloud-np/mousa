@@ -8,6 +8,7 @@ import dev.mousa.automotive.feature.theme.startThemeSync
 import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.playback.PlayerSync
 import dev.mousa.automotive.state.AppData
+import dev.mousa.automotive.state.DownloadsWatcher
 import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.ui.nav.Navigator
 import dev.mousa.automotive.ui.nav.Route
@@ -74,5 +75,6 @@ class MousaApplication : Application() {
         Offline.init(container)
         startThemeSync(container)
         container.appScope.launch { AppData.refreshPlaylists(container) }
+        DownloadsWatcher.start(this, container)
     }
 }

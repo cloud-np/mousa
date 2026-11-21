@@ -13,6 +13,7 @@ import androidx.media3.common.MediaMetadata
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import dev.mousa.automotive.AppContainer
 import dev.mousa.automotive.data.ApiException
@@ -27,8 +28,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.io.IOException
@@ -56,6 +61,14 @@ import kotlin.math.abs
  * local-player.ts): play/pause/next/previous act on ExoPlayer, skipping songs that are not
  * downloaded, and what happened is handed back through `/sync` (or `/play`) when the server
  * answers again. Downloaded songs play from their file ([Offline.localFile]) whatever the mode.
+ *
+ * Presses on the phone that plays act on ExoPlayer at once and go to the server alongside
+ * ([pressPlay], [pressPause], [pressNext], [pressPrevious], [seek], [setVolume]), as the web
+ * client's do; the server's answer then names what is already heard. And a state is not a
+ * reason to move a playing ExoPlayer: only one that moved playback (a seek, another song,
+ * play/pause, by anyone) is followed (web audio-policy.ts driftAction). Before, every state
+ * seeked the player to the server's clock, which runs ahead of the audio while a song buffers:
+ * the music and the seek bar jumped back and forth.
  */
 @OptIn(UnstableApi::class)
 object PlayerHolder {
@@ -81,6 +94,27 @@ object PlayerHolder {
     /** Songs skipped in a row because they would not play; reset by one that plays. */
     private var errorSkips = 0
 
+    /** Network errors on the current song retried in place before it is given up on; reset by one that plays. */
+    private var errorRetries = 0
+    private var retryJob: Job? = null
+
+    /** What this phone last told the server with `/sync`: its echo must not seek the player back. */
+    private class Sent(val trackId: Long, val queueIndex: Int, val isPlaying: Boolean, val positionMs: Long, val at: Long)
+
+    private var lastSent: Sent? = null
+    private var lastReportAt = 0L
+
+    /** The user moved the position here: (target, until). States that don't show it yet leave the player alone. */
+    private var seekHold: Pair<Long, Long>? = null
+
+    /** The user set the volume here: (level, until). States that don't show it yet leave the player alone. */
+    private var volumeHold: Pair<Float, Long>? = null
+
+    private val _buffering = MutableStateFlow(false)
+
+    /** The phone should be playing and waits for audio (a song loading): the UI shows it is on its way. */
+    val buffering: StateFlow<Boolean> = _buffering.asStateFlow()
+
     // ---- offline mode (see the class comment)
 
     /** True while the phone drives itself because the server can't be reached. */
@@ -89,6 +123,9 @@ object PlayerHolder {
 
     /** Something was played, paused, skipped here since local mode began: worth handing back. */
     private var localDirty = false
+
+    /** A queue made up here offline ([playLocal]): handed back as a new queue, never synced into the server's. */
+    private var localQueue: List<QueueItem>? = null
 
     private var reconcileJob: Job? = null
     private var snapshotJob: Job? = null
@@ -111,6 +148,14 @@ object PlayerHolder {
         container.appScope.launch(Dispatchers.Main) {
             // a download finished: the songs coming up play from their file, not the stream
             Offline.downloaded.collect { refreshLocalItems() }
+        }
+        container.appScope.launch(Dispatchers.Main) {
+            // local mode with the server answering (a press went local while the flag still said
+            // reachable, a hand-back that failed): never stay on the phone's own longer than this
+            while (true) {
+                delay(WATCHDOG_MS)
+                if (localMode && Offline.serverReachable.value) reconcile()
+            }
         }
     }
 
@@ -181,9 +226,15 @@ object PlayerHolder {
         val player = get(context)
         // the phone drives itself: the server's states wait (reconcile takes them back)
         if (localMode) return
+        val previous = lastState
         lastState = state
         saveSnapshot(state)
         val active = isActive(state)
+        val now = System.currentTimeMillis()
+        val newUpdate = previous == null || previous.updatedAt != state.updatedAt
+        // what this state means for the position: someone moved playback (follow it), or only
+        // something beside it changed and the server's clock ran on (the playing phone knows better)
+        val moved = newUpdate && !isOwnEcho(state) && playbackMoved(previous, state, now)
 
         pendingFinish?.let { (queueIndex, deadline) ->
             if (state.queueIndex != queueIndex || SystemClock.elapsedRealtime() > deadline) pendingFinish = null
@@ -207,18 +258,27 @@ object PlayerHolder {
                 return
             }
 
-            // the server still names the song ExoPlayer just finished: wait for /finished
+            // the server still names the song ExoPlayer just left (it ended, or a press moved on): wait
             if (pendingFinish != null) return
 
             val wanted = items.map { mediaId(it) }
             val have = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
-            val expected = state.livePosition().coerceAtLeast(0)
+            val expected = state.livePosition(now).coerceAtLeast(0)
+            // a song loaded near its top starts at its top: the server's clock ran on while the
+            // request and the first bytes were on their way, and following it clipped every intro
+            // (web metadataSeekTarget)
+            val startAt = if (expected < FRESH_START_MS) 0L else expected
+            // paused from elsewhere while the music plays here: stop right where it is, and say
+            // where that is (web audio.ts), rather than jump to the other device's idea of it
+            val pauseInPlace = active && newUpdate && !state.isPlaying && previous?.isPlaying == true &&
+                previous.track?.id == state.track.id && player.playWhenReady &&
+                abs(player.currentPosition - state.positionMs) <= PAUSE_IN_PLACE_MS
 
             when {
                 have == wanted -> {
                     if (player.currentMediaItemIndex != current) {
-                        player.seekTo(current, expected)
-                    } else if (abs(player.currentPosition - expected) > DRIFT_TOLERANCE_MS) {
+                        player.seekTo(current, startAt)
+                    } else if (!pauseInPlace && shouldFollow(player, moved, expected)) {
                         player.seekTo(expected)
                     }
                 }
@@ -232,10 +292,10 @@ object PlayerHolder {
                     player.addMediaItems(items.subList(current + 1, items.size).map { mediaItem(c.api, it) })
                     if (at > 0) player.removeMediaItems(0, at)
                     player.addMediaItems(0, items.subList(0, current).map { mediaItem(c.api, it) })
-                    if (abs(player.currentPosition - expected) > DRIFT_TOLERANCE_MS) player.seekTo(expected)
+                    if (!pauseInPlace && shouldFollow(player, moved, expected)) player.seekTo(expected)
                 }
 
-                else -> player.setMediaItems(items.map { mediaItem(c.api, it) }, current, expected)
+                else -> player.setMediaItems(items.map { mediaItem(c.api, it) }, current, startAt)
             }
 
             if (active) {
@@ -244,6 +304,12 @@ object PlayerHolder {
                     if (!player.playWhenReady) player.play()
                 } else if (player.playWhenReady) {
                     player.pause()
+                }
+                // the audible phone is the truth about the position: put the server's clock right
+                if (pauseInPlace && abs(player.currentPosition - state.positionMs) > DRIFT_TOLERANCE_MS / 3) {
+                    reportPosition(player)
+                } else if (!moved) {
+                    reportDriftIfNeeded(player, expected)
                 }
             } else if (player.playWhenReady) {
                 // another device plays (or nothing does): this one stays silent
@@ -254,8 +320,73 @@ object PlayerHolder {
         }
     }
 
+    /**
+     * Whether the player should jump to the server's position [expectedMs]. A playing ExoPlayer
+     * moves only for a state that moved playback; a paused one simply follows the clock. A seek
+     * made here holds until the server shows it (or [HOLD_MS] passes), so a state sent before
+     * it can't drag the player back.
+     */
+    private fun shouldFollow(player: ExoPlayer, moved: Boolean, expectedMs: Long): Boolean {
+        if (abs(player.currentPosition - expectedMs) <= DRIFT_TOLERANCE_MS) return false
+        seekHold?.let { (target, until) ->
+            if (SystemClock.elapsedRealtime() < until && abs(expectedMs - target) > DRIFT_TOLERANCE_MS) return false
+            seekHold = null
+        }
+        val trying = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+        return !trying || moved
+    }
+
+    /**
+     * Whether [next] moved playback against what was held: another song, play/pause, or a clock
+     * that jumped (a seek, a restart) — not only the server's clock running on while something
+     * else changed (the volume, the queue around the song). web audio-policy.ts playbackMoved.
+     */
+    private fun playbackMoved(previous: PlayerState?, next: PlayerState, now: Long): Boolean {
+        if (previous == null) return true
+        if (previous.track?.id != next.track?.id || previous.isPlaying != next.isPlaying) return true
+        return abs(next.livePosition(now) - previous.livePosition(now)) > DRIFT_TOLERANCE_MS
+    }
+
+    /** Whether [state] is this phone's own `/sync` coming back (web isOwnReportEcho). */
+    private fun isOwnEcho(state: PlayerState): Boolean {
+        val sent = lastSent ?: return false
+        val since = SystemClock.elapsedRealtime() - sent.at
+        if (since > OWN_ECHO_MS) return false
+        if (state.track?.id != sent.trackId || state.queueIndex != sent.queueIndex || state.isPlaying != sent.isPlaying) return false
+        val ahead = state.positionMs - sent.positionMs
+        return ahead >= -DRIFT_TOLERANCE_MS && ahead <= (if (sent.isPlaying) since else 0) + DRIFT_TOLERANCE_MS
+    }
+
+    /** The phone plays and the server's clock is well off: tell it where the audio is (now and then). */
+    private fun reportDriftIfNeeded(player: ExoPlayer, expectedMs: Long) {
+        if (player.playbackState != Player.STATE_READY || !player.isPlaying) return
+        if (abs(player.currentPosition - expectedMs) <= REPORT_DRIFT_MS) return
+        if (SystemClock.elapsedRealtime() - lastReportAt < REPORT_EVERY_MS) return
+        reportPosition(player)
+    }
+
+    /** `PUT /sync` with where ExoPlayer is: the server's clock follows the audio. */
+    private fun reportPosition(player: ExoPlayer) {
+        val c = container ?: return
+        val state = lastState ?: return
+        val (queueIndex, trackId) = player.currentMediaItem?.let { parseMediaId(it.mediaId) } ?: return
+        val position = player.currentPosition.coerceAtLeast(0)
+        val playing = player.playWhenReady && player.playbackState != Player.STATE_ENDED
+        lastSent = Sent(trackId, queueIndex, playing, position, SystemClock.elapsedRealtime())
+        lastReportAt = SystemClock.elapsedRealtime()
+        c.appScope.launch {
+            runCatching { c.playerSync.publish(c.api.sync(state, trackId, queueIndex, position, playing)) }
+            // 409: the queue moved on meanwhile; the event stream brings the new state
+        }
+    }
+
     private fun applyVolume(player: ExoPlayer, state: PlayerState) {
         val target = if (state.muted) 0f else state.volume.coerceIn(0f, 1f)
+        volumeHold?.let { (level, until) ->
+            // the user's level, not yet in the server's state: keep it until it is (or a while passes)
+            if (abs(target - level) > 0.01f && SystemClock.elapsedRealtime() < until) return
+            volumeHold = null
+        }
         if (abs(player.volume - target) > 0.01f) player.volume = target
     }
 
@@ -270,6 +401,9 @@ object PlayerHolder {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val previous = currentRef
             currentRef = mediaItem?.let { parseMediaId(it.mediaId) }
+            // another song: its own network errors get their own retries
+            errorRetries = 0
+            retryJob?.cancel()
             if (localMode) {
                 if (!applying) onLocalTransition(player, mediaItem)
                 return
@@ -284,7 +418,11 @@ object PlayerHolder {
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
-            if (playbackState == Player.STATE_READY) errorSkips = 0
+            updateBuffering(player)
+            if (playbackState == Player.STATE_READY) {
+                errorSkips = 0
+                errorRetries = 0
+            }
             if (localMode) {
                 // no autoplay offline: the queue simply ends
                 if (playbackState == Player.STATE_ENDED) pushLocalState()
@@ -304,17 +442,11 @@ object PlayerHolder {
                 return
             }
             if (!isPlaying || !isActive(lastState)) return
-            val state = lastState ?: return
-            val (queueIndex, trackId) = currentRef ?: return
-            val position = player.currentPosition
-            val c = container ?: return
-            c.appScope.launch {
-                runCatching { c.playerSync.publish(c.api.sync(state, trackId, queueIndex, position, true)) }
-                // 409: the queue moved on meanwhile; the event stream brings the new state
-            }
+            reportPosition(player)
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            updateBuffering(player)
             if (localMode) {
                 localDirty = true
                 pushLocalState()
@@ -337,8 +469,24 @@ object PlayerHolder {
                 onLocalError(player, error)
                 return
             }
-            if (error.cause is IOException) Offline.reportNetworkFailure()
+            val network = isNetworkError(error)
+            if (network) Offline.reportNetworkFailure()
             if (!isActive(lastState)) return
+            if (network && errorRetries < MAX_ERROR_RETRIES) {
+                // the stream dropped (a slow tailnet, a phone changing networks): load the same
+                // song again where it stopped rather than skip it — the user picked this one
+                errorRetries++
+                val attempt = errorRetries
+                retryJob?.cancel()
+                retryJob = container?.appScope?.launch(Dispatchers.Main) {
+                    delay(RETRY_DELAY_MS * attempt)
+                    // offline mode took over meanwhile: it plays what is downloaded
+                    if (localMode || player.playbackState != Player.STATE_IDLE || player.mediaItemCount == 0) return@launch
+                    log("retrying the song after a network error (attempt $attempt)")
+                    player.prepare()
+                }
+                return
+            }
             val sync = container?.playerSync ?: return
             if (errorSkips < MAX_ERROR_SKIPS) {
                 errorSkips++
@@ -347,6 +495,16 @@ object PlayerHolder {
                 // several in a row: the server or the network is gone, don't race through the queue
                 sync.command("Pause after errors") { pause() }
             }
+        }
+
+        private fun isNetworkError(error: PlaybackException): Boolean {
+            val status = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+            if (status != null) return status in 502..504
+            return error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT ||
+                error.errorCode == PlaybackException.ERROR_CODE_IO_UNSPECIFIED ||
+                error.errorCode == PlaybackException.ERROR_CODE_TIMEOUT ||
+                error.cause is IOException && error.errorCode != PlaybackException.ERROR_CODE_IO_FILE_NOT_FOUND
         }
 
         private fun reportFinished(ref: Pair<Int, Long>) {
@@ -366,25 +524,15 @@ object PlayerHolder {
 
         override fun play() {
             if (localMode) return localPlay(player)
-            val sync = sync() ?: return
             if (isActive(lastState)) {
-                sync.command("Play") { play() }
+                pressPlay()
             } else {
                 // play pressed in the car: the music should come out of the car, so move it here
-                sync.command("Play here") { playHere() }
+                sync()?.command("Play here") { playHere() }
             }
         }
 
-        override fun pause() {
-            if (localMode) return localPause(player)
-            val sync = sync() ?: return
-            if (isActive(lastState)) {
-                val position = player.currentPosition
-                sync.command("Pause") { pause(position) }
-            } else {
-                sync.command("Pause") { pause() }
-            }
-        }
+        override fun pause() = pressPause()
 
         override fun setPlayWhenReady(playWhenReady: Boolean) {
             if (playWhenReady) play() else pause()
@@ -392,28 +540,15 @@ object PlayerHolder {
 
         override fun stop() = pause()
 
-        override fun seekToNext() {
-            if (localMode) return localNext(player)
-            sync()?.command("Next") { next() }
-        }
+        override fun seekToNext() = pressNext()
 
         override fun seekToNextMediaItem() = seekToNext()
 
-        override fun seekToPrevious() {
-            if (localMode) return localPrevious(player, skip = false)
-            sync()?.command("Previous") { previous() }
-        }
+        override fun seekToPrevious() = pressPrevious(skip = false)
 
         override fun seekToPreviousMediaItem() = seekToPrevious()
 
-        override fun seekTo(positionMs: Long) {
-            if (localMode) {
-                localDirty = true
-                player.seekTo(positionMs.coerceAtLeast(0))
-                return
-            }
-            sync()?.command("Seek") { seek(positionMs.coerceAtLeast(0)) }
-        }
+        override fun seekTo(positionMs: Long) = seek(positionMs)
 
         override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
             // jumping to another queue entry is not offered (see availableCommands)
@@ -464,6 +599,150 @@ object PlayerHolder {
         override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
     }
 
+    // ------------------------------------------------------------ presses (the app, the car, the notification)
+
+    /** This phone plays the audio: a press acts on ExoPlayer at once. */
+    private fun playsHere(player: ExoPlayer?): Boolean =
+        player != null && !localMode && isActive(lastState) && player.mediaItemCount > 0
+
+    /** Run [block] on the player as the server's doing, not the user's (the listener reports nothing). */
+    private inline fun quietly(block: () -> Unit) {
+        val was = applying
+        applying = true
+        try {
+            block()
+        } finally {
+            applying = was
+        }
+    }
+
+    private fun sync(): PlayerSync? = container?.playerSync
+
+    /** Play/pause as the screen shows it (remote controls never send toggle; see docs/API.md). Main thread. */
+    fun pressToggle() {
+        if (localMode) {
+            runLocal("Toggle")
+            return
+        }
+        val playing = sync()?.state?.value?.isPlaying == true
+        if (playing) pressPause() else pressPlay()
+    }
+
+    /** Main thread. */
+    fun pressPlay() {
+        val player = exoPlayer
+        if (localMode && player != null) return localPlay(player)
+        if (playsHere(player) && player!!.playbackState != Player.STATE_ENDED) {
+            quietly {
+                if (player.playbackState == Player.STATE_IDLE) player.prepare()
+                player.play()
+            }
+        }
+        // a stopped queue (nothing current) starts again from the server's play
+        sync()?.command("Play", offline = { runLocal("Play") }) { play() }
+    }
+
+    /** Main thread. */
+    fun pressPause() {
+        val player = exoPlayer
+        if (localMode && player != null) return localPause(player)
+        if (playsHere(player)) {
+            val position = player!!.currentPosition
+            quietly { player.pause() }
+            sync()?.command("Pause") { pause(position) }
+        } else {
+            sync()?.command("Pause") { pause() }
+        }
+    }
+
+    /** Main thread. */
+    fun pressNext() {
+        val player = exoPlayer
+        if (localMode && player != null) return localNext(player)
+        if (playsHere(player) && pendingFinish == null) stepTarget(player!!, 1)?.let { moveHere(player, it) }
+        sync()?.command("Next") { next() }
+    }
+
+    /** [skip]: the previous song even well into this one (a swipe); else a song a few seconds in restarts. Main thread. */
+    fun pressPrevious(skip: Boolean) {
+        val player = exoPlayer
+        if (localMode && player != null) return localPrevious(player, skip)
+        if (playsHere(player) && pendingFinish == null) {
+            // decided here, by what is heard, and sent as exactly that (web stepTrack)
+            if (!skip && player!!.currentPosition > RESTART_THRESHOLD_MS) return seek(0)
+            val target = stepTarget(player!!, -1)
+            if (target != null) {
+                moveHere(player, target)
+                sync()?.command("Previous") { previous(skip = true) }
+                return
+            }
+        }
+        sync()?.command("Previous") { previous(skip) }
+    }
+
+    /** The next (1) or previous (-1) song in play order that has a file; null at either end. */
+    private fun stepTarget(player: ExoPlayer, step: Int): Int? {
+        val missing = lastState?.queue?.filter { it.track.missing }?.map { it.index }?.toSet().orEmpty()
+        var at = player.currentMediaItemIndex + step
+        while (at in 0 until player.mediaItemCount) {
+            val ref = parseMediaId(player.getMediaItemAt(at).mediaId)
+            if (ref != null && ref.first !in missing) return at
+            at += step
+        }
+        return null
+    }
+
+    /** Start the song at [index] now; states still naming the one left don't pull the player back. */
+    private fun moveHere(player: ExoPlayer, index: Int) {
+        val from = player.currentMediaItem?.let { parseMediaId(it.mediaId) } ?: return
+        pendingFinish = from.first to SystemClock.elapsedRealtime() + PENDING_FINISH_MS
+        quietly {
+            player.seekTo(index, 0)
+            if (player.playbackState == Player.STATE_IDLE) player.prepare()
+        }
+    }
+
+    /** Seek (the seek bar, the car). On the phone that plays the audio moves at once. Main thread. */
+    fun seek(positionMs: Long) {
+        val target = positionMs.coerceAtLeast(0)
+        val player = exoPlayer
+        if (localMode && player != null) {
+            localDirty = true
+            player.seekTo(target)
+            pushLocalState()
+            return
+        }
+        if (playsHere(player)) {
+            seekHold = target to SystemClock.elapsedRealtime() + HOLD_MS
+            quietly { player!!.seekTo(target) }
+        }
+        sync()?.command("Seek", offline = { exoPlayer?.seekTo(target) }) { seek(target) }
+    }
+
+    /**
+     * The volume slider: heard at once on the phone that plays, while it is dragged; [commit]
+     * (the finger lifted) sends it to the server, whose states then leave it alone until they
+     * carry it. Main thread.
+     */
+    fun setVolume(volume: Float, commit: Boolean) {
+        val level = volume.coerceIn(0f, 1f)
+        volumeHold = level to SystemClock.elapsedRealtime() + HOLD_MS
+        exoPlayer?.let { if (localMode || isActive(lastState)) it.volume = level }
+        if (commit) sync()?.command("Volume", offline = {}) { setVolume(level) }
+    }
+
+    /** Mute / unmute; heard at once here, like the volume. Main thread. */
+    fun setMuted(muted: Boolean) {
+        val level = if (muted) 0f else (lastState?.volume ?: DEFAULT_VOLUME).coerceIn(0f, 1f)
+        volumeHold = level to SystemClock.elapsedRealtime() + HOLD_MS
+        exoPlayer?.let { if (localMode || isActive(lastState)) it.volume = level }
+        sync()?.command("Mute", offline = {}) { setMuted(muted) }
+    }
+
+    private fun updateBuffering(player: ExoPlayer) {
+        _buffering.value = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING
+    }
+
     // ------------------------------------------------------------ offline mode
 
     /** Main thread: the server became (un)reachable. */
@@ -482,12 +761,51 @@ object PlayerHolder {
         if (lastState == null) return
         // nothing loaded: nothing to drive
         if (player.mediaItemCount == 0) return
+        goLocal()
+        pushLocalState()
+    }
+
+    /** The phone drives itself from now on (a press the server did not answer may start it with nothing loaded). Main thread. */
+    fun goLocal() {
+        if (localMode) return
         localMode = true
         localDirty = false
+        localQueue = null
         errorSkips = 0
+        retryJob?.cancel()
         log("server unreachable (${Offline.reachabilityReason()}): playing what is downloaded on this device until it answers")
         refreshLocalItems()
-        pushLocalState()
+    }
+
+    /** True while the phone drives itself (any thread). */
+    val inLocalMode: Boolean get() = localMode
+
+    /**
+     * What a transport command from the app's own buttons means offline, by its label; null
+     * for a command with no offline version (queue edits, shuffle, a list started without one).
+     */
+    fun localVersion(label: String): (() -> Unit)? = when (label) {
+        "Toggle", "Pause", "Pause for preview", "Next", "Previous", "Listen here", "Play here" -> {
+            { runLocal(label) }
+        }
+        else -> null
+    }
+
+    /**
+     * As far as the server last said, another device was the one playing: this phone is its
+     * remote, and a press here on a stale "offline" would start the music on both (web backOnline).
+     */
+    fun anotherDeviceWasPlaying(): Boolean {
+        val active = lastState?.activeDevice ?: return false
+        return active.id != container?.settings?.deviceId
+    }
+
+    /** The server answers again: wait (a little) for the hand-back, so a command goes to the server after it. */
+    suspend fun awaitServerMode() {
+        withContext(Dispatchers.Main) { if (localMode && Offline.serverReachable.value) reconcile() }
+        withTimeoutOrNull(HAND_BACK_WAIT_MS) {
+            while (localMode) delay(100)
+        }
     }
 
     private fun trackIdOf(item: MediaItem): Long? = parseMediaId(item.mediaId)?.second
@@ -553,7 +871,7 @@ object PlayerHolder {
         // not on this phone (or finished): the next song that is, going round if need be
         val index = localIndex(player, 1, wrap = true)
         if (index == null) {
-            Toasts.show("Not downloaded on this device")
+            Toasts.show(NOT_DOWNLOADED)
             return
         }
         startLocal(player, index)
@@ -593,19 +911,72 @@ object PlayerHolder {
         }
     }
 
+    /**
+     * Offline: play [tracks] starting at [startId] (null: the top), as a queue of the ones
+     * downloaded on this phone (web localPlayer.playTracks). Main thread.
+     */
+    fun playLocal(tracks: List<Track>, startId: Long?) {
+        val context = appContext ?: return
+        val c = container ?: return
+        val held = tracks.filter { !it.missing && Offline.localFile(it.id) != null }
+        val start = if (startId == null) 0 else held.indexOfFirst { it.id == startId }
+        if (start < 0) {
+            Toasts.show(NOT_DOWNLOADED)
+            return
+        }
+        if (held.isEmpty()) {
+            Toasts.show("Nothing here is downloaded on this device")
+            return
+        }
+        val player = get(context)
+        goLocal()
+        val items = held.mapIndexed { index, track -> QueueItem(index, track) }
+        localQueue = items
+        localDirty = true
+        quietly {
+            player.setMediaItems(items.map { mediaItem(c.api, it) }, start, 0)
+            player.prepare()
+            player.play()
+        }
+        pushLocalState()
+    }
+
+    /** [playLocal] for a list known only by ids: what is downloaded is looked up on the phone. */
+    fun playLocalIds(ids: List<Long>, startId: Long?) {
+        val known = Offline.storedTracks().associateBy { it.id } + Offline.manifestTracks()
+        playLocal(ids.mapNotNull { known[it] }, startId)
+    }
+
     /** A queue command from the app's own buttons while offline; true when it was handled here (Main thread). */
     fun runLocal(label: String): Boolean {
         if (!localMode) return false
         val player = exoPlayer ?: return false
         when (label) {
             "Play", "Listen here", "Play here" -> localPlay(player)
-            "Pause" -> localPause(player)
+            "Pause", "Pause for preview" -> localPause(player)
             "Toggle" -> if (player.playWhenReady && player.playbackState != Player.STATE_ENDED) localPause(player) else localPlay(player)
             "Next" -> localNext(player)
             "Previous" -> localPrevious(player, skip = false)
-            else -> Toasts.show("Needs the server")
+            else -> Toasts.show(NEEDS_SERVER)
         }
         return true
+    }
+
+    /** Offline: jump to a queue entry ([QueueItem.index]) when it is downloaded; the queue stays as it is. Main thread. */
+    fun localJump(queueIndex: Int) {
+        val player = exoPlayer ?: return
+        val at = (0 until player.mediaItemCount).firstOrNull { parseMediaId(player.getMediaItemAt(it).mediaId)?.first == queueIndex }
+        if (at == null) {
+            Toasts.show(NEEDS_SERVER)
+            return
+        }
+        if (!isLocalItem(player.getMediaItemAt(at))) {
+            Toasts.show(NOT_DOWNLOADED)
+            return
+        }
+        goLocal()
+        startLocal(player, at)
+        pushLocalState()
     }
 
     /** ExoPlayer moved on (or was moved) offline: a song that is not downloaded is skipped; the UI follows. */
@@ -643,10 +1014,18 @@ object PlayerHolder {
     private fun pushLocalState() {
         val c = container ?: return
         val player = exoPlayer ?: return
-        val base = lastState ?: return
+        val held = lastState
+        val base = held ?: PlayerState()
         val ref = player.currentMediaItem?.let { parseMediaId(it.mediaId) } ?: return
-        val track = base.queue.firstOrNull { it.index == ref.first }?.track ?: base.track
+        val made = localQueue
+        val queue = made ?: base.queue
+        val track = queue.firstOrNull { it.index == ref.first }?.track ?: base.track
         val state = base.copy(
+            queue = queue,
+            playOrder = if (made != null) made.map { it.index } else base.playOrder,
+            queued = if (made != null) emptyList() else base.queued,
+            sessionId = if (made != null) LOCAL_SESSION else base.sessionId,
+            context = if (made != null) null else base.context,
             track = track,
             queueIndex = ref.first,
             playOrderIndex = player.currentMediaItemIndex,
@@ -673,12 +1052,13 @@ object PlayerHolder {
 
     private fun snapshotLocal(): LocalSnapshot? {
         val player = exoPlayer ?: return null
-        val base = lastState ?: return null
         if (player.mediaItemCount == 0) return null
+        // a queue made up here is handed back as a new one (no session: never synced into the server's)
+        val sessionId = if (localQueue != null) "" else (lastState ?: return null).sessionId
         val ref = player.currentMediaItem?.let { parseMediaId(it.mediaId) } ?: return null
         val ids = (0 until player.mediaItemCount).mapNotNull { trackIdOf(player.getMediaItemAt(it)) }
         return LocalSnapshot(
-            sessionId = base.sessionId,
+            sessionId = sessionId,
             trackIds = ids,
             index = player.currentMediaItemIndex,
             queueIndex = ref.first,
@@ -708,6 +1088,7 @@ object PlayerHolder {
                     withContext(Dispatchers.Main) {
                         localMode = false
                         localDirty = false
+                        localQueue = null
                     }
                     log("the server drives playback again")
                     c.playerSync.publish(result)
@@ -758,7 +1139,8 @@ object PlayerHolder {
 
     /** The phone's queue as a fresh server queue: PUT /play in queue order, then the position. */
     private suspend fun replay(c: AppContainer, local: LocalSnapshot): PlayerState {
-        var next = c.api.playQueue(local.trackIds, lastState?.context, startIndex = local.index, keepOrder = true)
+        val context = if (localQueue != null) null else lastState?.context
+        var next = c.api.playQueue(local.trackIds, context, startIndex = local.index, keepOrder = true)
         if (local.positionMs > 1000 && next.track?.id == local.trackId) next = c.api.seek(local.positionMs)
         return next
     }
@@ -820,9 +1202,30 @@ object PlayerHolder {
             .apply { api.coverUrl(track)?.let { setArtworkUri(Uri.parse(it)) } }
             .build()
 
-    private const val DRIFT_TOLERANCE_MS = 3000L
+    /** The phone and the server's clock agree within this (web DRIFT_TOLERANCE_MS). */
+    private const val DRIFT_TOLERANCE_MS = 1500L
+    /** Off by more than this while playing: the server's clock is put right (web REPORT_DRIFT_MS) … */
+    private const val REPORT_DRIFT_MS = 2500L
+    /** … at most this often (web REPORT_EVERY_MS). */
+    private const val REPORT_EVERY_MS = 15_000L
+    /** A song loaded with the server's clock below this starts at its top (web FRESH_START_MS). */
+    private const val FRESH_START_MS = 5000L
+    /** How long the echo of a `/sync` is expected (web OWN_REPORT_ECHO_MS). */
+    private const val OWN_ECHO_MS = 10_000L
+    /** A seek or volume set here holds this long against states that don't show it yet. */
+    private const val HOLD_MS = 4000L
+    /** A pause from elsewhere this close to where the music is here stops it in place (web PAUSE_IN_PLACE_MS). */
+    private const val PAUSE_IN_PLACE_MS = 10_000L
     private const val PENDING_FINISH_MS = 5000L
     private const val MAX_ERROR_SKIPS = 3
+    private const val MAX_ERROR_RETRIES = 2
+    private const val RETRY_DELAY_MS = 1500L
+    private const val WATCHDOG_MS = 15_000L
+    private const val HAND_BACK_WAIT_MS = 6000L
+    private const val DEFAULT_VOLUME = 0.8f
+    private const val LOCAL_SESSION = "local"
+    const val NOT_DOWNLOADED = "Not downloaded on this device"
+    const val NEEDS_SERVER = "Needs the server"
     private const val RESTART_THRESHOLD_MS = 3000L
     private const val RECONCILE_RETRY_MS = 10_000L
     private const val SNAPSHOT_DELAY_MS = 1500L

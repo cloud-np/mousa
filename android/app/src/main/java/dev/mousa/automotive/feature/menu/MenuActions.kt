@@ -8,13 +8,18 @@ import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.feature.queue.jumpInQueue
 import dev.mousa.automotive.offline.Offline
+import dev.mousa.automotive.offline.formatBytes
+import dev.mousa.automotive.playback.PlayerHolder
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.state.listStartIndex
 import dev.mousa.automotive.ui.nav.Route
+import dev.mousa.automotive.ui.ToastKind
 import dev.mousa.automotive.ui.Toasts
 import dev.mousa.automotive.ui.menu.MenuRequest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val READ_ONLY_MESSAGE = "That track belongs to the external library — it can be played here, not deleted"
 private const val MISSING_MESSAGE = "That file is missing right now — it stays listed and plays again once it is back"
@@ -27,11 +32,30 @@ internal class MenuActions(private val container: AppContainer) {
 
     private fun run(label: String, block: suspend () -> Unit) {
         container.appScope.launch {
-            runCatching { block() }.onFailure { Toasts.show("$label failed: ${it.message}") }
+            runCatching { block() }.onFailure { Toasts.show("$label failed: ${it.message}", ToastKind.Error) }
         }
     }
 
     private suspend fun refreshPlaylists() = AppData.refreshPlaylists(container)
+
+    /**
+     * A list for a play command: from the server, or — when it can't be reached — what the phone
+     * knows ([local]), played from its downloads (PlayerHolder.playLocal). Null: nothing to do
+     * (offline and nothing on the phone; said so).
+     */
+    private suspend fun fetchOrLocal(fetch: suspend () -> List<Track>, local: () -> List<Track>): List<Track>? {
+        try {
+            return fetch()
+        } catch (error: java.io.IOException) {
+            if (error is ApiException || Offline.checkServer()) throw error
+        }
+        val held = local()
+        withContext(Dispatchers.Main) { PlayerHolder.goLocal() }
+        return held.ifEmpty {
+            Toasts.show(PlayerHolder.NOT_DOWNLOADED)
+            null
+        }
+    }
 
     suspend fun playlistTracks(id: Long): List<Track>? = runCatching { api.playlist(id).tracks }.getOrNull()
 
@@ -48,7 +72,8 @@ internal class MenuActions(private val container: AppContainer) {
     /** "Play" on a queue entry: jump to it (the queue screen's logic). */
     fun jump(index: Int) = jumpInQueue(container, index)
 
-    fun playTrack(id: Long) = container.playerSync.command("Play") { playTrack(id) }
+    fun playTrack(id: Long) =
+        container.playerSync.command("Play", offline = { PlayerHolder.playLocalIds(listOf(id), id) }) { playTrack(id) }
 
     fun removeFromQueue(index: Int) = container.playerSync.command("Remove from queue") { queueRemove(index) }
 
@@ -58,10 +83,18 @@ internal class MenuActions(private val container: AppContainer) {
     }
 
     fun playArtist(artist: String) = run("Play artist") {
-        val tracks = api.tracks(query = artist, limit = 1000).tracks.filter { it.artist == artist && !it.missing }
-        if (tracks.isEmpty()) return@run
+        // the list comes from the server; offline, the artist's songs on this phone play instead
+        val tracks = fetchOrLocal({ api.tracks(query = artist, limit = 1000).tracks }) {
+            Offline.storedTracks()
+        }?.filter { it.artist == artist && !it.missing } ?: return@run
+        if (tracks.isEmpty()) {
+            Toasts.show("Nothing to play")
+            return@run
+        }
         val start = listStartIndex(tracks.size, container.playerSync.state.value?.shuffle ?: false)
-        container.playerSync.publish(api.playQueue(tracks.map { it.id }, "artist:$artist", startIndex = start))
+        container.playerSync.command("Play artist", offline = { PlayerHolder.playLocal(tracks, null) }) {
+            playQueue(tracks.map { it.id }, "artist:$artist", startIndex = start)
+        }
     }
 
     fun downloadTrack(track: Track) {
@@ -85,8 +118,10 @@ internal class MenuActions(private val container: AppContainer) {
 
     fun removeDownloads(ids: List<Long>) {
         if (ids.isEmpty()) return
+        // main.ts:1226: say how much room it gave back (measured before the files go)
+        val freed = ids.distinct().sumOf { Offline.localFile(it)?.length() ?: 0L }
         Offline.remove(ids)
-        Toasts.show("Removed ${songCount(ids.size)} from this device")
+        Toasts.show("Removed ${songCount(ids.size)} from this device, freeing ${formatBytes(freed)}", ToastKind.Ok)
     }
 
     fun deleteTrack(track: Track) = run("Delete") {
@@ -111,12 +146,18 @@ internal class MenuActions(private val container: AppContainer) {
     // ------------------------------------------------------------ playlists
 
     fun playPlaylist(id: Long, shuffle: Boolean) = run("Play") {
-        val tracks = api.playlist(id).tracks.filter { !it.missing }
-        if (tracks.isEmpty()) return@run
+        // offline: the playlist as the offline manifest last saw it (its downloaded songs play)
+        val tracks = fetchOrLocal({ api.playlist(id).tracks }) {
+            Offline.manifestPlaylist(id)?.second.orEmpty()
+        }?.filter { !it.missing } ?: return@run
+        if (tracks.isEmpty()) {
+            Toasts.show("Nothing to play")
+            return@run
+        }
         val start = listStartIndex(tracks.size, shuffle || container.playerSync.state.value?.shuffle == true)
-        container.playerSync.publish(
-            api.playQueue(tracks.map { it.id }, "playlist:$id", startIndex = start, shuffle = if (shuffle) true else null),
-        )
+        container.playerSync.command("Play", offline = { PlayerHolder.playLocal(tracks, null) }) {
+            playQueue(tracks.map { it.id }, "playlist:$id", startIndex = start, shuffle = if (shuffle) true else null)
+        }
     }
 
     fun queuePlaylist(id: Long, next: Boolean) = run("Add to queue") {
@@ -157,6 +198,8 @@ internal class MenuActions(private val container: AppContainer) {
 
     fun deletePlaylist(id: Long) = run("Delete playlist") {
         api.deletePlaylist(id)
+        // deleting the page that is open leaves it (main.ts:1264)
+        if (container.navigator.current == Route.Playlist(id)) container.navigator.back()
         refreshPlaylists()
     }
 

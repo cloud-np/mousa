@@ -1,5 +1,7 @@
 package dev.mousa.automotive.feature.nowplaying
 
+import dev.mousa.automotive.playback.PlayerHolder
+
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.runtime.Composable
@@ -10,7 +12,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
-import dev.mousa.automotive.ui.nav.LocalContainer
 import kotlinx.coroutines.launch
 
 /**
@@ -19,7 +20,6 @@ import kotlinx.coroutines.launch
  */
 @Composable
 fun Modifier.trackSwipe(enabled: Boolean = true): Modifier {
-    val container = LocalContainer.current
     val scope = rememberCoroutineScope()
     val offset = remember { Animatable(0f) }
     val threshold = with(LocalDensity.current) { 72.dp.toPx() }
@@ -31,8 +31,8 @@ fun Modifier.trackSwipe(enabled: Boolean = true): Modifier {
                 onDragEnd = {
                     val dx = offset.value
                     scope.launch {
-                        if (dx <= -threshold) container.playerSync.command("Next") { next() }
-                        else if (dx >= threshold) container.playerSync.command("Previous") { previous(skip = true) }
+                        if (dx <= -threshold) PlayerHolder.pressNext()
+                        else if (dx >= threshold) PlayerHolder.pressPrevious(skip = true)
                         offset.animateTo(0f)
                     }
                 },

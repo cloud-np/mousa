@@ -145,21 +145,13 @@ fun PlayerBar(ui: UiState, vm: MousaViewModel, onQueue: () -> Unit) {
                         color = MousaTextDim,
                         modifier = Modifier.width(56.dp),
                     )
-                    // Slider is dragged locally, committed to the server when released.
-                    var dragging by remember { mutableStateOf(false) }
-                    var dragValue by remember { mutableFloatStateOf(0f) }
-                    val progress = if (dragging) dragValue else (livePosition.toFloat() / duration).coerceIn(0f, 1f)
+                    // dragged here, sent when released, and held until the server's state shows it
+                    val seeking = rememberHeldValue((livePosition.toFloat() / duration).coerceIn(0f, 1f), tolerance = 2000f / duration)
 
                     Slider(
-                        value = progress,
-                        onValueChange = {
-                            dragging = true
-                            dragValue = it
-                        },
-                        onValueChangeFinished = {
-                            dragging = false
-                            vm.seek((dragValue * duration).toLong())
-                        },
+                        value = seeking.shown((livePosition.toFloat() / duration).coerceIn(0f, 1f)),
+                        onValueChange = { seeking.drag(it) },
+                        onValueChangeFinished = { seeking.release()?.let { vm.seek((it * duration).toLong()) } },
                         colors = SliderDefaults.colors(
                             thumbColor = MousaText,
                             activeTrackColor = MousaAccentBright,
@@ -185,18 +177,21 @@ fun PlayerBar(ui: UiState, vm: MousaViewModel, onQueue: () -> Unit) {
                 horizontalArrangement = Arrangement.End,
             ) {
                 val volume = if (player?.muted == true) 0f else (player?.volume ?: 0.8f)
-                IconButton(onClick = { vm.setVolume(if (volume == 0f) 0.8f else 0f) }) {
+                IconButton(onClick = { vm.setMuted(player?.muted != true) }) {
                     Icon(
                         if (volume == 0f) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                         contentDescription = "Mute",
                         tint = MousaTextDim,
                     )
                 }
-                var localVolume by remember(player?.volume) { mutableFloatStateOf(volume) }
+                val held = rememberHeldValue(volume, tolerance = 0.02f)
                 Slider(
-                    value = localVolume,
-                    onValueChange = { localVolume = it },
-                    onValueChangeFinished = { vm.setVolume(localVolume) },
+                    value = held.shown(volume),
+                    onValueChange = {
+                        held.drag(it)
+                        vm.setVolume(it, commit = false)
+                    },
+                    onValueChangeFinished = { held.release()?.let { vm.setVolume(it, commit = true) } },
                     colors = SliderDefaults.colors(
                         thumbColor = MousaText,
                         activeTrackColor = MousaText,

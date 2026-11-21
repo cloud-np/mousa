@@ -4,6 +4,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -35,6 +36,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.feature.home.MISSING_MESSAGE
+import dev.mousa.automotive.playback.PlayerHolder
 import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.state.listStartIndex
 import dev.mousa.automotive.ui.Dims
@@ -44,6 +47,7 @@ import dev.mousa.automotive.ui.MousaAccent
 import dev.mousa.automotive.ui.MousaText
 import dev.mousa.automotive.ui.MousaTextDim
 import dev.mousa.automotive.ui.ScreenHeader
+import dev.mousa.automotive.ui.Toasts
 import dev.mousa.automotive.ui.TrackRowFor
 import dev.mousa.automotive.ui.formatDuration
 import dev.mousa.automotive.ui.menu.Menus
@@ -99,17 +103,25 @@ private val albumOrder = Comparator<Track> { a, b ->
         ?: a.title.compareTo(b.title, ignoreCase = true)
 }
 
+/** Sort and filter, kept across leaving and coming back to the page (the web keeps them in its global state). */
+private object LibraryView {
+    var sort by mutableStateOf("added")
+    var filter by mutableStateOf("")
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LibraryScreen() {
     val container = LocalContainer.current
     val api = container.api
     val player by container.playerSync.state.collectAsState()
-    var sort by remember { mutableStateOf("added") }
-    var filter by remember { mutableStateOf("") }
+    var sort by LibraryView::sort
+    var filter by LibraryView::filter
     var tracks by remember { mutableStateOf<List<Track>>(emptyList()) }
     var total by remember { mutableStateOf(0) }
     var loaded by remember { mutableStateOf(false) }
+    // the first load failed and nothing is shown: say so instead of "Nothing here"
+    var failed by remember { mutableStateOf(false) }
     var sortMenu by remember { mutableStateOf(false) }
 
     // the server filters and sorts (as the web does); typing waits 300 ms like the web
@@ -117,17 +129,20 @@ fun LibraryScreen() {
     LaunchedEffect(Unit) { LibraryEvents.changed.collect { reload++ } }
     LaunchedEffect(sort, filter, reload) {
         if (loaded && filter.isNotEmpty()) delay(300)
-        runCatching {
+        val result = runCatching {
             api.tracks(
                 limit = 1000,
                 query = filter.ifBlank { null },
                 sort = sort,
                 order = if (sort == "added" || sort == "plays") "desc" else "asc",
             )
-        }.onSuccess {
+        }
+        result.onSuccess {
             tracks = if (sort == "album") it.tracks.sortedWith(albumOrder) else it.tracks
             total = it.total
         }
+        // a failed reload keeps the previous songs
+        failed = result.isFailure && tracks.isEmpty()
         loaded = true
     }
 
@@ -141,11 +156,23 @@ fun LibraryScreen() {
         }
     }
 
+    /** Missing files are never queued (web playableTracks); [startIndex] is a row of [shown]. */
     fun play(startIndex: Int?, shuffle: Boolean?) {
-        if (shown.isEmpty()) return
-        val start = startIndex ?: listStartIndex(shown.size, shuffle ?: player?.shuffle ?: false)
-        container.playerSync.command("Play library") {
-            playQueue(shown.map { it.id }, "library", start, shuffle)
+        val playable = shown.filter { !it.missing }
+        if (playable.isEmpty()) {
+            if (shown.isNotEmpty()) Toasts.show(MISSING_MESSAGE)
+            return
+        }
+        val tapped = startIndex?.let { shown[it] }
+        if (tapped?.missing == true) {
+            Toasts.show(MISSING_MESSAGE)
+            return
+        }
+        val start = tapped?.let { t -> playable.indexOfFirst { it.id == t.id } }
+            ?: listStartIndex(playable.size, shuffle ?: player?.shuffle ?: false)
+        val startId = playable[start].id
+        container.playerSync.command("Play library", offline = { PlayerHolder.playLocal(playable, startId) }) {
+            playQueue(playable.map { it.id }, "library", start, shuffle)
         }
     }
 
@@ -188,7 +215,18 @@ fun LibraryScreen() {
                     modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
                 )
             }
-            if (loaded && shown.isEmpty()) {
+            if (failed) {
+                item {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Couldn't load your library", style = MaterialTheme.typography.titleLarge, color = MousaText)
+                        Text("The server could not be reached.", color = MousaTextDim, modifier = Modifier.padding(top = 6.dp, bottom = 12.dp))
+                        Button(
+                            onClick = { reload++ },
+                            colors = ButtonDefaults.buttonColors(containerColor = MousaAccent, contentColor = MousaOnAccent),
+                        ) { Text("Retry") }
+                    }
+                }
+            } else if (loaded && shown.isEmpty()) {
                 item {
                     Text(
                         if (filter.isBlank()) "Nothing here. Download something from Search, or rescan the folder."

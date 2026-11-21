@@ -66,6 +66,7 @@ import dev.mousa.automotive.ui.MousaSurface
 import dev.mousa.automotive.ui.MousaSurfaceHigh
 import dev.mousa.automotive.ui.MousaText
 import dev.mousa.automotive.ui.MousaTextDim
+import dev.mousa.automotive.ui.ToastKind
 import dev.mousa.automotive.ui.Toasts
 import dev.mousa.automotive.ui.formatDuration
 import dev.mousa.automotive.ui.menu.Menus
@@ -244,7 +245,7 @@ fun PlaylistsScreen() {
                             AppData.refreshPlaylists(container)
                             nav.open(Route.Playlist(it.id))
                         }
-                        .onFailure { Toasts.show("Couldn't create the playlist: ${it.message}") }
+                        .onFailure { Toasts.show("Couldn't create the playlist: ${it.message}", ToastKind.Error) }
                 }
             },
         )

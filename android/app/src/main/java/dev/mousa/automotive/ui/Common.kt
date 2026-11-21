@@ -17,13 +17,19 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import dev.mousa.automotive.offline.Offline
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -157,6 +163,10 @@ fun TrackRow(
     }
 }
 
+/**
+ * A library song's row: dimmed when its file is missing (web `.missing`), with a mark after
+ * the text when it is downloaded on this phone or waiting to be (web offline-ui.ts marks).
+ */
 @Composable
 fun TrackRowFor(
     track: Track,
@@ -167,19 +177,30 @@ fun TrackRowFor(
     leading: String? = null,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
-    TrackRow(
-        title = track.title,
-        subtitle = listOfNotNull(
-            track.artist.takeIf { it.isNotBlank() },
-            formatDuration(track.durationMs),
-        ).joinToString(" · "),
-        coverUrl = coverUrl,
-        isCurrent = isCurrent,
-        onClick = onClick,
-        onLongClick = onLongClick,
-        leading = leading,
-        trailing = trailing,
-    )
+    val downloaded by Offline.downloaded.collectAsState()
+    val pending by Offline.pending.collectAsState()
+    Box(Modifier.alpha(if (track.missing) 0.45f else 1f)) {
+        TrackRow(
+            title = track.title,
+            subtitle = listOfNotNull(
+                track.artist.takeIf { it.isNotBlank() },
+                formatDuration(track.durationMs),
+            ).joinToString(" · "),
+            coverUrl = coverUrl,
+            isCurrent = isCurrent,
+            onClick = onClick,
+            onLongClick = onLongClick,
+            leading = leading,
+            trailing = {
+                if (track.id in downloaded) {
+                    Icon(Icons.Filled.CheckCircle, "Downloaded", tint = MousaAccentBright, modifier = Modifier.padding(end = 4.dp).size(18.dp))
+                } else if (track.id in pending) {
+                    Icon(Icons.Filled.Download, "Waiting to download", tint = MousaTextDim, modifier = Modifier.padding(end = 4.dp).size(18.dp))
+                }
+                trailing()
+            },
+        )
+    }
 }
 
 fun formatDuration(ms: Long): String {

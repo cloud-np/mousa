@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -21,7 +22,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.AutofillNode
+import androidx.compose.ui.autofill.AutofillType
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalAutofill
+import androidx.compose.ui.platform.LocalAutofillTree
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -35,11 +47,13 @@ import dev.mousa.automotive.ui.Toasts
 import dev.mousa.automotive.ui.nav.LocalContainer
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalComposeUiApi::class)
 /** The web's sign-in page: server address, email + password, or a pasted device/server token. */
 @Composable
 fun SignInScreen() {
     val container = LocalContainer.current
     val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
     var serverUrl by remember { mutableStateOf(container.settings.serverUrl) }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -118,7 +132,8 @@ fun SignInScreen() {
             label = { Text("Server address") },
             placeholder = { Text("https://music.cloud-np.eu") },
             singleLine = true,
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+            keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }),
             modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
         )
         if (!useToken) {
@@ -128,8 +143,12 @@ fun SignInScreen() {
                 label = { Text("Email") },
                 placeholder = { Text("you@example.com") },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+                keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .autofill(listOf(AutofillType.Username, AutofillType.EmailAddress)) { email = it },
             )
             OutlinedTextField(
                 value = password,
@@ -137,8 +156,12 @@ fun SignInScreen() {
                 label = { Text("Password") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { signIn() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 12.dp)
+                    .autofill(listOf(AutofillType.Password)) { password = it },
             )
         } else {
             Text(
@@ -157,6 +180,8 @@ fun SignInScreen() {
                 label = { Text("Token") },
                 singleLine = true,
                 visualTransformation = PasswordVisualTransformation(),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { signIn() }),
                 modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp),
             )
         }
@@ -182,4 +207,23 @@ fun SignInScreen() {
             )
         }
     }
+}
+
+/**
+ * Lets the system's password manager fill a field (the web form's autocomplete="username" /
+ * "current-password"). This Compose version keeps `contentType` semantics internal, so it
+ * is the AutofillNode way: the field registers itself and asks while it has focus.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun Modifier.autofill(types: List<AutofillType>, onFill: (String) -> Unit): Modifier {
+    val autofill = LocalAutofill.current
+    val tree = LocalAutofillTree.current
+    val node = remember { AutofillNode(autofillTypes = types, onFill = onFill) }
+    tree += node
+    return this
+        .onGloballyPositioned { node.boundingBox = it.boundsInWindow() }
+        .onFocusChanged {
+            if (it.isFocused) autofill?.requestAutofillForNode(node) else autofill?.cancelAutofillForNode(node)
+        }
 }

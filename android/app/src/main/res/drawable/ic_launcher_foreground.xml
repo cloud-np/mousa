@@ -1,14 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  The web app's icon (web/public/icons/icon-maskable.svg): a green disc with a black play
+  mark on the dark background. The disc stays inside the adaptive icon's 66 dp safe zone,
+  so no launcher mask (circle, squircle, teardrop) clips it.
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- a play triangle on a record, in the safe zone of the adaptive icon -->
     <path
-        android:fillColor="#0B0B0D"
-        android:pathData="M54,30 m-13,0 a13,13 0 1,0 26,0 a13,13 0 1,0 -26,0" />
+        android:fillColor="#1DB954"
+        android:pathData="M54,24 A30,30 0 1,1 54,84 A30,30 0 1,1 54,24 Z" />
     <path
-        android:fillColor="#0B0B0D"
-        android:pathData="M40,36 L40,72 L70,54 Z" />
+        android:fillColor="#000000"
+        android:pathData="M43.6,41 L43.6,67 L64.4,54 Z" />
 </vector>

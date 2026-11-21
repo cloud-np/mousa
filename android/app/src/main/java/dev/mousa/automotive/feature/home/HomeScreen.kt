@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -30,6 +29,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
@@ -47,7 +47,6 @@ import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.ui.Artwork
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaAccent
-import dev.mousa.automotive.ui.MousaAccentBright
 import dev.mousa.automotive.ui.MousaLine
 import dev.mousa.automotive.ui.MousaOnAccent
 import dev.mousa.automotive.ui.MousaSurface
@@ -89,6 +88,9 @@ fun HomeScreen() {
     val currentId = player?.track?.id
     val gutter = Dims.gutter
 
+    // the ViewModel outlives the page: reload on coming back, without a spinner over what is shown
+    LaunchedEffect(Unit) { vm.refresh(silent = true) }
+
     PullToRefreshBox(isRefreshing = refreshing, onRefresh = { vm.refresh() }) {
         LazyColumn(
             modifier = Modifier.fillMaxWidth(),
@@ -99,7 +101,7 @@ fun HomeScreen() {
                     // the phone's top bar already greets
                     if (!Dims.phone) Text(greeting(), style = MaterialTheme.typography.displaySmall, color = MousaText)
                     Text(
-                        "${data.total} tracks in your library",
+                        "${data.total} ${if (data.total == 1) "track" else "tracks"} in your library",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MousaTextDim,
                     )
@@ -114,7 +116,21 @@ fun HomeScreen() {
                 }
             }
             if (data.tracks.isEmpty()) {
-                if (data.loaded) item {
+                if (data.failed) item {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text("Couldn't load your library", style = MaterialTheme.typography.headlineSmall, color = MousaText)
+                        Text(
+                            "The server could not be reached.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MousaTextDim,
+                            modifier = Modifier.padding(top = 8.dp, bottom = 16.dp),
+                        )
+                        Button(
+                            onClick = { vm.refresh() },
+                            colors = ButtonDefaults.buttonColors(containerColor = MousaAccent, contentColor = MousaOnAccent),
+                        ) { Text("Retry") }
+                    }
+                } else if (data.loaded) item {
                     Column(Modifier.fillMaxWidth().padding(vertical = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                         Text("Your library is empty", style = MaterialTheme.typography.headlineSmall, color = MousaText)
                         Text(
@@ -170,9 +186,6 @@ fun HomeScreen() {
                             onLongClick = { Menus.track(track, TrackMenuContext(source = "library")) },
                             leading = "${index + 1}",
                             trailing = {
-                                if (track.id in downloaded) {
-                                    Icon(Icons.Filled.CheckCircle, "Downloaded", tint = MousaAccentBright, modifier = Modifier.padding(end = 4.dp).width(18.dp))
-                                }
                                 IconButton(onClick = { Menus.track(track, TrackMenuContext(source = "library")) }) {
                                     Icon(Icons.Filled.MoreVert, "More options for ${track.title}", tint = MousaTextDim)
                                 }

@@ -30,6 +30,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -37,10 +39,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,6 +63,9 @@ import dev.mousa.automotive.ui.nav.Navigator
 import dev.mousa.automotive.ui.nav.Route
 import dev.mousa.automotive.ui.nav.RouteHost
 import java.util.Calendar
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * The root of the app: provides the container and navigator, shows sign-in until the
@@ -83,10 +91,19 @@ fun AppRoot(car: @Composable () -> Unit) {
     }
 
     val snackbar = remember { SnackbarHostState() }
+    var toastKind by remember { mutableStateOf(ToastKind.Info) }
     LaunchedEffect(Unit) {
-        Toasts.messages.collect { message ->
+        var timer: Job? = null
+        Toasts.messages.collect { toast ->
+            timer?.cancel()
             snackbar.currentSnackbarData?.dismiss()
-            snackbar.showSnackbar(message)
+            toastKind = toast.kind
+            // Snackbar's Short/Long are 4/10 s; store.ts wants 3.5 s, errors 6 s
+            launch { snackbar.showSnackbar(toast.message, duration = SnackbarDuration.Indefinite) }
+            timer = launch {
+                delay(if (toast.kind == ToastKind.Error) 6000L else 3500L)
+                snackbar.currentSnackbarData?.dismiss()
+            }
         }
     }
 
@@ -108,6 +125,13 @@ fun AppRoot(car: @Composable () -> Unit) {
             MenuHost()
             SnackbarHost(
                 snackbar,
+                snackbar = { data ->
+                    if (toastKind == ToastKind.Error) {
+                        Snackbar(data, containerColor = MousaDanger, contentColor = Color.White)
+                    } else {
+                        Snackbar(data)
+                    }
+                },
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
