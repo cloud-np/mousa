@@ -20,9 +20,10 @@ the same account — a poor man's Spotify Connect. Exactly one device plays the 
 *active device*); the others are remote controls showing "Playing on <device>", and **Listen
 here** or the device picker moves playback between them. No client keeps its own queue.
 
-The web app is the only client. The Android Automotive OS app in `android/` is
-[not maintained](#android-automotive-os-client-not-maintained); in the car, mousa is
-controlled through CarPlay's *Now Playing* screen on the iPhone.
+The web app is the client for phones and computers. In the car, mousa runs as an
+[Android Automotive OS app](#android-automotive-os-client) (`android/`) — usable while
+driving, in the car's own media centre too — or is controlled through CarPlay's *Now
+Playing* screen on the iPhone.
 
 ## Features
 
@@ -74,7 +75,7 @@ sudo pacman -S bun yt-dlp ffmpeg deno
 ```bash
 bun install                     # required: installs better-auth + @cloud-np/auth (see Requirements)
 bun run start                   # seeds a demo account, then serves on 0.0.0.0:8787
-bun run start:car               # the same, plus the (unmaintained) Android Automotive emulator and car app
+bun run start:car               # the same, plus the Android Automotive emulator and car app
 
 # then open http://localhost:8787
 # from another device on your LAN: http://<your-ip>:8787
@@ -526,6 +527,12 @@ lock screen, Control Center and Bluetooth or steering-wheel buttons, because mou
 its state through the browser's Media Session. Songs downloaded on the phone keep playing
 with Tailscale off (see below); anything else needs the connection.
 
+**In the car (Android Automotive):** install the car app (see
+[Android Automotive OS client](#android-automotive-os-client)). It works while the car
+moves — so the passenger can pick music — both on its own screen and in the car's built-in
+media app, which lists mousa as a media source with *Up next*, *Playlists*, *Recent*, *Songs*
+and search, plus previous/next, shuffle and repeat.
+
 ### Offline: downloads on each device
 
 Nothing is downloaded to a device on its own — songs you have not downloaded stream:
@@ -569,8 +576,9 @@ Nothing is downloaded to a device on its own — songs you have not downloaded s
 Songs the earlier automatic downloads left on a device are removed the first time the new
 version opens; only what you download stays.
 
-Browsing the library or playlists **on the car screen** would need a native CarPlay app,
-which mousa does not provide: pick the music on the phone.
+With CarPlay, browsing the library or playlists **on the car screen** would need a native
+CarPlay app, which mousa does not provide: pick the music on the phone. The Android Automotive
+app browses everything on the car screen.
 
 ## Configuration
 
@@ -909,12 +917,7 @@ the user actually reached, that a forged `Host` header cannot redirect the callb
 another domain, and that email + password still works with Google enabled alongside it
 (sign-up closed, the account seeded with `seed:user`).
 
-## Android Automotive OS client (not maintained)
-
-> **Not maintained, optional.** The web app is the only supported client, and the car path
-> is CarPlay's *Now Playing* on the iPhone (see
-> [Install on your phone / in the car](#install-on-your-phone--in-the-car)). This app is kept
-> for reference and may not keep up with server changes. Nothing in the deployment needs it.
+## Android Automotive OS client
 
 ```bash
 ./android/scripts/build.sh            # debug APK (~66MB)
@@ -923,7 +926,7 @@ another domain, and that email + password still works with Google enabled alongs
 
 The debug APK lands in `android/app/build/outputs/apk/debug/app-debug.apk`, the release
 one in `.../apk/release/app-release.apk`. Install either with `adb install -r <apk>`,
-then set the server address in the app's **Settings** screen.
+then set the server address and a device token in the app's **Settings** screen.
 
 Release builds are signed with the debug keystore by default so the APK is actually
 installable (an unsigned release APK cannot be sideloaded). To use your own key, create
@@ -942,21 +945,50 @@ server address into them — set it on the Settings screen instead.
 The build script provisions a **self-contained** toolchain (JDK 21, Gradle 8.13,
 Android SDK 35) under `~/.local/share/mousa-android` — no root and no system
 packages required. Override the location with `MOUSA_ANDROID_HOME`.
+`cd android && gradle :app:testDebugUnitTest` runs the JVM tests (the event-stream parser
+against a real HTTP stream, the queue logic).
 
-What makes it an automotive app rather than a phone app:
+### Using it while driving
 
-- `android.hardware.type.automotive` feature and `android:appCategory="audio"`
-- touchscreen is *not* required, and the UI is sized for a glanceable, rotary-controllable
-  car screen (large targets, high contrast, D-pad focusable)
-- `PlaybackService` is a Media3 `MediaSessionService`, so mousa shows up in the car's
-  media panel and responds to hardware media keys
-- Next/previous are intercepted in the session callback and turned into **server**
-  calls, because the queue lives on the server — letting ExoPlayer advance its own
-  timeline would desync every other client
-- `usesCleartextTraffic` is enabled because your server is plain HTTP on the LAN
+Android Automotive blocks an app's screen while the car moves unless the app says it is
+safe to use then. mousa's screen is marked so (`distractionOptimized` in the manifest), and
+mousa is also a **media source** (`PlaybackService` is a Media3 `MediaLibraryService`, i.e. a
+`MediaBrowserService`), so the car's own media app — which the car never blocks — shows it:
+
+- **Tabs:** *Up next* (the queue in play order; pick a song to jump to it), *Playlists*
+  (each with *Shuffle play*; picking a song plays the playlist from there), *Recent* and
+  *Songs*, plus search (your library) and voice ("play road trip on mousa").
+- **Buttons:** previous and next are always offered, plus shuffle, repeat (off → all → one)
+  and, while another device plays, *Play in the car*.
+- **Cover art** goes through a small content provider, because the media app only loads
+  `content://` images.
+
+Some cars honour `distractionOptimized` only for apps installed from the Play Store; on
+those a sideloaded mousa's own screen is still blocked while driving, but the media-app path
+above works regardless of how the app was installed.
+
+### How it plays
+
+- **One server player.** Like the web client, the car is a view over the account's player
+  on the server. The connection to it (`GET /api/player/events`) belongs to the app process,
+  not to a screen, so the media app, the home-screen media card and the steering-wheel
+  buttons work with mousa's screen closed. Frames are read by their `event:` name (`state`,
+  `clock`, `devices`; `hello` and `ping` only show the stream is alive), and a stream silent
+  for 45 s is reopened.
+- **A device like any other.** The car names itself (`X-Mousa-Device`, a random id kept in
+  its settings, and the name from Settings, "Car" by default) and plays audio only while it
+  is the account's active device. Pressing play or picking music in the car plays it in the
+  car (moving playback there if the phone had it); while the phone or a browser plays, the
+  car shows the song and position and works as a remote control.
+- **The car's audio.** ExoPlayer holds the current song and the next two in play order, so the
+  change of song is gapless; when a song ends it reports `PUT /api/player/finished`, and after
+  buffering `PUT /api/player/sync`, so the server clock follows what is heard. A stream that
+  fails is retried in place, then skipped.
+- `usesCleartextTraffic` is enabled for servers on plain HTTP on the LAN.
 
 The car cannot run a browser sign-in, so it authenticates with a [device token](#small-auth),
-pasted into its Settings screen.
+pasted into its Settings screen. If the server can't be reached or the token is refused, a
+strip at the top of the app says which.
 
 ### Verifying it on a real automotive image
 
@@ -1012,7 +1044,7 @@ server/src/
 web/src/          vanilla-TS client: store, audio engine, views, keyboard
 Dockerfile        the server image (Bun, ffmpeg, yt-dlp, production node_modules)
 deploy/           compose.yaml for the homeserver, container entrypoint + yt-dlp wrapper
-android/          Kotlin + Compose + Media3 automotive app (not maintained)
+android/          Kotlin + Compose + Media3 Android Automotive OS app
 docs/API.md       the HTTP API contract
 docs/PLAYBACK.md  why the next song can fail to start on a phone, the rules against it, the playback log
 ```
@@ -1022,8 +1054,8 @@ docs/PLAYBACK.md  why the next song can fail to start on a phone, the rules agai
 - Built for a small, trusted group on a private network (here: a tailnet). Use
   [small auth](#small-auth) to separate people and to gate the API; don't expose it to the
   internet.
-- In the car, mousa is remote-controlled through CarPlay's *Now Playing*; there is no
-  native CarPlay app, so the library can't be browsed on the car screen.
+- With CarPlay, mousa is remote-controlled through *Now Playing*; there is no native CarPlay
+  app, so the library can't be browsed on a CarPlay screen. The Android Automotive app can.
 - Downloaded audio is AAC (`.m4a`) at 256 kbit/s by default — a good size/quality
   trade-off and universally playable. Change it with the env vars above. Library files
   (Lidarr's FLAC) are streamed as they are, without transcoding.

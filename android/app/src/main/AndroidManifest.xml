@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
@@ -42,29 +43,77 @@
 
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode|density|smallestScreenSize"
             android:exported="true"
-            android:label="@string/app_name"
             android:launchMode="singleTop"
+            android:resizeableActivity="true"
             android:theme="@style/Theme.Mousa">
+            <!--
+              Usable while the car moves. Without this, Android Automotive blocks the whole
+              screen as soon as the car starts driving ("not available while driving"), which
+              is why mousa only seemed to work when parked. The passenger needs it at all times.
+              Some cars only honour this for apps installed from the Play Store; the media
+              centre (PlaybackService below) works while driving either way.
+            -->
+            <meta-data
+                android:name="distractionOptimized"
+                android:value="true" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- "play <something> on mousa" from the voice assistant -->
+            <intent-filter>
+                <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <!-- the gear button in the car's media centre opens mousa's own screens (settings) -->
+            <intent-filter>
+                <action android:name="android.intent.action.APPLICATION_PREFERENCES" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
         </activity>
 
         <!--
-          MediaSessionService: this is what puts mousa in the car's media panel,
-          on the home-screen media widget and on steering-wheel controls.
+          MediaLibraryService (a MediaBrowserService): this is what lists mousa as a media
+          source in the car, so its built-in media app — never blocked while driving — can
+          browse playlists, the queue and songs, and show next/previous/shuffle/repeat. The
+          home-screen media card, steering-wheel buttons and voice requests go through it too.
         -->
         <service
             android:name=".playback.PlaybackService"
             android:exported="true"
             android:foregroundServiceType="mediaPlayback">
             <intent-filter>
+                <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
+                <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!-- play / next pressed with mousa not running: resume where the server is -->
+        <receiver
+            android:name="androidx.media3.session.MediaButtonReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MEDIA_BUTTON" />
+            </intent-filter>
+        </receiver>
+
+        <!-- cover art for the media centre, which only loads content:// images -->
+        <provider
+            android:name=".playback.ArtworkProvider"
+            android:authorities="${applicationId}.artwork"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+
+        <!-- a media app for Android Automotive OS and Android Auto -->
+        <meta-data
+            android:name="com.android.automotive"
+            android:resource="@xml/automotive_app_desc" />
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
 
     </application>
 

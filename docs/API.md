@@ -821,15 +821,26 @@ machine.
 ## Android Automotive OS client notes
 
 - Talks to the same base URL (user-configurable in a settings screen, persisted).
-- Uses Media3 `MediaSessionService` so the car's system media panel/steering-wheel controls work;
-  the session's queue should mirror `/api/player`'s queue.
-- Player state must be driven by `PUT /api/player/*` (never a private local queue), and the
-  `GET /api/player/events` SSE stream keeps the car UI in sync with the phone/browser.
-- `GET /api/player/events` is a long-lived connection: the server sends `event: ping` every 15s,
-  so a stream that has been silent for much longer than that is dead and should be reopened.
+- Is a Media3 `MediaLibraryService` (a `MediaBrowserService`), so the car's own media app lists
+  it as a media source, browses it and drives it while the car moves; the steering-wheel
+  buttons and the home-screen media card use the same session. The session's playlist is a
+  window of `/api/player`'s queue in play order (`playOrder`) around the current item.
+- Player state is driven by `PUT /api/player/*` (never a private local queue). The
+  `GET /api/player/events` stream is held by the app process, not by a screen, and every
+  frame is read by its `event:` name — `hello`, `ping`, `clock` and `devices` all decode as an
+  empty `PlayerState` if taken for one. A stream silent for 45 s (three missed pings) is reopened.
+- Names itself as a device (`X-Mousa-Device` / `X-Mousa-Device-Name` on every request,
+  `?device=&deviceName=` on the stream) and plays audio only while it is `activeDevice`. A play
+  or a pick made in the car first moves playback to the car (`PUT /api/player/transfer`) when
+  another device has it; next, previous, seek and pause act as a remote control would. It sends
+  `play`/`pause`, never `toggle`.
+- While it plays, it reports a natural end with `PUT /api/player/finished` and its audible
+  position with `PUT /api/player/sync` (`ifUpdatedAt` set), and sends `positionMs` with `pause`.
+- Picking a song in the queue rebuilds the queue from that song in play order
+  (`play` with `keepOrder` and `queued`), the way the web client's queue does.
 - Authenticates with a **device token** (`Authorization: Bearer mousa_…`) created from the
   web UI's *Car access* screen — the car cannot run a browser sign-in flow. A revoked or
-  mistyped token gets `401 invalid_token`, which the app should surface as "sign in again"
+  mistyped token gets `401 invalid_token`, which the app surfaces as "sign in again"
   rather than showing an empty library.
 - Only `/api/auth/*` enforces the `Origin` check; the `/api/*` data and player routes do
   not, so the token alone is enough for everything the car needs.

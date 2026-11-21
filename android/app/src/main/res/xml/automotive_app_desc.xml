@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Declares mousa a media app: Android Auto and Android Automotive OS list it as a media source. -->
+<automotiveApp>
+    <uses name="media" />
+</automotiveApp>
