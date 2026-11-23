@@ -145,6 +145,11 @@ class PlaybackService : MediaLibraryService() {
         override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
             // whoever connects (the car, the notification) follows the server from now on
             container.playerSync.start()
+            if (controller.packageName == AndroidAutoStatus.ANDROID_AUTO || session.isAutomotiveController(controller)) {
+                // proof that the car sees mousa (Account screen → Android Auto, and the server log)
+                AndroidAutoStatus.recordConnection(this@PlaybackService)
+                PlayerHolder.log("android auto connected (${controller.packageName})")
+            }
             val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
                 .add(SessionCommand(ACTION_SHUFFLE, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_REPEAT, Bundle.EMPTY))

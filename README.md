@@ -535,6 +535,17 @@ phone as well (once). Android Auto then lists **mousa** among the car's media ap
    steering-wheel buttons work too. The media app works while the car moves, so a passenger
    can choose the music.
 
+**mousa missing from Android Auto** (not on the car screen, not even in Android Auto's
+*Customize launcher*, where Play Store apps such as VLC are): Android Auto has not let a
+sideloaded app in. Its *Unknown sources* developer setting is off — Android Auto updates can
+turn it back off — so switch it on again (step 2), tick mousa in *Customize launcher*, and
+reconnect. The app's **Account → Android Auto** section checks the rest on the phone: Android
+Auto installed, mousa's media service present, where mousa was installed from, the last time
+Android Auto opened mousa (also logged on the server as `[playback] … android auto
+connected`), and whether the phone may put mousa to sleep (*Allow background* lifts that).
+Installing mousa through a Play Console internal testing track makes it a Play Store app,
+which Android Auto lists without *Unknown sources*.
+
 The app is a device of your account like a browser tab, named "<phone model> · app" in the
 device picker. Choosing a song in the car, or pressing play there, moves playback to it, so
 the music comes out of the car; a song started in the web app plays where the web app

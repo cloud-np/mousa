@@ -8,6 +8,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Account → Android Auto offers to stop the system putting mousa to sleep -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Account → Android Auto checks that Android Auto is installed -->
+    <queries>
+        <package android:name="com.google.android.projection.gearhead" />
+    </queries>
 
     <!--
       Android Automotive OS declarations (the same APK runs on a phone, where it is the

@@ -45,6 +45,7 @@ import dev.mousa.automotive.data.DeviceToken
 import dev.mousa.automotive.data.MeResponse
 import dev.mousa.automotive.data.SpotifyStatus
 import dev.mousa.automotive.offline.OfflineDownloadsSection
+import dev.mousa.automotive.playback.AndroidAutoStatus
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaAccent
 import dev.mousa.automotive.ui.MousaDanger
@@ -158,6 +159,9 @@ fun AccountScreen() {
 
         // downloads on this device
         Section("Downloads on this device") { OfflineDownloadsSection() }
+
+        // why mousa might be missing from the car
+        Section("Android Auto") { AndroidAutoSection() }
 
         // car access
         if (signedInReal) {
@@ -351,6 +355,67 @@ fun AccountScreen() {
             },
             dismissButton = { TextButton(onClick = { confirmSignOut = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun AndroidAutoSection() {
+    val context = LocalContext.current
+    var report by remember { mutableStateOf(AndroidAutoStatus.report(context)) }
+    // read again whenever the screen comes back (after changing a setting elsewhere)
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle) {
+        lifecycle.currentStateFlow.collect { state ->
+            if (state == androidx.lifecycle.Lifecycle.State.RESUMED) report = AndroidAutoStatus.report(context)
+        }
+    }
+
+    @Composable
+    fun Check(ok: Boolean, text: String) {
+        Row(Modifier.padding(vertical = 3.dp)) {
+            Text(if (ok) "✓" else "!", color = if (ok) MousaAccent else MousaDanger, modifier = Modifier.padding(end = 10.dp))
+            Text(text, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+
+    Check(report.androidAutoVersion != null, report.androidAutoVersion?.let { "Android Auto $it is installed" } ?: "Android Auto is not installed on this phone")
+    Check(report.mediaServiceVisible, if (report.mediaServiceVisible) "mousa offers Android Auto its media library" else "mousa's media service is missing — reinstall the app")
+    Check(
+        report.fromPlayStore,
+        if (report.fromPlayStore) {
+            "Installed from the Play Store"
+        } else {
+            "Installed outside the Play Store: Android Auto hides mousa (even from Customize launcher) until its Unknown sources setting is on"
+        },
+    )
+    Check(
+        report.lastConnectedAt > 0,
+        if (report.lastConnectedAt > 0) {
+            "Android Auto last opened mousa " + DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(report.lastConnectedAt))
+        } else {
+            "Android Auto has never opened mousa on this phone"
+        },
+    )
+    Check(
+        report.batteryUnrestricted,
+        if (report.batteryUnrestricted) "Battery: not restricted" else "Battery: optimised — the phone may put mousa to sleep in the background",
+    )
+
+    if (!report.fromPlayStore) {
+        Text(
+            "If mousa is missing in the car: Android Auto settings → tap Version about ten times → ⋮ → Developer settings → " +
+                "Unknown sources on. Then Customize launcher → tick mousa, and reconnect the car. Android Auto updates can " +
+                "switch Unknown sources off again — check it there first when mousa disappears.",
+            color = MousaTextDim,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+    }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.padding(top = 10.dp)) {
+        OutlinedButton(onClick = { AndroidAutoStatus.openAndroidAutoSettings(context) }) { Text("Android Auto settings") }
+        if (!report.batteryUnrestricted) {
+            OutlinedButton(onClick = { AndroidAutoStatus.openBatterySettings(context) }) { Text("Allow background") }
+        }
     }
 }
 
