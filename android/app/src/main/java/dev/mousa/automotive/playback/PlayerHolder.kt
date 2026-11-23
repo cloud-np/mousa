@@ -550,9 +550,27 @@ object PlayerHolder {
 
         override fun seekTo(positionMs: Long) = seek(positionMs)
 
+        /**
+         * A song picked in the car's queue (Android Auto's and Android Automotive's now-playing
+         * queue list): jump to that queue entry on the server, as the app's queue screen does.
+         */
         override fun seekTo(mediaItemIndex: Int, positionMs: Long) {
-            // jumping to another queue entry is not offered (see availableCommands)
-            if (mediaItemIndex == player.currentMediaItemIndex) seekTo(positionMs)
+            if (mediaItemIndex == player.currentMediaItemIndex) {
+                seekTo(if (positionMs == C.TIME_UNSET) 0 else positionMs)
+                return
+            }
+            jumpTo(mediaItemIndex)
+        }
+
+        override fun seekToDefaultPosition(mediaItemIndex: Int) {
+            if (mediaItemIndex == player.currentMediaItemIndex) seekTo(0) else jumpTo(mediaItemIndex)
+        }
+
+        private fun jumpTo(mediaItemIndex: Int) {
+            if (mediaItemIndex !in 0 until player.mediaItemCount) return
+            val queueIndex = parseMediaId(player.getMediaItemAt(mediaItemIndex).mediaId)?.first ?: return
+            val c = container ?: return
+            dev.mousa.automotive.feature.queue.jumpInQueue(c, queueIndex)
         }
 
         /**
@@ -592,9 +610,25 @@ object PlayerHolder {
                     Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
                     Player.COMMAND_SEEK_TO_PREVIOUS,
                     Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    // the car's queue list: picking a song jumps to it (see seekTo above)
+                    Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+                    Player.COMMAND_SET_SHUFFLE_MODE,
+                    Player.COMMAND_SET_REPEAT_MODE,
                 )
-                .remove(Player.COMMAND_SEEK_TO_MEDIA_ITEM)
                 .build()
+
+        override fun setShuffleModeEnabled(shuffleModeEnabled: Boolean) {
+            sync()?.command("Shuffle") { setShuffle(shuffleModeEnabled) }
+        }
+
+        override fun setRepeatMode(repeatMode: Int) {
+            val mode = when (repeatMode) {
+                Player.REPEAT_MODE_ONE -> "one"
+                Player.REPEAT_MODE_ALL -> "all"
+                else -> "off"
+            }
+            sync()?.command("Repeat") { setRepeat(mode) }
+        }
 
         override fun isCommandAvailable(command: Int): Boolean = availableCommands.contains(command)
     }
@@ -1199,7 +1233,12 @@ object PlayerHolder {
             .setIsBrowsable(false)
             .setIsPlayable(playable)
             .setMediaType(MediaMetadata.MEDIA_TYPE_MUSIC)
-            .apply { api.coverUrl(track)?.let { setArtworkUri(Uri.parse(it)) } }
+            .apply {
+                // the car loads only content:// covers (ArtworkProvider); the web URL elsewhere
+                val cover = api.coverUrl(track) ?: return@apply
+                val context = appContext
+                setArtworkUri(context?.let { Artwork.uriFor(it, cover) } ?: Uri.parse(cover))
+            }
             .build()
 
     /** The phone and the server's clock agree within this (web DRIFT_TOLERANCE_MS). */

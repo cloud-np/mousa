@@ -23,8 +23,8 @@ android {
         applicationId = "dev.mousa.automotive"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     buildFeatures {
@@ -110,4 +110,7 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.7.0")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+
+    // JVM unit tests (gradle :app:testDebugUnitTest): queue logic the car relies on
+    testImplementation("junit:junit:4.13.2")
 }

@@ -24,6 +24,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import dev.mousa.automotive.offline.Offline
@@ -38,7 +42,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.produceState
 import dev.mousa.automotive.data.PlayerState
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.playback.PlayerHolder
@@ -269,21 +272,22 @@ fun ScreenHeader(
  */
 @Composable
 fun rememberLivePosition(player: PlayerState?, thisDevicePlays: Boolean): Long {
-    val position by produceState(initialValue = player?.positionMs ?: 0L, player, player?.isPlaying, thisDevicePlays) {
-        fun read(): Long {
-            val exo = PlayerHolder.current
-            return if (thisDevicePlays && exo != null && exo.mediaItemCount > 0) {
-                exo.currentPosition.coerceAtLeast(0L)
-            } else {
-                player?.livePosition() ?: 0L
-            }
+    fun read(): Long {
+        val exo = PlayerHolder.current
+        return if (thisDevicePlays && exo != null && exo.mediaItemCount > 0) {
+            exo.currentPosition.coerceAtLeast(0L)
+        } else {
+            player?.livePosition() ?: 0L
         }
-        value = read()
+    }
+    var position by remember { mutableLongStateOf(player?.positionMs ?: 0L) }
+    LaunchedEffect(player, player?.isPlaying, thisDevicePlays) {
+        position = read()
         // Only tick while something plays. An always-animating UI never reaches an idle
         // state, which burns battery and defeats accessibility and test tooling.
         while (player?.isPlaying == true) {
             delay(400)
-            value = read()
+            position = read()
         }
     }
     return position.coerceIn(0L, (player?.durationMs ?: 0L).coerceAtLeast(0L).takeIf { it > 0 } ?: Long.MAX_VALUE)
