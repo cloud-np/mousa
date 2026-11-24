@@ -571,6 +571,10 @@ export const api = {
       `/api/device-tokens/${id}`,
       { method: "DELETE" },
     ),
+
+  /** Set a new password for the signed-in account (no email, no current password). */
+  changePassword: (newPassword: string) =>
+    request<{ changed: boolean }>("/api/account/password", { method: "POST", body: JSON.stringify({ newPassword }) }),
 };
 
 /** Audio stream URL for the <audio> element (token in the query, no headers there). */

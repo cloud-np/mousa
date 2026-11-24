@@ -1775,6 +1775,28 @@ document.addEventListener("click", (event) => {
       });
       break;
     }
+
+    case "change-password": {
+      const newPassword = (document.getElementById("password-new") as HTMLInputElement | null)?.value ?? "";
+      const confirm = (document.getElementById("password-confirm") as HTMLInputElement | null)?.value ?? "";
+      if (newPassword.length < 4) {
+        toast("Enter a new password of at least 4 characters", "error");
+        break;
+      }
+      if (newPassword !== confirm) {
+        toast("The two passwords do not match", "error");
+        break;
+      }
+      void guard("change password", async () => {
+        await api.changePassword(newPassword);
+        const first = document.getElementById("password-new") as HTMLInputElement | null;
+        const second = document.getElementById("password-confirm") as HTMLInputElement | null;
+        if (first) first.value = "";
+        if (second) second.value = "";
+        toast("Password changed", "ok");
+      });
+      break;
+    }
   }
 });
 

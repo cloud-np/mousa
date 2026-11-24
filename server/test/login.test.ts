@@ -237,6 +237,7 @@ async function scenario(which: "default" | "token"): Promise<void> {
     ["GET", "/api/import/spotify/preview?url=x"],
     ["POST", "/api/import/spotify"],
     ["GET", "/api/device-tokens"],
+    ["POST", "/api/account/password"],
     ["GET", "/api/spotify/status"],
     // an unknown route is refused before routing, so the API cannot be enumerated
     ["GET", "/api/does-not-exist"],
@@ -566,6 +567,48 @@ async function scenario(which: "default" | "token"): Promise<void> {
     test("the CLI-created account signs in with its password", async () => {
       expect((await signIn(`cli-${which}@example.com`, "cli-pass:word-1")).status).toBe(200);
       expect((await signIn(`cli-${which}@example.com`, "another-password-1")).status).toBe(401);
+    });
+
+    test("a signed-in account sets a new password with no email and no current password", async () => {
+      const email = `newpass-${which}@example.com`;
+      const { cookie } = await memberSignedIn(email, "password-12345");
+      const token = withToken ? SERVER_TOKEN : undefined;
+
+      const changed = await call("POST", "/api/account/password", { cookie, token, body: { newPassword: "new-pass-1" } });
+      expect(changed.status).toBe(200);
+      expect(changed.body).toEqual({ changed: true });
+
+      // the old password no longer opens the account; the new one does
+      expect((await signIn(email, "password-12345")).status).toBe(401);
+      expect((await signIn(email, "new-pass-1")).status).toBe(200);
+
+      // too short is refused, and the password stays as it was
+      const short = await call("POST", "/api/account/password", { cookie, token, body: { newPassword: "abc" } });
+      expect(short.status).toBe(400);
+      expect(short.body.error.code).toBe("password_too_short");
+      expect((await signIn(email, "new-pass-1")).status).toBe(200);
+    });
+
+    test("a username account sets a new password the same way", async () => {
+      const username = `newpass-user-${which}`;
+      expect(await seed.ensureAccount({ username, password: "username-pass-1", name: "Mike" })).toBe("created");
+      const { cookie } = await signIn(username, "username-pass-1");
+      expect(cookie).toContain("better-auth.session_token=");
+      const token = withToken ? SERVER_TOKEN : undefined;
+
+      const changed = await call("POST", "/api/account/password", { cookie, token, body: { newPassword: "username-pass-2" } });
+      expect(changed.status).toBe(200);
+      expect((await signIn(username, "username-pass-1")).status).toBe(401);
+      expect((await signIn(username, "username-pass-2")).status).toBe(200);
+    });
+
+    test("a device token can set a new password too (the car)", async () => {
+      const email = `newpass-car-${which}@example.com`;
+      const { id } = await memberSignedIn(email, "password-12345");
+      const device = authModule.createDeviceToken(id, "test");
+      const changed = await call("POST", "/api/account/password", { token: device, body: { newPassword: "car-pass-1" } });
+      expect(changed.status).toBe(200);
+      expect((await signIn(email, "car-pass-1")).status).toBe(200);
     });
   });
 

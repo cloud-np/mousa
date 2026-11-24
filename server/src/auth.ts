@@ -851,6 +851,37 @@ export function applyAdminRoles(identifiers: readonly string[] = adminEmails()):
   return granted;
 }
 
+/** An account with no password at all: it signs in through Google. */
+export class NoPasswordAccountError extends Error {}
+
+/**
+ * Set a new password for the account already signed in — the only kind of reset mousa has.
+ *
+ * Deliberately not Better Auth's own change-password endpoint: that one needs a session
+ * cookie and the *current* password, and the car signs in with a device token. Here being
+ * signed in is the whole verification; the client asks for the new password twice and
+ * checks the two match. Length is the same rule sign-in and seeding use (above).
+ *
+ * Only an account with a credential row has a password to change. A Google-only account
+ * signs in through Google and has none, so it gets a message saying so rather than a new
+ * credential quietly appearing.
+ */
+export async function setPassword(userId: string, newPassword: string): Promise<void> {
+  if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    throw new Error(`a password needs at least ${MIN_PASSWORD_LENGTH} characters`);
+  }
+  if (newPassword.length > MAX_PASSWORD_LENGTH) {
+    throw new Error(`a password can be at most ${MAX_PASSWORD_LENGTH} characters`);
+  }
+  const context = await auth.$context;
+  const account = await context.internalAdapter.findCredentialAccount(userId);
+  if (!account || !account.password) {
+    throw new NoPasswordAccountError("this account signs in with Google, so it has no password");
+  }
+  const hash = await context.password.hash(newPassword);
+  await context.internalAdapter.updateAccount(account.id, { password: hash });
+}
+
 // ---------------------------------------------------------------- device tokens
 
 export interface DeviceTokenRow {

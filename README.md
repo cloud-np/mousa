@@ -429,12 +429,15 @@ the Better Auth configuration the owner's sites share (installed from GitHub Pac
 * **Admins:** `MOUSA_ADMIN_EMAILS` (default: the first `MOUSA_SEED_USERS` email) get Better
   Auth's `admin` role at boot. Each entry can be an email or a username. It is never taken
   away, and there is no admin UI in mousa.
-* **No email is sent.** No email sender is configured, so there is **no password reset** and
-  no code by email. For a forgotten password an admin can set a new one through Better Auth's
-  admin API (`POST /api/auth/admin/set-user-password` with `{ userId, newPassword }`, signed in
-  as the admin; `GET /api/auth/admin/list-users` gives the ids). A sender (the fleet's
-  `@cloud-np/send-emails-zoho` or `-resend`) can be wired into `server/src/auth.ts`'s
-  `sendEmail` later; until then a mail Better Auth would send is only logged as "not sent".
+* **No email is sent.** No email sender is configured, so there is **no password reset by
+  email** and no code by email. A signed-in account can set a new password itself, from the
+  account dialog in the web app ("Password": type the new password twice — no email, no
+  current password; 4–128 characters). For a forgotten password an admin can set a new one
+  through Better Auth's admin API (`POST /api/auth/admin/set-user-password` with
+  `{ userId, newPassword }`, signed in as the admin; `GET /api/auth/admin/list-users` gives
+  the ids). A sender (the fleet's `@cloud-np/send-emails-zoho` or `-resend`) can be wired into
+  `server/src/auth.ts`'s `sendEmail` later; until then a mail Better Auth would send is only
+  logged as "not sent".
 * **`MOUSA_PRODUCTION=1`** (compose sets it) marks a deployment: one-time codes are never
   written to the log (development prints them to the console), the dev test accounts cannot
   exist, and sign-in rate limiting stays on.
@@ -665,10 +668,13 @@ first, then shows the sign-in page.
 
 * **Sign out** goes back to the sign-in page and stops the music. A session that ends
   elsewhere (signed out in another tab, expired) does the same on the next request.
-* Signing in asks only for an email and password. "Continue with Google" appears only when
-  [Google is configured](#google-sign-in-optional), and lets in allowlisted emails only. (A
-  *Create account* form exists in the client for a server that reports `signUpEnabled: true`;
-  mousa never does.)
+* **Change password** from the account dialog ("Password"): type the new password twice and
+  that is all — no email to confirm it and no current-password prompt, because being signed in
+  is the verification. 4 to 128 characters. A Google-only account has no password to change.
+* Signing in asks only for an email address or a username, and a password. "Continue with
+  Google" appears only when [Google is configured](#google-sign-in-optional), and lets in
+  allowlisted emails only. (A *Create account* form exists in the client for a server that
+  reports `signUpEnabled: true`; mousa never does.)
 * **Each account has its own library**: the songs it downloaded or put in a playlist. A song
   someone else downloaded does not show up (in Songs, artists, Home, search's "downloaded"
   marks or autoplay) until you ask for it too — which is instant, as

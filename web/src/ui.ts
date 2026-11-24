@@ -1751,6 +1751,18 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
                </div>
                <div id="device-token-list" class="small">Loading…</div>
              </div>
+             <div class="account-section">
+               <h3 class="small">Password</h3>
+               <p class="small muted">
+                 Type the new password twice — there is no email to confirm it, and no need for the
+                 old one. You are signed in, so that is all it takes.
+               </p>
+               <div class="form-col">
+                 <input id="password-new" type="password" placeholder="New password (at least 4 characters)" autocomplete="new-password" />
+                 <input id="password-confirm" type="password" placeholder="New password again" autocomplete="new-password" />
+                 <button class="btn primary block" data-action="change-password">${icon("check")}<span>Change password</span></button>
+               </div>
+             </div>
              <button class="btn block" data-action="sign-out">${icon("logout")}<span>Sign out</span></button>`
           : ""
       }
@@ -1767,7 +1779,7 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
   renderOfflinePanel();
 
   // Enter submits, like any other login form
-  const submitAction = signingUp ? "sign-up-email" : "sign-in-email";
+  const submitAction = signedIn ? "change-password" : signingUp ? "sign-up-email" : "sign-in-email";
   host.querySelector(".form-col")?.addEventListener("keydown", (event) => {
     if ((event as KeyboardEvent).key !== "Enter") return;
     event.preventDefault();

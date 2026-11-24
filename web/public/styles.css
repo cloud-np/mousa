@@ -1753,6 +1753,18 @@ img.avatar {
   font-size: 13px;
 }
 
+/* the Password block in the account dialog shares the device-tokens section look */
+.account-section {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.account-section h3 {
+  margin: 0 0 6px;
+  font-size: 13px;
+}
+
 .token-new {
   margin: 10px 0;
   padding: 10px;
