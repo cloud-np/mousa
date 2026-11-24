@@ -19,6 +19,8 @@ data class MeResponse(
     val tokenAccess: Boolean = false,
     /** people may create their own account (false: closed sign-up) */
     val signUpEnabled: Boolean = false,
+    /** an account signs in with a username as well as an email address */
+    val usernameEnabled: Boolean = false,
 )
 
 @Serializable
@@ -26,6 +28,8 @@ data class MeUser(
     val id: String = "",
     val name: String = "",
     val email: String? = null,
+    /** the account's username, when it has one (it can sign in with this or the email) */
+    val username: String? = null,
     val image: String? = null,
     val isAnonymous: Boolean = false,
     /** how the request was authenticated: "session", "token", "legacy"… */

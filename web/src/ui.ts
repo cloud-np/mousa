@@ -10,7 +10,7 @@
  */
 import type { DeviceInfo, DownloadJob, Playlist, RepeatMode, SearchResult } from "../../server/src/types.ts";
 import { coverUrl, api, token, type PlayerState, type QueueItem, type Track } from "./api.ts";
-import { accountConfig, currentAccount, initials } from "./account.ts";
+import { accountConfig, accountHandle, currentAccount, initials } from "./account.ts";
 import { audio, playOrderIndexOf, playOrderOf } from "./audio.ts";
 import { deviceKind, thisDevice } from "./device.ts";
 import { albumKey, getState, shownPlaylistTracks, type AppState, type StateKey, type ViewName } from "./store.ts";
@@ -1530,8 +1530,12 @@ export function renderAccount(): void {
 
   const label = account.isAnonymous
     ? "Guest"
-    : (account.name?.trim() || account.email || "Account");
-  const sub = account.isAnonymous ? "Data stays on this device" : (account.email ?? "");
+    : (account.name?.trim() || accountHandle(account) || "Account");
+  const sub = account.isAnonymous
+    ? "Data stays on this device"
+    : account.username && account.email
+      ? `${account.username} · ${account.email}`
+      : accountHandle(account);
 
   // The chip itself opens the account dialog: on a phone the sidebar shrinks to a top bar
   // and the chip (just the avatar there) is the way in to sign-in, car access and sign-out.
@@ -1599,7 +1603,11 @@ export function renderSignInPage(mode: "signin" | "signup" = "signin", needsToke
       }
       <form class="form-col" id="gate-form" onsubmit="return false" novalidate>
         ${signingUp ? `<input id="account-name" type="text" placeholder="Your name" autocomplete="name" />` : ""}
-        <input id="account-email" type="email" placeholder="you@example.com" autocomplete="${signingUp ? "email" : "username"}" autocapitalize="off" spellcheck="false" />
+        ${
+          signingUp
+            ? `<input id="account-email" type="email" placeholder="you@example.com" autocomplete="email" autocapitalize="off" spellcheck="false" />`
+            : `<input id="account-email" type="text" placeholder="Email or username" autocomplete="username" autocapitalize="off" spellcheck="false" />`
+        }
         <input id="account-password" type="password" placeholder="${signingUp ? "Password (at least 4 characters)" : "Password"}" autocomplete="${signingUp ? "new-password" : "current-password"}" />
         <button class="btn ${config.googleEnabled ? "" : "primary "}block" data-action="${signingUp ? "sign-up-email" : "sign-in-email"}">${signingUp ? "Create account" : "Sign in"}</button>
       </form>
@@ -1672,7 +1680,9 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
       ${
         signedIn
           ? `<p class="small muted">
-               Signed in as <strong>${esc(account?.email ?? account?.name ?? "")}</strong>.
+               Signed in as <strong>${esc(account ? accountHandle(account) : "")}</strong>${
+                 account?.username && account.email ? ` (${esc(account.email)})` : ""
+               }.
                Your playlists, queue and history live with this account.
              </p>`
           : signingUp
@@ -1708,7 +1718,7 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
                  <button class="linklike" data-action="sign-in-prompt">Sign in</button>
                </div>`
             : `<div class="form-col">
-                 <input id="account-email" type="email" placeholder="you@example.com" autocomplete="email" />
+                 <input id="account-email" type="text" placeholder="Email or username" autocomplete="username" autocapitalize="off" spellcheck="false" />
                  <input id="account-password" type="password" placeholder="Your password" autocomplete="current-password" />
                  <button class="btn primary block" data-action="sign-in-email">Sign in</button>
                </div>

@@ -435,10 +435,55 @@ async function scenario(which: "default" | "token"): Promise<void> {
         ],
         errors: [],
       });
+      // an entry without an @ is a username, not an email
+      expect(seed.parseSeedUsers("mike48:pass-1,Ann.Marie:pass-2")).toEqual({
+        accounts: [
+          { username: "mike48", password: "pass-1" },
+          { username: "Ann.Marie", password: "pass-2" },
+        ],
+        errors: [],
+      });
       const bad = seed.parseSeedUsers("no-colon-here,:nopass-email,c@x.test:");
       expect(bad.accounts).toEqual([]);
       // problems name the entry, never its content (it might be a password)
-      expect(bad.errors).toEqual(["entry 1 is not email:password", "entry 2 is not email:password", "entry 3 is not email:password"]);
+      expect(bad.errors).toEqual(["entry 1 is not user:password", "entry 2 is not user:password", "entry 3 is not user:password"]);
+    });
+
+    test("an account made with a username signs in with it, and its stand-in address stays hidden", async () => {
+      const username = `mike48-${which}`;
+      expect(await seed.ensureAccount({ username, password: "username-pass-1", name: "Mike" })).toBe("created");
+
+      const row = db.query("SELECT email, username, name, emailVerified FROM user WHERE username = ?").get(username) as {
+        email: string;
+        username: string;
+        name: string;
+        emailVerified: number;
+      };
+      expect(row).toMatchObject({ username, name: "Mike", emailVerified: 1 });
+      expect(row.email).toBe(`${username}@users.mousa.invalid`);
+
+      // the browser posts what the person typed to the email endpoint, as better-auth expects
+      for (const identifier of [username, username.toUpperCase()]) {
+        const res = await call("POST", "/api/auth/sign-in/email", { body: { email: identifier, password: "username-pass-1" }, headers: { Origin: ORIGIN } });
+        expect({ identifier, status: res.status }).toEqual({ identifier, status: 200 });
+        // /api/me reports the username, never the stand-in address
+        const me = await call("GET", "/api/me", { cookie: sessionCookie(res) });
+        expect(me.body.user).toMatchObject({ email: null, username });
+      }
+
+      // the plugin's own endpoint works too
+      const native = await call("POST", "/api/auth/sign-in/username", { body: { username, password: "username-pass-1" }, headers: { Origin: ORIGIN } });
+      expect(native.status).toBe(200);
+      // a wrong password and an unknown username fail the same way
+      const wrong = await call("POST", "/api/auth/sign-in/email", { body: { email: username, password: "nope" }, headers: { Origin: ORIGIN } });
+      expect(wrong.status).toBe(401);
+      expect(wrong.body.code).toBe("INVALID_EMAIL_OR_PASSWORD");
+      const unknown = await call("POST", "/api/auth/sign-in/email", { body: { email: "no-such-person", password: "nope" }, headers: { Origin: ORIGIN } });
+      expect(unknown.status).toBe(401);
+      expect(unknown.body.code).toBe("INVALID_EMAIL_OR_PASSWORD");
+
+      // seeding again leaves it alone; a taken username is not created twice
+      expect(await seed.ensureAccount({ username, password: "another-pass-2" })).toBe("exists");
     });
 
     test("boot seeding creates missing accounts once, verified and real, and never logs a password", async () => {

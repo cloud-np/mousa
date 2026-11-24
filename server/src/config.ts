@@ -114,9 +114,10 @@ export const PUBLIC_URL = process.env.MOUSA_PUBLIC_URL ?? "";
  */
 export const REQUIRE_LOGIN = !["0", "false", "no", "off"].includes((process.env.MOUSA_REQUIRE_LOGIN ?? "").trim().toLowerCase());
 /**
- * Accounts created at boot when missing: `email:password[,email2:password2]` (split on the
- * first `:`, so a password may contain one; entries are comma-separated). An existing
- * account is left alone — its password is never reset. See seed.ts.
+ * Accounts created at boot when missing: `user:password[,user2:password2]`, where `user` is an
+ * email address or a username (split on the first `:`, so a password may contain one; entries
+ * are comma-separated). An existing account is left alone — its password is never reset. See
+ * seed.ts.
  */
 export const SEED_USERS = process.env.MOUSA_SEED_USERS ?? "";
 /**
@@ -126,8 +127,8 @@ export const SEED_USERS = process.env.MOUSA_SEED_USERS ?? "";
  */
 export const ALLOWED_EMAILS = parseEmailList(process.env.MOUSA_ALLOWED_EMAILS);
 /**
- * Accounts given the admin role at boot (comma-separated). Unset: the first MOUSA_SEED_USERS
- * email. Set but empty: nobody.
+ * Accounts given the admin role at boot (comma-separated emails or usernames). Unset: the
+ * first MOUSA_SEED_USERS account that has an email. Set but empty: nobody.
  */
 export const ADMIN_EMAILS_RAW = process.env.MOUSA_ADMIN_EMAILS;
 /**
@@ -154,16 +155,62 @@ export const TRUSTED_PROXIES = (process.env.MOUSA_TRUSTED_PROXIES ?? "")
   .map((entry) => entry.trim())
   .filter(Boolean);
 
+/** Usernames: what a person signs in as when they have no email address. */
+export const USERNAME_MIN_LENGTH = 3;
+export const USERNAME_MAX_LENGTH = 30;
+/** The same characters Better Auth's username plugin accepts (a `-` was added for names like `ann-marie`). */
+export const USERNAME_PATTERN = /^[a-zA-Z0-9_.-]+$/;
+
+/** Trimmed and lower-cased, so `Mike48` and `mike48` are the same account. */
+export function normalizeUsername(raw: string): string {
+  return raw.trim().toLowerCase();
+}
+
+/** Does this look like an email rather than a username? Used only to pick a sign-in route. */
+export function looksLikeEmail(value: string): boolean {
+  return value.includes("@");
+}
+
+export function isValidUsername(raw: string): boolean {
+  const username = raw.trim();
+  return username.length >= USERNAME_MIN_LENGTH && username.length <= USERNAME_MAX_LENGTH && USERNAME_PATTERN.test(username);
+}
+
+/**
+ * Better Auth's user table needs a unique, non-empty `email`, so an account that signs in
+ * with a username gets one on this reserved domain. It is not an address anyone can mail:
+ * `.invalid` is the DNS "never resolves" TLD, and nothing here sends to it.
+ */
+export const USERNAME_EMAIL_DOMAIN = "users.mousa.invalid";
+
+/** The stand-in email an account with this username is stored under. */
+export function placeholderEmailForUsername(raw: string): string {
+  return `${normalizeUsername(raw)}@${USERNAME_EMAIL_DOMAIN}`;
+}
+
+/** Is this one of those stand-in addresses (rather than an address a person actually has)? */
+export function isPlaceholderEmail(raw: string): boolean {
+  return raw.trim().toLowerCase().endsWith(`@${USERNAME_EMAIL_DOMAIN}`);
+}
+
 export interface SeedAccount {
-  email: string;
+  /** The person's email, or (instead) their username: exactly one is set. */
+  email?: string;
+  username?: string;
   password: string;
   name?: string;
 }
 
+/** "mike48" or "someone@example.com": what a log line or an error should name the account by. */
+export function accountLabel(account: Pick<SeedAccount, "email" | "username">): string {
+  return account.email ?? account.username ?? "";
+}
+
 /**
- * Parse `email:password[,email2:password2]` (MOUSA_SEED_USERS). Each entry is split on its
- * *first* `:`, so a password may contain `:` (but not `,`, which separates entries). Problems
- * are reported by entry number only: an entry that failed to parse may well be a password.
+ * Parse `user:password[,user2:password2]` (MOUSA_SEED_USERS), where `user` is an email address
+ * or a username. Each entry is split on its *first* `:`, so a password may contain `:` (but
+ * not `,`, which separates entries). Problems are reported by entry number only: an entry that
+ * failed to parse may well be a password.
  */
 export function parseSeedUsers(raw: string): { accounts: SeedAccount[]; errors: string[] } {
   const accounts: SeedAccount[] = [];
@@ -173,13 +220,13 @@ export function parseSeedUsers(raw: string): { accounts: SeedAccount[]; errors: 
     const trimmed = entry.trim();
     if (!trimmed) return;
     const colon = trimmed.indexOf(":");
-    const email = colon > 0 ? trimmed.slice(0, colon).trim() : "";
+    const user = colon > 0 ? trimmed.slice(0, colon).trim() : "";
     const password = colon > 0 ? trimmed.slice(colon + 1) : "";
-    if (!email || !password) {
-      errors.push(`entry ${index + 1} is not email:password`);
+    if (!user || !password) {
+      errors.push(`entry ${index + 1} is not user:password`);
       return;
     }
-    accounts.push({ email, password });
+    accounts.push(looksLikeEmail(user) ? { email: user, password } : { username: user, password });
   });
   return { accounts, errors };
 }

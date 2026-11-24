@@ -23,6 +23,7 @@ import type { BetterAuthOptions, BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import { createCookieGetter, getCookies } from "better-auth/cookies";
 import { anonymous } from "better-auth/plugins/anonymous";
+import { username } from "better-auth/plugins/username";
 import { isIP } from "node:net";
 import { hostname, networkInterfaces } from "node:os";
 import {
@@ -33,8 +34,12 @@ import {
   GOOGLE_CLIENT_ID,
   GOOGLE_CLIENT_SECRET,
   GOOGLE_ENABLED,
+  isPlaceholderEmail,
+  isValidUsername,
+  normalizeUsername,
   parseEmailList,
   parseSeedUsers,
+  placeholderEmailForUsername,
   PORT,
   PRODUCTION,
   PUBLIC_URL,
@@ -42,6 +47,9 @@ import {
   SEED_USERS,
   TOKEN,
   TRUSTED_PROXIES,
+  USERNAME_MAX_LENGTH,
+  USERNAME_MIN_LENGTH,
+  USERNAME_PATTERN,
 } from "./config.ts";
 import { db, getSetting, setSetting, tx } from "./db.ts";
 import { log } from "./util.ts";
@@ -374,10 +382,14 @@ export const TEST_ACCOUNT_EMAILS: readonly string[] = ["test@mouza.local", "test
 /** The anonymous plugin's guest emails: `<id>@anonymous.placeholder.invalid`. */
 const GUEST_EMAIL_SUFFIX = "@anonymous.placeholder.invalid";
 
-/** The MOUSA_SEED_USERS emails, lower-cased, in order. */
-const SEED_EMAILS = parseEmailList(parseSeedUsers(SEED_USERS).accounts.map((account) => account.email).join(","));
+/** The MOUSA_SEED_USERS emails, lower-cased, in order. Username entries have none. */
+const SEED_EMAILS = parseEmailList(
+  parseSeedUsers(SEED_USERS)
+    .accounts.map((account) => account.email ?? "")
+    .join(","),
+);
 
-/** MOUSA_ALLOWED_EMAILS ∪ the MOUSA_SEED_USERS emails: who may ever hold an account. */
+/** MOUSA_ALLOWED_EMAILS ∪ the MOUSA_SEED_USERS emails: who may ever hold an account by email. */
 export const ALLOWED_EMAIL_LIST: readonly string[] = [...new Set([...ALLOWED_EMAILS, ...SEED_EMAILS])];
 
 /**
@@ -389,6 +401,12 @@ const operatorApproved = new Set<string>();
 
 function accountExists(email: string): boolean {
   return !!db.query("SELECT 1 AS x FROM user WHERE email = ? COLLATE NOCASE").get(email);
+}
+
+/** Is this username taken by an account (case-insensitively)? */
+export function usernameTaken(raw: string): boolean {
+  const username = normalizeUsername(raw);
+  return !!db.query("SELECT 1 AS x FROM user WHERE username = ? COLLATE NOCASE").get(username);
 }
 
 /**
@@ -408,6 +426,23 @@ export async function authorizeEmail(raw: string): Promise<boolean> {
   if (email.endsWith(GUEST_EMAIL_SUFFIX)) return !REQUIRE_LOGIN;
   if (TEST_ACCOUNT_EMAILS.includes(email)) return !PRODUCTION;
   return accountExists(email);
+}
+
+/**
+ * Find the account a sign-in identifier names: an email address, or a username when it has
+ * no `@`. Returns nothing when either has no account.
+ */
+export function findAccountUser(identifier: string): { id: string; email: string; username: string | null } | null {
+  const value = identifier.trim();
+  if (!value) return null;
+  const row = value.includes("@")
+    ? (db.query("SELECT id, email, username FROM user WHERE email = ? COLLATE NOCASE").get(value) as
+        | { id: string; email: string; username: string | null }
+        | null)
+    : (db.query("SELECT id, email, username FROM user WHERE username = ? COLLATE NOCASE").get(normalizeUsername(value)) as
+        | { id: string; email: string; username: string | null }
+        | null);
+  return row ?? null;
 }
 
 /**
@@ -530,7 +565,8 @@ const MOUSA_ADVANCED = {
  *    plugins run, so those are recomputed onto the context here too. MOUSA_AUTH_RATE_LIMIT=0
  *    (test suites only; ignored in production) switches the rate limiter off. It also sets
  *    the password length limits above, which Better Auth's routes read off the context.
- *  - a before-hook that refuses guest sign-in while sign-in is required.
+ *  - before-hooks: refuse guest sign-in while sign-in is required; let an account with a
+ *    username sign in through the email endpoint (clients post whatever the person typed).
  */
 const mousaAuthPlugin = {
   id: "mousa",
@@ -566,9 +602,48 @@ const mousaAuthPlugin = {
           });
         }),
       },
+      {
+        // Sign-in takes an email *or a username*: every client posts what the person typed to
+        // /sign-in/email, and a value without an `@` is an account's username. Swapping in the
+        // address that account is stored under leaves Better Auth's own email sign-in (password
+        // check, verification, rate limit, session cookie) to do the rest, so there is one
+        // sign-in path and the error for a wrong password never reveals which half was wrong.
+        matcher: (ctx) => ctx.path === "/sign-in/email",
+        handler: createAuthMiddleware(async (ctx) => {
+          const body = ctx.body as { email?: unknown; password?: unknown } | undefined;
+          const identifier = typeof body?.email === "string" ? body.email.trim() : "";
+          if (!body || !identifier || identifier.includes("@")) return;
+          const account = findAccountUser(identifier);
+          if (!account) {
+            throw new APIError("UNAUTHORIZED", {
+              code: "INVALID_EMAIL_OR_PASSWORD",
+              message: "Invalid email or password",
+            });
+          }
+          // Hand the endpoint this account's stand-in address instead of the username. The
+          // parsed body is the object the endpoint reads, and the returned context says the
+          // same through the hook pipeline, so either path carries the swap.
+          body.email = account.email;
+          return { context: { body: { ...body, email: account.email } } };
+        }),
+      },
     ],
   },
 } satisfies BetterAuthPlugin;
+
+/**
+ * Usernames for accounts that have no email address, through Better Auth's own username
+ * plugin (its `user.username` column, uniqueness and normalization). mousa's sign-in hook
+ * above resolves a username to its account; the plugin's `/sign-in/username` endpoint works
+ * for clients that prefer it.
+ */
+const mousaUsernamePlugin = username({
+  minUsernameLength: USERNAME_MIN_LENGTH,
+  maxUsernameLength: USERNAME_MAX_LENGTH,
+  usernameValidator: (value) => USERNAME_PATTERN.test(value) && isValidUsername(value),
+  // stored as typed for display, matched lower-cased
+  displayUsername: true,
+});
 
 export const auth = createCloudAuth({
   database: db,
@@ -596,6 +671,7 @@ export const auth = createCloudAuth({
         log("auth", `linked anonymous account to ${newUser.user.email ?? newUser.user.id}`);
       },
     }),
+    mousaUsernamePlugin,
     mousaAuthPlugin,
   ],
 });
@@ -691,7 +767,9 @@ function markExistingUsersVerified(): void {
 // ---------------------------------------------------------------- creating accounts
 
 export interface NewPasswordAccount {
-  email: string;
+  /** The person's email address, or (instead) a username. */
+  email?: string;
+  username?: string;
   password: string;
   name: string;
 }
@@ -702,25 +780,51 @@ export interface NewPasswordAccount {
  * with its own hasher; the email still has to pass authorizeEmail (the create hook) unless
  * `operator` is set, which is for the operator's own tools (MOUSA_SEED_USERS, seed:user).
  * It does not enforce a password length: callers do.
+ *
+ * An account given a `username` instead of an `email` is stored under its stand-in address
+ * (`<username>@users.mousa.invalid`, config.ts placeholderEmailForUsername) and can sign in
+ * with the username. The username goes through Better Auth's username plugin, so it is
+ * validated and kept unique there.
  */
 export async function createPasswordAccount(
   input: NewPasswordAccount,
   { operator = false }: { operator?: boolean } = {},
-): Promise<{ id: string; email: string }> {
+): Promise<{ id: string; email: string; username: string | null }> {
   await ensureAuthTables();
-  const email = input.email.trim().toLowerCase();
+  const username = input.username !== undefined ? normalizeUsername(input.username) : null;
+  if (!input.email && !username) throw new Error("an account needs an email address or a username");
+  if (input.email && username) throw new Error("an account takes an email address or a username, not both");
+  if (username && !isValidUsername(username)) {
+    throw new Error(
+      `"${username}" is not a username: ${USERNAME_MIN_LENGTH}-${USERNAME_MAX_LENGTH} characters, letters, digits, "_", "." or "-"`,
+    );
+  }
+  const email = (input.email ?? placeholderEmailForUsername(username as string)).trim().toLowerCase();
+  if (username && usernameTaken(username)) throw new Error(`the username "${username}" is already taken`);
   if (operator) operatorApproved.add(email);
   try {
     const { user } = await auth.api.createUser({
-      body: { email, password: input.password, name: input.name, data: { emailVerified: true, isAnonymous: false } },
+      body: {
+        email,
+        password: input.password,
+        name: input.name,
+        data: {
+          emailVerified: true,
+          isAnonymous: false,
+          ...(username ? { username, displayUsername: input.username?.trim() || username } : {}),
+        },
+      },
     });
-    return { id: user.id, email: user.email };
+    return { id: user.id, email: user.email, username: (user as { username?: string | null }).username ?? username };
   } finally {
     if (operator) operatorApproved.delete(email);
   }
 }
 
-/** MOUSA_ADMIN_EMAILS, or by default the first MOUSA_SEED_USERS email. */
+/**
+ * Identifiers (emails or usernames) given the admin role: MOUSA_ADMIN_EMAILS, or by default
+ * the first MOUSA_SEED_USERS account that has an email address.
+ */
 export function adminEmails(): string[] {
   if (ADMIN_EMAILS_RAW !== undefined) return parseEmailList(ADMIN_EMAILS_RAW);
   return SEED_EMAILS.slice(0, 1);
@@ -728,17 +832,20 @@ export function adminEmails(): string[] {
 
 /**
  * Give the admin role (Better Auth's admin plugin) to these accounts if they exist and lack
- * it. Never takes it away. Returns the emails that were changed.
+ * it. Each may be an email address or a username. Never takes it away. Returns the
+ * identifiers that were changed.
  */
-export function applyAdminRoles(emails: readonly string[] = adminEmails()): string[] {
+export function applyAdminRoles(identifiers: readonly string[] = adminEmails()): string[] {
   const granted: string[] = [];
-  for (const email of emails) {
+  for (const identifier of identifiers) {
+    const account = findAccountUser(identifier);
+    if (!account) continue;
     const result = db
       .query(
-        "UPDATE user SET role = 'admin', updatedAt = ? WHERE email = ? COLLATE NOCASE AND COALESCE(isAnonymous, 0) = 0 AND (role IS NULL OR role <> 'admin')",
+        "UPDATE user SET role = 'admin', updatedAt = ? WHERE id = ? AND COALESCE(isAnonymous, 0) = 0 AND (role IS NULL OR role <> 'admin')",
       )
-      .run(new Date().toISOString(), email);
-    if (result.changes > 0) granted.push(email);
+      .run(new Date().toISOString(), account.id);
+    if (result.changes > 0) granted.push(identifier);
   }
   if (granted.length) log("auth", `admin role given to ${granted.join(", ")}`);
   return granted;
@@ -807,7 +914,7 @@ export function isDeviceToken(token: string): boolean {
  * whose playlists and device tokens would otherwise be open to every token holder.
  */
 function serverTokenUser(): AuthUser {
-  return { id: LOCAL_USER_ID, name: "Token access", email: null, image: null, isAnonymous: true, via: "legacy" };
+  return { id: LOCAL_USER_ID, name: "Token access", email: null, image: null, username: null, isAnonymous: true, via: "legacy" };
 }
 
 // ---------------------------------------------------------------- request user
@@ -815,7 +922,10 @@ function serverTokenUser(): AuthUser {
 export interface AuthUser {
   id: string;
   name: string;
+  /** null for an account that signs in with a username (it has only a stand-in address) */
   email: string | null;
+  /** the username, when the account has one (usernames are optional for email accounts) */
+  username: string | null;
   image: string | null;
   isAnonymous: boolean;
   /** how the request authenticated; "legacy" is the shared server token (MOUSA_TOKEN) */
@@ -823,13 +933,23 @@ export interface AuthUser {
 }
 
 function toAuthUser(
-  user: { id: string; name?: string | null; email?: string | null; image?: string | null; isAnonymous?: boolean | null },
+  user: {
+    id: string;
+    name?: string | null;
+    email?: string | null;
+    username?: string | null;
+    image?: string | null;
+    isAnonymous?: boolean | null;
+  },
   via: AuthUser["via"],
 ): AuthUser {
+  const email = user.email ?? null;
   return {
     id: user.id,
     name: user.name ?? "",
-    email: user.email ?? null,
+    // a stand-in address is not the person's email: report no address, so clients show the username
+    email: email && isPlaceholderEmail(email) ? null : email,
+    username: user.username ?? null,
     image: user.image ?? null,
     isAnonymous: !!user.isAnonymous,
     via,
@@ -837,8 +957,15 @@ function toAuthUser(
 }
 
 function userById(id: string): AuthUser | null {
-  const row = db.query("SELECT id, name, email, image, isAnonymous FROM user WHERE id = ?").get(id) as
-    | { id: string; name: string; email: string | null; image: string | null; isAnonymous: number | boolean }
+  const row = db.query("SELECT id, name, email, username, image, isAnonymous FROM user WHERE id = ?").get(id) as
+    | {
+        id: string;
+        name: string;
+        email: string | null;
+        username: string | null;
+        image: string | null;
+        isAnonymous: number | boolean;
+      }
     | null;
   if (!row) return null;
   // SQLite stores the flag as 0/1

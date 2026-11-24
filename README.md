@@ -374,8 +374,8 @@ shell and its static files, `/api/health`, `/api/me`, better-auth's own `/api/au
 (sign-in, sign-out, session) and the Spotify OAuth callback are open. No guest accounts are
 created. The layers:
 
-1. **Accounts** (required) — one email + password account per person, so playlists, queue,
-   volume, play history and the library are per person. Accounts use
+1. **Accounts** (required) — one account per person (an email address or a username, plus a
+   password) so playlists, queue, volume, play history and the library are per person. Accounts use
    the fleet's shared Better Auth setup, [`@cloud-np/auth`](#accounts-shared-auth-closed-sign-up),
    with **sign-up closed** and an **email allowlist**: there is no *Create account*, and
    the owner creates each account with [`MOUSA_SEED_USERS` or `bun run seed:user`](#seeding-accounts).
@@ -421,8 +421,14 @@ the Better Auth configuration the owner's sites share (installed from GitHub Pac
   allowed too, so a member added with `seed:user` needs no list entry. Creating an account for
   any other email is refused — including a first "Continue with Google", which sends the person
   back to the sign-in page with "That Google account has no access to this server".
+* **Emails or usernames:** an account made with a username instead of an email needs no
+  allowlist entry either — it exists only because the owner created it, and it is stored under
+  a stand-in address on `users.mousa.invalid` that nobody can mail. Forgetting the username is
+  the one thing the owner can replace: `bun run seed:user <new-username> <password>` makes a
+  fresh account (the old one must be deleted with `seed:test --remove <old-username>`).
 * **Admins:** `MOUSA_ADMIN_EMAILS` (default: the first `MOUSA_SEED_USERS` email) get Better
-  Auth's `admin` role at boot. It is never taken away, and there is no admin UI in mousa.
+  Auth's `admin` role at boot. Each entry can be an email or a username. It is never taken
+  away, and there is no admin UI in mousa.
 * **No email is sent.** No email sender is configured, so there is **no password reset** and
   no code by email. For a forgotten password an admin can set a new one through Better Auth's
   admin API (`POST /api/auth/admin/set-user-password` with `{ userId, newPassword }`, signed in
@@ -443,28 +449,36 @@ the Better Auth configuration the owner's sites share (installed from GitHub Pac
 
 ### Seeding accounts
 
-Sign-up is closed, so this is how password accounts come to exist:
+Sign-up is closed, so this is how password accounts come to exist. An account signs in with an
+**email address** or, for someone who has none, a **username**:
 
 ```bash
 # deploy/.env (compose passes it into the container) or .env in the repo root (bun loads it)
-MOUSA_SEED_USERS=alice@example.com:a-long-password,bob@example.com:another-password
+MOUSA_SEED_USERS=alice@example.com:a-long-password,mike48:another-password
 
 # or one at a time, later — same code path
-bun run seed:user <email> <password> [name]
-docker exec mousa bun server/scripts/seed-user.ts <email> <password> [name]
+bun run seed:user <email|username> <password> [name]
+docker exec mousa bun server/scripts/seed-user.ts <email|username> <password> [name]
 ```
 
 At every boot each missing account in `MOUSA_SEED_USERS` is created — verified, a real
-account, named after the part of the email before the `@`, created on the server by Better
-Auth (its admin `createUser`, so the password is hashed by Better Auth itself). Entries are
-comma-separated and each is split on its **first** `:`, so a password may contain `:` (but not
-`,`). An account that already exists is **left alone**: its password is never reset, so
-someone who changed theirs keeps it. Passwords need 4 to 128 characters; another length is
-skipped with a log line. The log names the seeded emails, never a password. Keep the real
-values in the gitignored `.env` files only.
+account, named after the part of the email before the `@` (or the username itself), created on
+the server by Better Auth (its admin `createUser`, so the password is hashed by Better Auth
+itself). Entries are comma-separated and each is split on its **first** `:`, so a password may
+contain `:` (but not `,`). An entry without an `@` is a username. An account that already
+exists is **left alone**: its password is never reset, so someone who changed theirs keeps it.
+Passwords need 4 to 128 characters; another length is skipped with a log line. The log names
+the seeded accounts, never a password. Keep the real values in the gitignored `.env` files only.
 
-**Adding a member later:** `bun run seed:user friend@example.com 'a-long-password' Friend`
-(in Docker: `docker exec mousa bun server/scripts/seed-user.ts …`). Running the command is the
+**Usernames** are 3 to 30 characters of letters, digits, `_`, `.` or `-`, matched regardless of
+case (`Mike48` and `mike48` are one account). An account with a username is stored under a
+stand-in address on a domain that can never receive mail (`<username>@users.mousa.invalid`),
+which is never shown or used to sign in — the API reports `email: null` and the username
+instead. Either way, the sign-in form takes an email **or a username**.
+
+**Adding a member later:** `bun run seed:user friend@example.com 'a-long-password' Friend`, or
+`bun run seed:user mike48 'a-long-password' Mike` for a username account (in Docker:
+`docker exec mousa bun server/scripts/seed-user.ts …`). Running the command is the
 authorization, so the email needs no `MOUSA_ALLOWED_EMAILS` entry; it counts as allowed from
 then on. The password ends up in your shell history — clear it there, or have the person
 change it after signing in.
@@ -623,9 +637,9 @@ Environment variables (all optional). In Docker, the image sets `MOUSA_DATA_DIR=
 | `BETTER_AUTH_SECRET` | *(generated)* | Session signing key. Generated once and stored in the database if unset. |
 | `MOUSA_PUBLIC_URL` | *(derived)* (compose: `https://music.cloud-np.eu`) | Pin the public URL used for auth redirects and cookies. Needed behind nginx-proxy-manager or any TLS proxy, where the server itself only sees plain http. A public name (e.g. behind nginx-proxy-manager) is a trusted origin as it is. Unset, it follows the host each request arrived on, restricted to the server's own addresses. |
 | `MOUSA_REQUIRE_LOGIN` | `1` (on) | Everything but the web shell, `/api/health`, `/api/me`, `/api/auth/*` and the Spotify callback needs a real account (`401 sign_in_required`), the web app opens on a sign-in page, and guest (anonymous) sign-in is refused. `0` opts out: guests again, and `MOUSA_TOKEN` alone reaches the shared bucket. |
-| `MOUSA_SEED_USERS` | *(unset)* | `email:password[,email2:password2]` — accounts created at boot when missing, never reset; these emails are allowlisted. See [Seeding accounts](#seeding-accounts). Put real values only in the gitignored `.env` files. |
+| `MOUSA_SEED_USERS` | *(unset)* | `user:password[,user2:password2]` — accounts created at boot when missing, never reset. `user` is an email address or a username (`mike48`); seeded emails are allowlisted. See [Seeding accounts](#seeding-accounts). Put real values only in the gitignored `.env` files. |
 | `MOUSA_ALLOWED_EMAILS` | *(unset)* | Comma-separated emails (any case) that may have an account besides the seeded ones — e.g. people whose first "Continue with Google" creates their account. Sign-up is closed; everyone else is refused. See [Accounts: shared auth, closed sign-up](#accounts-shared-auth-closed-sign-up). |
-| `MOUSA_ADMIN_EMAILS` | first `MOUSA_SEED_USERS` email | Accounts given Better Auth's `admin` role at boot (never revoked; no admin UI). Set it empty for none. |
+| `MOUSA_ADMIN_EMAILS` | first `MOUSA_SEED_USERS` email | Accounts given Better Auth's `admin` role at boot (never revoked; no admin UI). Entries are emails or usernames. Set it empty for none. |
 | `MOUSA_PRODUCTION` | *(unset)* (compose: `1`) | A deployment: one-time codes are never logged, the dev test accounts cannot exist, and sign-in rate limiting cannot be turned off. `NODE_ENV=production` counts too. |
 | `MOUSA_TRUSTED_PROXIES` | *(unset)* (compose: `172.19.0.0/16`) | IPs / IPv4 CIDRs of reverse proxies whose `X-Forwarded-For` names the client, so sign-in rate limiting (3 attempts per 10 s per client) tells browsers apart. 127.0.0.1 is always trusted; add nginx-proxy-manager's Docker address or network (on cloudserver: `proxy-hosts`, 172.19.0.0/16). |
 | `MOUSA_AUTH_RATE_LIMIT` | `1` (on) | `0` turns Better Auth's rate limiting off — for test suites that sign in many times in a row only. Ignored with `MOUSA_PRODUCTION`. |
@@ -642,8 +656,9 @@ MOUSA_TOKEN=$(openssl rand -hex 16) MOUSA_DOWNLOADS=3 bun run start:server
 ## Accounts
 
 **Sign-in is required** (the default). The web app — the installed one too — opens on a
-full-screen sign-in page: email + password, and the line "No account yet? Ask the owner for an
-account." — sign-up is closed, so accounts come from the owner ([seeding](#seeding-accounts)).
+full-screen sign-in page: an email address *or a username*, plus a password, and the line "No
+account yet? Ask the owner for an account." — sign-up is closed, so accounts come from the
+owner ([seeding](#seeding-accounts)).
 Nothing else is drawn, requested or played until an account signs in; then the app boots as
 usual (library, player, live sync). If the server has a `MOUSA_TOKEN`, the app asks for that
 first, then shows the sign-in page.
@@ -710,7 +725,7 @@ password and repairs the accounts without duplicating the playlist.
 Typing the app's spelling by reflex otherwise fails with a bare `Invalid email or password`,
 which looks like a broken login rather than a typo.
 
-**Sign in with email** — use the *Sign in* form (email + password only).
+**Sign in** — use the *Sign in* form: an email address or a username, plus the password.
 
 Their password is shorter than Better Auth's 8-character minimum on purpose. That rule only
 applies when a password is *set* through its endpoints, so the script writes the hash with

@@ -296,6 +296,8 @@ on("GET", "/api/me", async ({ req, url }) => {
     googleEnabled: googleConfigured(),
     // sign-up is closed (accounts come from the owner): the UI shows no "Create account"
     signUpEnabled: SIGN_UP_ENABLED,
+    // an account can sign in with its username as well as its email address
+    usernameEnabled: true,
     // sign-in is required before anything but these probes works; no guest sessions
     requireLogin: REQUIRE_LOGIN,
   });

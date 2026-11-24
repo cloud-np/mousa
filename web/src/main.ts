@@ -1691,16 +1691,16 @@ document.addEventListener("click", (event) => {
 
     case "sign-in-email": {
       if (authBusy) break; // Enter and a click, or an impatient second tap
-      const email = (document.getElementById("account-email") as HTMLInputElement | null)?.value.trim() ?? "";
+      const identifier = (document.getElementById("account-email") as HTMLInputElement | null)?.value.trim() ?? "";
       const password = (document.getElementById("account-password") as HTMLInputElement | null)?.value ?? "";
-      if (!email || !password) {
-        toast("Enter your email and password", "error");
+      if (!identifier || !password) {
+        toast("Enter your email or username and password", "error");
         break;
       }
       const fromPage = onSignInPage();
       authBusy = true;
       void guard("sign-in", async () => {
-        await signInWithEmail(email, password);
+        await signInWithEmail(identifier, password);
         closeModal();
         toast(fromPage ? "Signed in" : "Signed in — your playlists and history moved with the account", "ok");
       }).finally(() => (authBusy = false));

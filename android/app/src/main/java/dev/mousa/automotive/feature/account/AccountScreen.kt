@@ -119,10 +119,11 @@ fun AccountScreen() {
         Section("Signed in") {
             when {
                 user != null -> {
-                    val who = user.name.trim().ifEmpty { user.email ?: "Account" }
+                    val who = user.name.trim().ifEmpty { user.username ?: user.email ?: "Account" }
                     Text(if (user.isAnonymous) "Guest" else who, style = MaterialTheme.typography.titleMedium)
                     Text(
-                        if (user.isAnonymous) "Data stays on this device" else (user.email ?: ""),
+                        if (user.isAnonymous) "Data stays on this device"
+                        else (listOfNotNull(user.username, user.email).joinToString(" · ")),
                         color = MousaTextDim,
                         style = MaterialTheme.typography.bodySmall,
                     )

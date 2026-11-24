@@ -747,7 +747,7 @@ async function signInPage(browser: Browser, app: Page): Promise<void> {
   section("sign-in page");
   if (!check("a first visit shows the sign-in page", await app.is(GATE, 20_000))) throw new Error("no sign-in page — the rest of the suite cannot run");
   const first = await screenState(app);
-  check("…email and password, and none of the app on screen, drawn behind it, or playing", first.form && first.app.length === 0 && first.drawn === 0 && first.audioIdle, JSON.stringify(first));
+  check("…email-or-username and password, and none of the app on screen, drawn behind it, or playing", first.form && first.app.length === 0 && first.drawn === 0 && first.audioIdle, JSON.stringify(first));
   const requested = await app.eval<string[]>(
     "return performance.getEntriesByType('resource').map((e) => new URL(e.name).pathname).filter((p) => p.startsWith('/api/'));",
   );
@@ -756,7 +756,7 @@ async function signInPage(browser: Browser, app: Page): Promise<void> {
   await app.type("#gate #account-email", "nobody@example.com");
   await app.type("#gate #account-password", "clearly-not-the-password");
   await app.key("Enter");
-  check("a wrong password (submitted with Enter) is reported in plain language", await app.waitForToast("Wrong email or password"), (await app.text("#toasts")).trim());
+  check("a wrong password (submitted with Enter) is reported in plain language", await app.waitForToast("Wrong email, username or password"), (await app.text("#toasts")).trim());
   eq("…and the page stays on sign-in", (await screenState(app)).auth, "gate");
 
   errorsBeforeApp = browser.errors.length + browser.networkErrors.length;

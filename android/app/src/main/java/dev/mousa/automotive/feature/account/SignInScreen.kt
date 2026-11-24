@@ -48,14 +48,14 @@ import dev.mousa.automotive.ui.nav.LocalContainer
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalComposeUiApi::class)
-/** The web's sign-in page: server address, email + password, or a pasted device/server token. */
+/** The web's sign-in page: server address, email (or username) + password, or a pasted device/server token. */
 @Composable
 fun SignInScreen() {
     val container = LocalContainer.current
     val scope = rememberCoroutineScope()
     val focus = LocalFocusManager.current
     var serverUrl by remember { mutableStateOf(container.settings.serverUrl) }
-    var email by remember { mutableStateOf("") }
+    var identifier by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
     var useToken by remember { mutableStateOf(false) }
@@ -83,8 +83,8 @@ fun SignInScreen() {
 
     fun signIn() {
         if (busy) return
-        if (!useToken && (email.isBlank() || password.isEmpty())) {
-            Toasts.show("Enter your email and password")
+        if (!useToken && (identifier.isBlank() || password.isEmpty())) {
+            Toasts.show("Enter your email or username and password")
             return
         }
         if (useToken && token.isBlank()) {
@@ -99,7 +99,7 @@ fun SignInScreen() {
                 if (useToken) {
                     container.saveCredentials(serverUrl, token)
                 } else {
-                    val issued = container.api.signInWithEmail(email, password, container.settings.deviceName)
+                    val issued = container.api.signInWithEmail(identifier, password, container.settings.deviceName)
                     container.saveCredentials(serverUrl, issued)
                 }
                 Toasts.show("Signed in")
@@ -138,17 +138,17 @@ fun SignInScreen() {
         )
         if (!useToken) {
             OutlinedTextField(
-                value = email,
-                onValueChange = { email = it },
-                label = { Text("Email") },
-                placeholder = { Text("you@example.com") },
+                value = identifier,
+                onValueChange = { identifier = it },
+                label = { Text("Email or username") },
+                placeholder = { Text("you@example.com or mike48") },
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
                 keyboardActions = KeyboardActions(onNext = { focus.moveFocus(FocusDirection.Down) }),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 12.dp)
-                    .autofill(listOf(AutofillType.Username, AutofillType.EmailAddress)) { email = it },
+                    .autofill(listOf(AutofillType.Username, AutofillType.EmailAddress)) { identifier = it },
             )
             OutlinedTextField(
                 value = password,
@@ -197,7 +197,7 @@ fun SignInScreen() {
             Text(if (busy) "Signing in…" else if (useToken) "Save & connect" else "Sign in")
         }
         TextButton(onClick = { useToken = !useToken; error = null }) {
-            Text(if (useToken) "Sign in with email instead" else "Use a device token instead", color = MousaAccent)
+            Text(if (useToken) "Sign in with email or username instead" else "Use a device token instead", color = MousaAccent)
         }
         if (!useToken) {
             Text(
