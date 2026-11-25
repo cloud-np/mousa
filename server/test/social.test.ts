@@ -1,8 +1,10 @@
 /**
- * Friends and playlist sharing (server/src/social.ts): request / accept / decline / unfriend,
- * who may see a playlist, following, saving a copy, and what every mutation refuses a
- * non-owner. The HTTP layer is exercised through handleApi with device tokens (one per
- * account), which is how a second person's requests look to the server.
+ * Playlist sharing (server/src/social.ts): who may see a playlist, following, saving a copy,
+ * and what every mutation refuses a non-owner. The friendship rules themselves (request /
+ * accept / decline / unfriend, people search, the access matrix, follow pruning, user deletion)
+ * are tested in @cloud-np/social; the friend routes get a wiring check here. The HTTP layer is
+ * exercised through handleApi with device tokens (one per account), which is how a second
+ * person's requests look to the server.
  *
  *   bun test server/test/social.test.ts
  */
@@ -13,6 +15,7 @@ import { handleApi } from "../src/api.ts";
 import { createDeviceToken, ensureAuthTables, transferOwnership } from "../src/auth.ts";
 import { createPlaylist, deletePlaylist, getPlaylist, listPlaylists, syncManifest } from "../src/playlists.ts";
 import * as social from "../src/social.ts";
+import { socialCore } from "../src/social-core.ts";
 import { libraryShelves } from "../src/discover.ts";
 
 await ensureAuthTables();
@@ -56,46 +59,11 @@ async function call(as: Account, method: string, path: string, body?: unknown): 
 
 /** Make two accounts friends the way the API does. */
 function befriend(a: Account, b: Account): void {
-  const { person } = social.requestFriend(a.id, { userId: b.id });
-  expect(social.acceptRequest(b.id, person.requestId!)).toBe(true);
+  const { person } = socialCore.requestFriend(a.id, { userId: b.id });
+  expect(socialCore.acceptRequest(b.id, person.requestId!)).toBe(true);
 }
 
 describe("friend requests", () => {
-  test("request, accept: both sides see the friendship; email only for a friend", () => {
-    const alice = addUser("Alice");
-    const bob = addUser("Bob");
-    const sent = social.requestFriend(alice.id, { userId: bob.id });
-    expect(sent.status).toBe("pending");
-    expect(social.listFriends(alice.id).outgoing.map((p) => p.id)).toEqual([bob.id]);
-    const incoming = social.listFriends(bob.id).incoming;
-    expect(incoming.map((p) => p.id)).toEqual([alice.id]);
-    // not friends yet: no email anywhere, from either the people list or the requests
-    expect(JSON.stringify(social.listPeople(bob.id))).not.toContain(alice.email);
-    expect(JSON.stringify(social.listFriends(bob.id))).not.toContain(alice.email);
-
-    // only the addressee can accept
-    expect(social.acceptRequest(alice.id, sent.person.requestId!)).toBe(false);
-    expect(social.acceptRequest(bob.id, sent.person.requestId!)).toBe(true);
-    expect(social.areFriends(alice.id, bob.id)).toBe(true);
-    expect(social.listFriends(alice.id).friends.map((p) => [p.id, p.email])).toEqual([[bob.id, bob.email]]);
-    expect(social.listFriends(bob.id).incoming).toEqual([]);
-  });
-
-  test("decline removes the request so either can ask again; the requester can cancel", () => {
-    const a = addUser("Ann");
-    const b = addUser("Ben");
-    const first = social.requestFriend(a.id, { userId: b.id });
-    expect(social.dropRequest(b.id, first.person.requestId!)).toBe(true);
-    expect(social.listFriends(a.id).outgoing).toEqual([]);
-    const second = social.requestFriend(b.id, { userId: a.id });
-    expect(social.dropRequest(b.id, second.person.requestId!)).toBe(true); // cancel own
-    // a stranger cannot touch it
-    const c = addUser("Cy");
-    const third = social.requestFriend(a.id, { userId: b.id });
-    expect(social.dropRequest(c.id, third.person.requestId!)).toBe(false);
-    expect(social.acceptRequest(c.id, third.person.requestId!)).toBe(false);
-  });
-
   test("self and duplicate requests are refused; unknown people are not found", async () => {
     const a = addUser("Dee");
     const b = addUser("Eli");
@@ -113,33 +81,12 @@ describe("friend requests", () => {
     expect((await call(b, "POST", "/api/friends/requests", { userId: a.id })).status).toBe(409);
   });
 
-  test("asking someone who already asked you makes you friends", () => {
-    const a = addUser("Fay");
-    const b = addUser("Gus");
-    social.requestFriend(a.id, { userId: b.id });
-    expect(social.requestFriend(b.id, { userId: a.id }).status).toBe("accepted");
-    expect(social.areFriends(a.id, b.id)).toBe(true);
-    expect(db.query("SELECT COUNT(*) AS n FROM friendships WHERE requester_id IN (?, ?)").get(a.id, b.id)).toEqual({ n: 1 });
-  });
-
-  test("people search: by name, by exact email, never guests, never an email", () => {
-    const a = addUser("Hana");
-    const b = addUser("Ivo Unique");
-    addUser("Guest", { anonymous: true });
-    expect(social.listPeople(a.id, "unique").map((p) => p.id)).toEqual([b.id]);
-    expect(social.listPeople(a.id, b.email).map((p) => p.id)).toEqual([b.id]);
-    expect(social.listPeople(a.id, "example.com")).toEqual([]); // partial email finds nobody
-    expect(social.listPeople(a.id).some((p) => p.id === a.id || p.name === "Guest")).toBe(false);
-    expect(JSON.stringify(social.listPeople(a.id))).not.toContain("@example.com");
-    expect(social.listPeople(a.id, "ivo")[0]!.relationship).toBe("none");
-  });
-
   test("unfriend ends it for both and 404s when not friends", async () => {
     const a = addUser("Jo");
     const b = addUser("Kit");
     befriend(a, b);
     expect((await call(b, "DELETE", `/api/friends/${a.id}`)).status).toBe(200);
-    expect(social.areFriends(a.id, b.id)).toBe(false);
+    expect(socialCore.areFriends(a.id, b.id)).toBe(false);
     expect((await call(b, "DELETE", `/api/friends/${a.id}`)).status).toBe(404);
   });
 });
@@ -258,7 +205,7 @@ describe("following", () => {
     expect(listPlaylists(me.id).map((p) => p.name).sort()).toEqual(["Everyone", "FriendsOnly"]);
 
     // unfriend: the friends-only follows go
-    expect(social.unfriend(owner.id, me.id)).toBe(true);
+    expect(socialCore.unfriend(owner.id, me.id)).toBe(true);
     expect(listPlaylists(me.id)).toEqual([]);
     expect(social.getVisiblePlaylist(me.id, friendsOnly.id)).toBeNull();
 
@@ -266,7 +213,7 @@ describe("following", () => {
     social.setVisibility(owner.id, everyone.id, "network");
     expect(social.follow(me.id, everyone.id)).toBe(true);
     befriend(owner, me);
-    social.unfriend(me.id, owner.id);
+    socialCore.unfriend(me.id, owner.id);
     expect(listPlaylists(me.id).map((p) => p.name)).toEqual(["Everyone"]);
 
     // back to private: nobody keeps it
@@ -346,7 +293,7 @@ describe("cleanup", () => {
     social.setVisibility(owner.id, shared.id, "network");
     social.follow(me.id, shared.id);
     expect(deletePlaylist(owner.id, shared.id)).toBe(true);
-    expect(db.query("SELECT COUNT(*) AS n FROM playlist_follows WHERE playlist_id = ?").get(shared.id)).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM resource_follows WHERE resource_type = 'playlist' AND resource_id = ?").get(shared.id)).toEqual({ n: 0 });
     expect(listPlaylists(me.id)).toEqual([]);
   });
 
@@ -355,7 +302,7 @@ describe("cleanup", () => {
     const stays = addUser("Gil");
     const third = addUser("Hal");
     befriend(leaving, stays);
-    social.requestFriend(third.id, { userId: leaving.id });
+    socialCore.requestFriend(third.id, { userId: leaving.id });
     const theirs = createPlaylist(leaving.id, { name: "Theirs" });
     social.setVisibility(leaving.id, theirs.id, "network");
     social.follow(stays.id, theirs.id);
@@ -365,7 +312,7 @@ describe("cleanup", () => {
 
     social.purgeUserSocial(leaving.id);
     expect(db.query("SELECT COUNT(*) AS n FROM friendships WHERE requester_id = ? OR addressee_id = ?").get(leaving.id, leaving.id)).toEqual({ n: 0 });
-    expect(db.query("SELECT COUNT(*) AS n FROM playlist_follows WHERE user_id = ?").get(leaving.id)).toEqual({ n: 0 });
+    expect(db.query("SELECT COUNT(*) AS n FROM resource_follows WHERE user_id = ?").get(leaving.id)).toEqual({ n: 0 });
     expect(listPlaylists(stays.id).map((p) => p.name)).toEqual(["Others"]);
     expect(getPlaylist(leaving.id, theirs.id)!.visibility).toBe("private");
   });

@@ -92,6 +92,8 @@ import {
 } from "./spotify.ts";
 import { ytDlpVersion } from "./ytdlp.ts";
 import * as social from "./social.ts";
+import { friendsHandler } from "./social-http.ts";
+import { socialCore } from "./social-core.ts";
 import { canonicalUrl, readSpotifyRef } from "./spotify.ts";
 import {
   beginSpotifyConnect,
@@ -760,44 +762,15 @@ on("PUT", "/api/playlists/:id/order", async ({ req, params, userId }) => {
 });
 
 // ---- friends & sharing ----
-// Documented in docs/API.md ("Friends & sharing"). Logic and access rules live in social.ts.
+// Documented in docs/API.md ("Friends & sharing"). The friend routes (/api/people, /api/friends/...)
+// are @cloud-np/social's handler, mounted in handleApi; what follows is the playlist side, with
+// its logic and access rules in social.ts.
 
 function playlistIdParam(raw: string | undefined): number {
   const id = Number(raw);
   if (!Number.isSafeInteger(id) || id < 1) fail(404, "not_found", "playlist not found");
   return id;
 }
-
-on("GET", "/api/people", ({ url, userId }) => json({ people: social.listPeople(userId, url.searchParams.get("q") ?? "") }));
-
-on("GET", "/api/friends", ({ userId }) => json(social.listFriends(userId)));
-
-on("POST", "/api/friends/requests", async ({ req, userId }) => {
-  const body = await readJson(req);
-  const target = {
-    userId: body.userId === undefined || body.userId === null ? undefined : asString(body.userId, "userId"),
-    email: body.email === undefined || body.email === null ? undefined : asString(body.email, "email"),
-  };
-  if (!target.userId && !target.email) fail(400, "invalid_body", "pass userId or email");
-  return json(social.requestFriend(userId, target), { status: 201 });
-});
-
-on("POST", "/api/friends/requests/:id/accept", ({ params, userId }) => {
-  if (!social.acceptRequest(userId, Number(params.id))) fail(404, "not_found", "no such request for you to accept");
-  return json({ ok: true });
-});
-
-const declineRequest: Handler = ({ params, userId }) => {
-  if (!social.dropRequest(userId, Number(params.id))) fail(404, "not_found", "no such pending request");
-  return json({ ok: true });
-};
-on("POST", "/api/friends/requests/:id/decline", declineRequest);
-on("DELETE", "/api/friends/requests/:id", declineRequest);
-
-on("DELETE", "/api/friends/:userId", ({ params, userId }) => {
-  if (!social.unfriend(userId, params.userId as string)) fail(404, "not_found", "you are not friends");
-  return json({ ok: true });
-});
 
 on("PATCH", "/api/playlists/:id/visibility", async ({ req, params, userId }) => {
   const body = await readJson(req);
@@ -834,7 +807,7 @@ on("POST", "/api/shared/playlists/:id/copy", async ({ req, params, userId }) => 
 
 on("GET", "/api/users/:id/playlists", ({ params, userId }) => {
   const id = params.id as string;
-  const person = social.listPeople(userId).find((p) => p.id === id) ?? null;
+  const person = socialCore.getPerson(userId, id);
   if (id !== userId && !person) fail(404, "not_found", "no such person");
   return json({ person, playlists: social.listUserPlaylists(userId, id) });
 });
@@ -1746,6 +1719,10 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
     // Without a session we still need a stable bucket for per-account data, so anonymous
     // and token-only callers share one local identity instead of writing to NULL.
     const userId = user?.id ?? LOCAL_USER_ID;
+
+    // friends: the package's routes; null means "not one of mine"
+    const friends = await friendsHandler(req, userId);
+    if (friends) return friends;
 
     const matched = matchRoute(req.method, url.pathname);
     if (!matched) fail(404, "not_found", `no route for ${req.method} ${url.pathname}`);

@@ -1,7 +1,15 @@
 /** Playlist CRUD on top of the playlist_tracks join table. */
 import { db, toTrack, tx, type ExportTrack, type TrackRow } from "./db.ts";
 import { addToLibrary, getTrack, getTracksByIds, inLibraryOf } from "./library.ts";
-import type { PersonRef, Playlist, SyncManifest, Visibility } from "./types.ts";
+import { socialCore } from "./social-core.ts";
+import { PLAYLIST_RESOURCE } from "./social-config.ts";
+import { toVisibility } from "@cloud-np/social";
+import type { PersonRef, Playlist, SyncManifest } from "./types.ts";
+
+export { toVisibility };
+
+/** SQL for "the playlist ids this account follows" and the parameters its `?`s take, to splice into `p.id IN (...)`. */
+const followed = socialCore.sql.followedIds(PLAYLIST_RESOURCE);
 
 interface PlaylistRow {
   id: number;
@@ -37,18 +45,9 @@ function toPlaylist(row: PlaylistWithCounts): Playlist {
   };
 }
 
-export function toVisibility(raw: string | null | undefined): Visibility {
-  return raw === "friends" || raw === "network" ? raw : "private";
-}
-
 /** A person for display (no email), or a placeholder once their account is gone. */
 export function personRef(id: string): PersonRef {
-  const row = db.query("SELECT id, name, image FROM user WHERE id = ?").get(id) as
-    | { id: string; name: string | null; image: string | null }
-    | null;
-  // a base64 profile picture would bloat every list that names its owner
-  const image = row?.image && !(row.image.startsWith("data:") && row.image.length > 20000) ? row.image : null;
-  return { id, name: row?.name?.trim() || "Someone", image };
+  return socialCore.personRef(id);
 }
 
 /**
@@ -75,8 +74,8 @@ const SELECT_WITH_COUNTS = `
 /** The account's own playlists, plus the shared ones it follows (read-only, with their owner). */
 export function listPlaylists(userId: string): Playlist[] {
   return queryPlaylists(
-    "(p.user_id = ? OR p.id IN (SELECT playlist_id FROM playlist_follows WHERE user_id = ?))",
-    [userId, userId],
+    `(p.user_id = ? OR p.id IN (${followed.sql}))`,
+    [userId, ...followed.params(userId)],
     userId,
   ).map((p) => (p.readOnly ? { ...p, following: true } : p));
 }
@@ -118,7 +117,7 @@ const OWN_ENTRIES = `
   FROM playlist_tracks pt
   JOIN playlists p ON p.id = pt.playlist_id
   JOIN tracks t ON t.id = pt.track_id
- WHERE (p.user_id = ? OR p.id IN (SELECT playlist_id FROM playlist_follows WHERE user_id = ?))`;
+ WHERE (p.user_id = ? OR p.id IN (${followed.sql}))`;
 
 /**
  * Everything a device needs to keep this account's music offline, in a fixed number of
@@ -128,24 +127,25 @@ const OWN_ENTRIES = `
  * whole library — every track in it whose file is present — and its ids newest first.
  */
 export function syncManifest(userId: string, includeLibrary = false): SyncManifest {
+  const own = [userId, ...followed.params(userId)]; // the parameters of OWN_ENTRIES' `?`s
   const playlists = db
     .query(
       `SELECT id, name, updated_at FROM playlists
-        WHERE user_id = ? OR id IN (SELECT playlist_id FROM playlist_follows WHERE user_id = ?)
+        WHERE user_id = ? OR id IN (${followed.sql})
         ORDER BY created_at DESC`,
     )
-    .all(userId, userId) as { id: number; name: string; updated_at: number }[];
+    .all(...own) as { id: number; name: string; updated_at: number }[];
   const entries = db
     .query(`SELECT pt.playlist_id, pt.track_id ${OWN_ENTRIES} ORDER BY pt.playlist_id, pt.position ASC, pt.rowid ASC`)
-    .all(userId, userId) as { playlist_id: number; track_id: number }[];
+    .all(...own) as { playlist_id: number; track_id: number }[];
   const trackIds = new Map<number, number[]>(playlists.map((p) => [p.id, []]));
   for (const entry of entries) trackIds.get(entry.playlist_id)?.push(entry.track_id);
 
   const referenced = `SELECT pt.track_id ${OWN_ENTRIES}`;
   const rows = (
     includeLibrary
-      ? db.query(`SELECT * FROM tracks t WHERE (t.missing = 0 AND ${inLibraryOf("t")}) OR t.id IN (${referenced}) ORDER BY t.id`).all(userId, userId, userId)
-      : db.query(`SELECT * FROM tracks WHERE id IN (${referenced}) ORDER BY id`).all(userId, userId)
+      ? db.query(`SELECT * FROM tracks t WHERE (t.missing = 0 AND ${inLibraryOf("t")}) OR t.id IN (${referenced}) ORDER BY t.id`).all(userId, ...own)
+      : db.query(`SELECT * FROM tracks WHERE id IN (${referenced}) ORDER BY id`).all(...own)
   ) as TrackRow[];
 
   const manifest: SyncManifest = {
@@ -213,7 +213,7 @@ export function deletePlaylist(userId: string, id: number): boolean {
   if (!existing) return false;
   tx(() => {
     db.query("DELETE FROM playlist_tracks WHERE playlist_id = ?").run(id);
-    db.query("DELETE FROM playlist_follows WHERE playlist_id = ?").run(id);
+    socialCore.removeResource(PLAYLIST_RESOURCE, id);
     db.query("DELETE FROM playlists WHERE id = ?").run(id);
   });
   return true;

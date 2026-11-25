@@ -1,4 +1,5 @@
 /** Shared API-shape types (mirrors docs/API.md). */
+import type { PersonRef, Visibility } from "@cloud-np/social";
 
 export interface SearchResult {
   videoId: string;
@@ -38,30 +39,9 @@ export interface Playlist {
   following?: boolean;
 }
 
-export type Visibility = "private" | "friends" | "network";
-
-/** A person as other accounts see them: never an email. */
-export interface PersonRef {
-  id: string;
-  name: string;
-  image: string | null;
-}
-
-export type Relationship = "none" | "friend" | "incoming" | "outgoing";
-
-/** Another account and how it relates to me (GET /api/people, /api/friends). */
-export interface Person extends PersonRef {
-  relationship: Relationship;
-  /** the friendship / pending request between us: accept, decline or cancel it by this id */
-  requestId: number | null;
-}
-
-/** GET /api/friends */
-export interface FriendsOverview {
-  friends: (Person & { email: string | null; since: number })[];
-  incoming: (Person & { createdAt: number })[];
-  outgoing: (Person & { createdAt: number })[];
-}
+// The friends and sharing wire types are @cloud-np/social's (Visibility, PersonRef, Relationship,
+// Person, FriendsOverview): the web client and the Android app read the same JSON.
+export type { FriendsOverview, Person, PersonRef, Relationship, Visibility } from "@cloud-np/social";
 
 export type DownloadStatus = "queued" | "running" | "done" | "error" | "canceled";
 

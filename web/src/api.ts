@@ -1,6 +1,7 @@
 /** Typed wrapper around the mousa HTTP API. */
 import { reportNetworkFailure, reportServerDown, reportServerOk } from "./connectivity.ts";
 import { thisDevice } from "./device.ts";
+import { createSocialClient } from "@cloud-np/social/client";
 import type {
   DeviceInfo,
   DownloadJob,
@@ -323,6 +324,9 @@ async function requestFull<T>(path: string, init: RequestInit = {}, timeoutMs = 
   return { status: res.status, body: payload as T };
 }
 
+/** The friends calls (/api/people, /api/friends/...) come from @cloud-np/social, riding this file's request(): same auth, device headers and error handling. */
+const friendsClient = createSocialClient({ request });
+
 export const api = {
   // the Theme page (theme.ts), per account
   theme: () => request<ThemeAnswer>("/api/theme"),
@@ -588,13 +592,12 @@ export const api = {
     request<{ changed: boolean }>("/api/account/password", { method: "POST", body: JSON.stringify({ newPassword }) }),
 
   // ---- friends & sharing
-  people: (q = "") => request<{ people: Person[] }>(`/api/people?q=${encodeURIComponent(q)}`),
-  friends: () => request<FriendsOverview>("/api/friends"),
-  requestFriend: (userId: string) =>
-    request<{ status: "pending" | "accepted"; person: Person }>("/api/friends/requests", { method: "POST", body: JSON.stringify({ userId }) }),
-  acceptFriend: (requestId: number) => request<{ ok: boolean }>(`/api/friends/requests/${requestId}/accept`, { method: "POST" }),
-  declineFriend: (requestId: number) => request<{ ok: boolean }>(`/api/friends/requests/${requestId}/decline`, { method: "POST" }),
-  unfriend: (userId: string) => request<{ ok: boolean }>(`/api/friends/${encodeURIComponent(userId)}`, { method: "DELETE" }),
+  people: (q = "") => friendsClient.people(q),
+  friends: () => friendsClient.friends(),
+  requestFriend: (userId: string) => friendsClient.requestFriend(userId),
+  acceptFriend: (requestId: number) => friendsClient.acceptRequest(requestId),
+  declineFriend: (requestId: number) => friendsClient.declineRequest(requestId),
+  unfriend: (userId: string) => friendsClient.unfriend(userId),
   setVisibility: (id: number, visibility: Visibility) =>
     request<Playlist>(`/api/playlists/${id}/visibility`, { method: "PATCH", body: JSON.stringify({ visibility }) }),
   sharedPlaylists: () => request<{ playlists: Playlist[] }>("/api/shared/playlists"),

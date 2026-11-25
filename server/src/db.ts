@@ -5,6 +5,8 @@
  * JS booleans and undefined throw, so everything goes through bool()/nullish().
  */
 import { Database } from "bun:sqlite";
+import { socialSchemaSql } from "@cloud-np/social";
+import { SOCIAL_SCHEMA } from "./social-config.ts";
 import { DB_PATH, isReadOnlyPath } from "./config.ts";
 import { log } from "./util.ts";
 
@@ -314,32 +316,6 @@ CREATE TABLE IF NOT EXISTS spotify_auth_states (
   return_origin TEXT,
   created_at    INTEGER NOT NULL
 );
-
--- ---- friends & sharing ----
--- A friend request and, once accepted, the friendship. One row per pair whatever the
--- direction (the unique index below), so "A asks B" and "B asks A" cannot both exist.
--- Declining or cancelling deletes the row. user ids are better-auth's (TEXT, no FK).
-CREATE TABLE IF NOT EXISTS friendships (
-  id           INTEGER PRIMARY KEY AUTOINCREMENT,
-  requester_id TEXT NOT NULL,
-  addressee_id TEXT NOT NULL,
-  status       TEXT NOT NULL DEFAULT 'pending',
-  created_at   INTEGER NOT NULL,
-  updated_at   INTEGER NOT NULL
-);
-CREATE UNIQUE INDEX IF NOT EXISTS friendships_pair_unique
-  ON friendships(MIN(requester_id, addressee_id), MAX(requester_id, addressee_id));
-CREATE INDEX IF NOT EXISTS friendships_addressee_idx ON friendships(addressee_id);
-
--- Someone else's shared playlist that an account keeps in its own list (live, read-only).
--- Rows are removed as soon as the follower loses access (social.ts pruneFollows).
-CREATE TABLE IF NOT EXISTS playlist_follows (
-  user_id     TEXT NOT NULL,
-  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-  created_at  INTEGER NOT NULL,
-  PRIMARY KEY (user_id, playlist_id)
-);
-CREATE INDEX IF NOT EXISTS playlist_follows_playlist_idx ON playlist_follows(playlist_id);
 `;
 
 db.exec(SCHEMA);
@@ -593,3 +569,26 @@ migratePlayer();
 // ---- friends & sharing ----
 // who may see a playlist: 'private' (default, opt-in sharing), 'friends' or 'network' (everyone here)
 addColumnIfMissing("playlists", "visibility", "TEXT NOT NULL DEFAULT 'private'");
+
+/**
+ * The friendship and follow tables belong to @cloud-np/social. `friendships` is the table mousa
+ * already had, adopted as is (the CREATEs are no-ops on an existing database). The old
+ * `playlist_follows` rows move into the package's `resource_follows` exactly once: the old table
+ * is then renamed to `playlist_follows_legacy` (kept as a backup, never read), so a restart
+ * cannot resurrect a follow that was removed since. Idempotent; a database that never had the
+ * old table just skips it.
+ */
+function migrateSocial(): void {
+  db.exec(socialSchemaSql(SOCIAL_SCHEMA));
+  const legacy = db.query("SELECT 1 AS x FROM sqlite_master WHERE type = 'table' AND name = 'playlist_follows'").get();
+  if (!legacy) return;
+  tx(() => {
+    db.exec(
+      `INSERT OR IGNORE INTO ${SOCIAL_SCHEMA.tables!.follows} (user_id, resource_type, resource_id, created_at)
+       SELECT user_id, 'playlist', playlist_id, created_at FROM playlist_follows`,
+    );
+    db.exec("DROP TABLE IF EXISTS playlist_follows_legacy");
+    db.exec("ALTER TABLE playlist_follows RENAME TO playlist_follows_legacy");
+  });
+}
+migrateSocial();

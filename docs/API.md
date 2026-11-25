@@ -324,6 +324,9 @@ playlist. `visibility` is `private` (the default), `friends` (accepted friends) 
 `network` (every account on this server). Emails are private: only a friend's email is
 returned (`/api/friends`), and a request by email needs the exact address.
 
+The friend routes (`/api/people`, `/api/friends/...`) are served by the shared `@cloud-np/social`
+package (its HTTP handler is mounted in `handleApi`); the playlist routes below are mousa's own.
+
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/people?q=` | – | `{"people":[Person]}` the other accounts (never guests), filtered by name or exact email; no emails |
