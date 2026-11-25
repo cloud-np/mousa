@@ -33,6 +33,7 @@ import { getState, setState, subscribe, toast, type AppState, type StateKey } fr
 import { closeModal, esc, icon, setHtml } from "./ui.ts";
 import { countUnopened } from "./gift-threads.ts";
 import { messagesTitle } from "./messages-view.ts";
+import { closeGiftReveal, GIFT_REVEAL_EVENT, giftRevealOpen } from "./gift-reveal.ts";
 
 const phoneQuery = window.matchMedia("(max-width: 767px)");
 export const isPhone = (): boolean => phoneQuery.matches;
@@ -510,7 +511,8 @@ function modalOpen(): boolean {
 /** How many layers are open. Wider screens have no back gesture to catch: none there. */
 function openLayers(): number {
   if (!isPhone()) return 0;
-  return Number(npOpen) + Number(getState().queueOpen) + Number(modalOpen());
+  // a gift's reveal sits above everything, the composer's dialog included (its Preview)
+  return Number(npOpen) + Number(getState().queueOpen) + Number(modalOpen()) + Number(giftRevealOpen());
 }
 
 /**
@@ -632,7 +634,8 @@ function followBackButton(): void {
     try {
       // back: close from the top until what is open matches the entry we are on
       while (openLayers() > landed.layers) {
-        if (modalOpen()) closeModal();
+        if (giftRevealOpen()) closeGiftReveal();
+        else if (modalOpen()) closeModal();
         else if (getState().queueOpen) setState({ queueOpen: false });
         else if (npOpen) closeNowPlaying();
         else break;
@@ -674,6 +677,7 @@ function followBackButton(): void {
 
   const modal = document.getElementById("modal");
   if (modal) new MutationObserver(() => syncHistory()).observe(modal, { attributes: true, attributeFilter: ["class"] });
+  window.addEventListener(GIFT_REVEAL_EVENT, () => syncHistory());
 }
 
 // ---------------------------------------------------------------- dialogs: swipe down to close

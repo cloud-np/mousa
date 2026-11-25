@@ -76,6 +76,9 @@ const LOVE_HEART_COLOURS = ["#ffc2d4", "#ff8fb1", "#ff5c8d", "#ffffff"];
 
 let active: { close(): void } | null = null;
 
+/** Fired on window when a reveal opens or closes (mobile.ts keeps the back button's history in step). */
+export const GIFT_REVEAL_EVENT = "mousa:gift-reveal";
+
 /** Whether a reveal is on screen (mobile.ts: the back button closes it first). */
 export function giftRevealOpen(): boolean {
   return active !== null;
@@ -777,7 +780,10 @@ export function openGiftReveal(options: RevealOptions): () => void {
   function close(): void {
     if (closed) return;
     closed = true;
-    if (active === handle) active = null;
+    if (active === handle) {
+      active = null;
+      window.dispatchEvent(new Event(GIFT_REVEAL_EVENT));
+    }
     for (const id of timers) window.clearTimeout(id);
     timers.clear();
     window.removeEventListener("keydown", onKey, true);
@@ -801,6 +807,7 @@ export function openGiftReveal(options: RevealOptions): () => void {
 
   const handle = { close };
   active = handle;
+  window.dispatchEvent(new Event(GIFT_REVEAL_EVENT));
   root.addEventListener("click", onClick);
   window.addEventListener("keydown", onKey, true);
   paintReactions();
