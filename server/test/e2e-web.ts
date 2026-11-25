@@ -777,7 +777,7 @@ async function boot({ browser, app, health }: Ctx): Promise<void> {
     stats: document.querySelector('#sidebar-stats')?.innerText ?? '',
     view: document.querySelector('#view').innerText,
   };`);
-  check("the app shell draws: the title, all nine views in the nav", shell.title.includes("mousa") && shell.nav === 9, `${shell.title}, ${shell.nav} nav items`);
+  check("the app shell draws: the title, all eleven views in the nav", shell.title.includes("mousa") && shell.nav === 11, `${shell.title}, ${shell.nav} nav items`);
   check(
     LOGIN_REQUIRED ? "the sidebar shows the signed-in account" : "the sidebar shows the guest account",
     LOGIN_REQUIRED ? shell.account.toLowerCase().includes(E2E_EMAIL.toLowerCase()) : shell.account.includes("Guest"),
