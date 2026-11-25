@@ -649,9 +649,10 @@ class MousaApi(private val settings: SettingsStore) {
     suspend fun me(): MeResponse = decode(execute("GET", "/api/me"))
 
     /**
-     * Sign in with email and password and mint a device token for this device; returns the token
-     * (the caller stores it as the Bearer token). It posts `/api/auth/sign-in/email` with the
-     * `Origin` header the server's origin check requires, takes the session cookie from
+     * Sign in with an email address or a username and a password, then mint a device token for
+     * this device; returns the token (the caller stores it as the Bearer token). It posts
+     * `/api/auth/sign-in/email` — the server resolves a username to its account there — with
+     * the `Origin` header the server's origin check requires, takes the session cookie from
      * `Set-Cookie`, then calls `POST /api/device-tokens` with that cookie (no Bearer).
      * Throws [ApiException] with the server's code and message: a wrong password is 401
      * `INVALID_EMAIL_OR_PASSWORD`, a closed account `EMAIL_NOT_ALLOWED`, and so on.
@@ -697,7 +698,7 @@ class MousaApi(private val settings: SettingsStore) {
     private fun signInMessage(error: ApiException): String = when {
         error.code == "PASSWORD_TOO_SHORT" || error.message.contains("password too short", true) ->
             "Password must be at least 4 characters."
-        error.message.contains("invalid email or password", true) -> "Wrong email or password."
+        error.message.contains("invalid email or password", true) -> "Wrong email, username or password."
         error.code == "EMAIL_PASSWORD_SIGN_UP_DISABLED" || error.code == "EMAIL_NOT_ALLOWED" ->
             "This server does not take sign-ups. Ask the owner for an account."
         error.code == "EMAIL_NOT_VERIFIED" -> "This account is not activated yet. Ask the owner to set it up again."

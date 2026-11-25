@@ -3,7 +3,7 @@
  *
  *   bun run seed:test                       # create/repair the test account
  *   bun run seed:test --list                # show every account
- *   bun run seed:test --remove <email>      # delete an account and everything it owns
+ *   bun run seed:test --remove <email|username>  # delete an account and everything it owns
  *
  * It operates on the database the server is configured to use (MOUSA_DATA_DIR), so run it
  * with the same environment as the server.
@@ -19,7 +19,7 @@
  */
 import { db, tx } from "../src/db.ts";
 import { auth, createPasswordAccount, ensureAuthTables, TEST_ACCOUNT_EMAILS } from "../src/auth.ts";
-import { PRODUCTION } from "../src/config.ts";
+import { PRODUCTION, isPlaceholderEmail } from "../src/config.ts";
 import { scanLibrary } from "../src/library.ts";
 import { createPlaylist, listPlaylists } from "../src/playlists.ts";
 import { removeThemeData } from "../src/themes.ts";
@@ -37,15 +37,16 @@ const TEST_EMAIL = TEST_EMAILS[0] as string;
 const TEST_PASSWORD = "1234";
 const TEST_NAME = "Test User";
 
-function findUser(email: string): { id: string; email: string; name: string } | null {
-  return db
-    .query("SELECT id, email, name FROM user WHERE email = ? COLLATE NOCASE")
-    .get(email) as { id: string; email: string; name: string } | null;
+function findUser(identifier: string): { id: string; email: string; name: string } | null {
+  const row = identifier.includes("@")
+    ? db.query("SELECT id, email, name FROM user WHERE email = ? COLLATE NOCASE").get(identifier)
+    : db.query("SELECT id, email, name FROM user WHERE username = ? COLLATE NOCASE").get(identifier.trim().toLowerCase());
+  return (row as { id: string; email: string; name: string } | null) ?? null;
 }
 
 /** Delete an account and every row that belongs to it, in both planes. */
-function removeUser(email: string): boolean {
-  const user = findUser(email);
+function removeUser(identifier: string): boolean {
+  const user = findUser(identifier);
   if (!user) return false;
   tx(() => {
     // app data
@@ -79,7 +80,7 @@ function removeUser(email: string): boolean {
 function listUsers(): void {
   const rows = db
     .query(
-      `SELECT u.email, u.name, u.isAnonymous,
+      `SELECT u.email, u.username, u.name, u.isAnonymous,
               (SELECT COUNT(*) FROM playlists p WHERE p.user_id = u.id) AS playlists,
               (SELECT COUNT(*) FROM account a WHERE a.userId = u.id AND a.providerId = 'credential') AS hasPassword,
               (SELECT COUNT(*) FROM device_tokens d WHERE d.user_id = u.id) AS tokens
@@ -87,6 +88,7 @@ function listUsers(): void {
     )
     .all() as {
     email: string;
+    username: string | null;
     name: string;
     isAnonymous: number;
     playlists: number;
@@ -100,10 +102,12 @@ function listUsers(): void {
   console.log(`${rows.length} account(s):`);
   for (const row of rows) {
     const kind = row.isAnonymous ? "guest" : row.hasPassword ? "password" : "social";
+    // a username account is stored under a stand-in address nobody would recognise
+    const label = row.username ?? row.email;
     console.log(
-      `  ${row.email}  [${kind}]${row.playlists ? ` ${row.playlists} playlist(s)` : ""}${
-        row.tokens ? ` ${row.tokens} token(s)` : ""
-      }`,
+      `  ${label}${row.username && !isPlaceholderEmail(row.email) ? ` <${row.email}>` : ""}  [${kind}]${
+        row.playlists ? ` ${row.playlists} playlist(s)` : ""
+      }${row.tokens ? ` ${row.tokens} token(s)` : ""}`,
     );
   }
 }
@@ -198,7 +202,7 @@ async function seed(): Promise<void> {
   if (PRODUCTION) {
     console.error(
       "refusing: this is a production server (MOUSA_PRODUCTION=1 or NODE_ENV=production), where the dev test " +
-        "accounts are not allowed. Add real members with: bun run seed:user <email> <password> [name]",
+        "accounts are not allowed. Add real members with: bun run seed:user <email|username> <password> [name]",
     );
     process.exit(1);
   }
@@ -220,8 +224,8 @@ async function seed(): Promise<void> {
     console.log(`  playlists: ${result.playlists}${result.seeded ? ` (with ${result.seeded} tracks)` : ""}`);
   }
 
-  console.log('  sign in at http://localhost:8787 with "Sign in with email"');
-  console.log("  remove with: bun run seed:test --remove <email>");
+  console.log('  sign in at http://localhost:8787 with the email or username');
+  console.log("  remove with: bun run seed:test --remove <email|username>");
 }
 
 const args = process.argv.slice(2);
@@ -231,7 +235,7 @@ if (args.includes("--help") || args.includes("-h")) {
   bun run seed:test                     create/repair the test accounts (password ${TEST_PASSWORD})
                                         ${TEST_EMAILS.join("\n                                        ")}
   bun run seed:test --list              list accounts
-  bun run seed:test --remove <email>    delete an account and its data
+  bun run seed:test --remove <email|username>  delete an account and its data
   bun run seed:test --purge-guests      delete anonymous guests that own nothing`);
   process.exit(0);
 } else if (args.includes("--purge-guests")) {
@@ -243,15 +247,15 @@ if (args.includes("--help") || args.includes("-h")) {
   listUsers();
   process.exit(0);
 } else if (args.includes("--remove")) {
-  const email = args[args.indexOf("--remove") + 1];
-  if (!email) {
-    console.error("--remove needs an email address");
+  const identifier = args[args.indexOf("--remove") + 1];
+  if (!identifier) {
+    console.error("--remove needs an email address or a username");
     process.exit(1);
   }
   await ensureAuthTables();
-  if (removeUser(email)) console.log(`removed ${email} and its data`);
+  if (removeUser(identifier)) console.log(`removed ${identifier} and its data`);
   else {
-    console.error(`no account with email ${email}`);
+    console.error(`no account with email or username ${identifier}`);
     process.exit(1);
   }
   process.exit(0);

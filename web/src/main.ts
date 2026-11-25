@@ -1709,16 +1709,16 @@ document.addEventListener("click", (event) => {
 
     case "sign-in-email": {
       if (authBusy) break; // Enter and a click, or an impatient second tap
-      const email = (document.getElementById("account-email") as HTMLInputElement | null)?.value.trim() ?? "";
+      const identifier = (document.getElementById("account-email") as HTMLInputElement | null)?.value.trim() ?? "";
       const password = (document.getElementById("account-password") as HTMLInputElement | null)?.value ?? "";
-      if (!email || !password) {
-        toast("Enter your email and password", "error");
+      if (!identifier || !password) {
+        toast("Enter your email or username and password", "error");
         break;
       }
       const fromPage = onSignInPage();
       authBusy = true;
       void guard("sign-in", async () => {
-        await signInWithEmail(email, password);
+        await signInWithEmail(identifier, password);
         closeModal();
         toast(fromPage ? "Signed in" : "Signed in — your playlists and history moved with the account", "ok");
       }).finally(() => (authBusy = false));
@@ -1790,6 +1790,28 @@ document.addEventListener("click", (event) => {
         await api.revokeDeviceToken(tokenId);
         await renderDeviceTokens();
         toast("Token revoked", "info");
+      });
+      break;
+    }
+
+    case "change-password": {
+      const newPassword = (document.getElementById("password-new") as HTMLInputElement | null)?.value ?? "";
+      const confirm = (document.getElementById("password-confirm") as HTMLInputElement | null)?.value ?? "";
+      if (newPassword.length < 4) {
+        toast("Enter a new password of at least 4 characters", "error");
+        break;
+      }
+      if (newPassword !== confirm) {
+        toast("The two passwords do not match", "error");
+        break;
+      }
+      void guard("change password", async () => {
+        await api.changePassword(newPassword);
+        const first = document.getElementById("password-new") as HTMLInputElement | null;
+        const second = document.getElementById("password-confirm") as HTMLInputElement | null;
+        if (first) first.value = "";
+        if (second) second.value = "";
+        toast("Password changed", "ok");
       });
       break;
     }

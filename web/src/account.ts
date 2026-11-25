@@ -21,6 +21,8 @@ export interface Account {
   id: string;
   name: string;
   email: string | null;
+  /** the username, when the account has one (an account can sign in with either) */
+  username: string | null;
   image: string | null;
   isAnonymous: boolean;
 }
@@ -86,6 +88,7 @@ function toAccount(user: Record<string, unknown> | undefined): Account | null {
     id: user.id,
     name: typeof user.name === "string" ? user.name : "",
     email: typeof user.email === "string" ? user.email : null,
+    username: typeof user.username === "string" ? user.username : null,
     image: typeof user.image === "string" ? user.image : null,
     isAnonymous: user.isAnonymous === true,
   };
@@ -233,8 +236,8 @@ function authErrorOf(res: { error?: { message?: string; code?: string } | null }
   if (/already exists/i.test(message)) {
     return "That email is already registered — sign in instead.";
   }
-  if (/invalid email or password/i.test(message)) {
-    return "Wrong email or password.";
+  if (/invalid email or password/i.test(message) || code === "INVALID_EMAIL_OR_PASSWORD" || code === "INVALID_USERNAME_OR_PASSWORD") {
+    return "Wrong email, username or password.";
   }
   if (code === "EMAIL_PASSWORD_SIGN_UP_DISABLED" || code === "EMAIL_NOT_ALLOWED") {
     return "This server does not take sign-ups. Ask the owner for an account.";
@@ -253,9 +256,16 @@ function authErrorOf(res: { error?: { message?: string; code?: string } | null }
  * MOUSA_PUBLIC_URL the session cookie is `Secure`, which a page loaded over plain http on
  * another host (http://100.x…) silently drops — the sign-in "works" and nothing changes.
  */
-async function confirmSessionStuck(email: string): Promise<void> {
+async function confirmSessionStuck(identifier: string): Promise<void> {
+  const wanted = identifier.trim().toLowerCase();
   const user = await refreshAccount();
-  if (user && !user.isAnonymous && (user.email ?? "").toLowerCase() === email.toLowerCase()) return;
+  if (
+    user &&
+    !user.isAnonymous &&
+    ((user.email ?? "").toLowerCase() === wanted || (user.username ?? "").toLowerCase() === wanted)
+  ) {
+    return;
+  }
   const { protocol, hostname } = window.location;
   const local = hostname === "localhost" || hostname === "127.0.0.1" || hostname === "[::1]";
   if (protocol === "http:" && !local) {
@@ -266,11 +276,16 @@ async function confirmSessionStuck(email: string): Promise<void> {
   throw new Error("the server accepted the sign-in, but the session did not stick — please try again");
 }
 
-/** Sign in with email + password. */
-export async function signInWithEmail(email: string, password: string): Promise<void> {
-  const res = await client.signIn.email({ email, password });
+/**
+ * Sign in with an email address or a username, plus the password.
+ *
+ * Either goes to better-auth's `/sign-in/email`: the server turns a username into the
+ * account it belongs to, so the browser posts what the person typed and nothing else.
+ */
+export async function signInWithEmail(identifier: string, password: string): Promise<void> {
+  const res = await client.signIn.email({ email: identifier.trim(), password });
   if (res.error) throw new Error(authErrorOf(res, "sign-in failed"));
-  await confirmSessionStuck(email);
+  await confirmSessionStuck(identifier);
 }
 
 /**
@@ -342,11 +357,16 @@ export async function signOut(): Promise<void> {
   await refreshAccount();
 }
 
-/** Avatar letter fallback for accounts with no profile picture (email sign-ins). */
+/** Avatar letter fallback for accounts with no profile picture (email/username sign-ins). */
 export function initials(account: Account): string {
-  const source = account.name.trim() || account.email || "?";
+  const source = account.name.trim() || account.username || account.email || "?";
   const parts = source.split(/[\s@._-]+/).filter(Boolean);
   if (parts.length === 0) return "?";
   if (parts.length === 1) return (parts[0] as string).slice(0, 1).toUpperCase();
   return ((parts[0] as string)[0] + (parts[1] as string)[0]).toUpperCase();
+}
+
+/** What to call this account in a chip or dialog: the username, else the email, else the name. */
+export function accountHandle(account: Account): string {
+  return account.username ?? account.email ?? account.name;
 }

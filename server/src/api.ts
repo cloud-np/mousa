@@ -54,8 +54,12 @@ import {
   isDeviceToken,
   listDeviceTokens,
   LOCAL_USER_ID,
+  MAX_PASSWORD_LENGTH,
+  MIN_PASSWORD_LENGTH,
+  NoPasswordAccountError,
   resolveUser,
   revokeDeviceToken,
+  setPassword,
   SIGN_UP_ENABLED,
   type AuthUser,
 } from "./auth.ts";
@@ -299,6 +303,8 @@ on("GET", "/api/me", async ({ req, url }) => {
     googleEnabled: googleConfigured(),
     // sign-up is closed (accounts come from the owner): the UI shows no "Create account"
     signUpEnabled: SIGN_UP_ENABLED,
+    // an account can sign in with its username as well as its email address
+    usernameEnabled: true,
     // sign-in is required before anything but these probes works; no guest sessions
     requireLogin: REQUIRE_LOGIN,
   });
@@ -337,6 +343,35 @@ on("DELETE", "/api/device-tokens/:id", ({ params, user }) => {
   const account = requireRealAccount(user);
   if (!revokeDeviceToken(account.id, params.id as string)) fail(404, "not_found", "token not found");
   return json({ deleted: true, tokens: listDeviceTokens(account.id) });
+});
+
+/**
+ * Change the password of the account that is signed in. No email and no current password:
+ * being signed in is the whole proof, and the app asks for the new password twice so a typo
+ * cannot lock someone out. A device token works too (the car), which is why this is a mousa
+ * route rather than Better Auth's change-password endpoint (that one needs a session cookie
+ * and the current password).
+ */
+on("POST", "/api/account/password", async ({ req, user }) => {
+  const account = requireRealAccount(user);
+  const body = await readJson(req).catch(() => ({}) as Record<string, unknown>);
+  const newPassword = typeof body.newPassword === "string" ? body.newPassword : "";
+  // named here so the client can tell the two apart; setPassword repeats the check for its
+  // own callers (seeding, scripts)
+  if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    fail(400, "password_too_short", `a password needs at least ${MIN_PASSWORD_LENGTH} characters`);
+  }
+  if (newPassword.length > MAX_PASSWORD_LENGTH) {
+    fail(400, "password_too_long", `a password can be at most ${MAX_PASSWORD_LENGTH} characters`);
+  }
+  try {
+    await setPassword(account.id, newPassword);
+  } catch (err) {
+    // a Google-only account has no password to change; anything else is a real failure
+    if (err instanceof NoPasswordAccountError) fail(400, "no_password_account", err.message);
+    throw err;
+  }
+  return json({ changed: true });
 });
 
 /**

@@ -806,7 +806,9 @@ bearer, two-factor, email OTP) are available. What mousa makes of it:
   `role: "admin"` at boot, so they may use Better Auth's `/api/auth/admin/*` endpoints
   (e.g. `set-user-password`). There is no admin UI.
 - **No email is sent** (no sender configured): password reset and one-time codes by email
-  are unavailable. The email-OTP endpoints answer as usual but nothing is delivered; outside
+  are unavailable. A signed-in account can set a new password itself with
+  `POST /api/account/password` (no email and no current password; see the table below). The
+  email-OTP endpoints answer as usual but nothing is delivered; outside
   production the code is printed to the server console, in production it is never logged.
 - **Rate limiting** (Better Auth's): 3 attempts per 10 s per client on `/sign-in/*`
   (`429`, `X-Retry-After`), and others on the email endpoints. The client is the socket
@@ -860,6 +862,7 @@ password now requires a verified email.
 | GET | `/api/device-tokens` | – | `{ tokens: [{ id, label, createdAt, lastUsedAt }] }` — `id` is a display handle, never the secret |
 | POST | `/api/device-tokens` | `{ "label": "Car" }` | `{ token, label, tokens }` — the token value is returned **once** |
 | DELETE | `/api/device-tokens/{id}` | – | `{ deleted, tokens }` |
+| POST | `/api/account/password` | `{ "newPassword": "…" }` | `{ changed: true }` — sets a new password for the signed-in account. No email and no current password: being signed in is the verification. 4–128 characters (`400 password_too_short` / `password_too_long`); a Google-only account has no password (`400 no_password_account`). A session cookie or a device token both work |
 
 Creating and listing device tokens requires a real (non-anonymous) account, so the car is
 always tied to something the user can see and revoke.

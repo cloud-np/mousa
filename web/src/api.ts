@@ -556,7 +556,7 @@ export const api = {
   /** Who the server thinks we are, plus which sign-in options are configured. */
   me: () =>
     request<{
-      user: { id: string; name: string; email: string | null; image: string | null; isAnonymous: boolean; via: string } | null;
+      user: { id: string; name: string; email: string | null; username: string | null; image: string | null; isAnonymous: boolean; via: string } | null;
       signedIn: boolean;
       googleEnabled: boolean;
       requireLogin: boolean;
@@ -564,6 +564,8 @@ export const api = {
       tokenAccepted?: boolean;
       /** people may create their own account (false: closed sign-up, accounts from the owner) */
       signUpEnabled?: boolean;
+      /** an account signs in with a username as well as an email address */
+      usernameEnabled?: boolean;
     }>("/api/me"),
 
   deviceTokens: () =>
@@ -580,6 +582,10 @@ export const api = {
       `/api/device-tokens/${id}`,
       { method: "DELETE" },
     ),
+
+  /** Set a new password for the signed-in account (no email, no current password). */
+  changePassword: (newPassword: string) =>
+    request<{ changed: boolean }>("/api/account/password", { method: "POST", body: JSON.stringify({ newPassword }) }),
 
   // ---- friends & sharing
   people: (q = "") => request<{ people: Person[] }>(`/api/people?q=${encodeURIComponent(q)}`),
