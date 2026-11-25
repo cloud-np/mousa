@@ -10,6 +10,9 @@ import dev.mousa.automotive.playback.PlayerSync
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.state.DownloadsWatcher
 import dev.mousa.automotive.state.FriendsData
+import dev.mousa.automotive.state.GiftNotifications
+import dev.mousa.automotive.state.GiftsData
+import dev.mousa.automotive.feature.gifts.GiftAudio
 import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.ui.nav.Navigator
 import dev.mousa.automotive.ui.nav.Route
@@ -49,6 +52,7 @@ class AppContainer(context: Context) {
             navigator.tab(Route.Home)
             appScope.launch { AppData.refreshPlaylists(this@AppContainer) }
             appScope.launch { FriendsData.refresh(this@AppContainer) } // ---- friends & sharing ----
+            appScope.launch { GiftsData.refresh(this@AppContainer) } // ---- song gifts ----
         }
     }
 
@@ -58,6 +62,8 @@ class AppContainer(context: Context) {
         playerSync.restart()
         _signedIn.value = false
         FriendsData.clear() // ---- friends & sharing ----
+        GiftsData.clear() // ---- song gifts ----
+        GiftAudio.stop()
         navigator.tab(Route.Home)
     }
 
@@ -66,6 +72,8 @@ class AppContainer(context: Context) {
         appScope.launch { LibraryEvents.changed.collect { if (_signedIn.value) AppData.refreshPlaylists(this@AppContainer) } }
         // ---- friends & sharing ---- a request came in (live): the badges and the Friends page follow
         appScope.launch { FriendsData.changes.collect { if (_signedIn.value) FriendsData.refreshAndAnnounce(this@AppContainer) } }
+        // ---- song gifts ---- a song came in, or one I sent was opened / reacted to: reload, then say so
+        appScope.launch { GiftsData.events.collect { if (_signedIn.value) GiftsData.handle(this@AppContainer, it) } }
     }
 }
 
@@ -81,6 +89,10 @@ class MousaApplication : Application() {
         startThemeSync(container)
         container.appScope.launch { AppData.refreshPlaylists(container) }
         container.appScope.launch { FriendsData.refresh(container) } // ---- friends & sharing ----
+        // ---- song gifts ----
+        GiftNotifications.install(this)
+        GiftAudio.install(container)
+        container.appScope.launch { GiftsData.refresh(container) }
         DownloadsWatcher.start(this, container)
     }
 }

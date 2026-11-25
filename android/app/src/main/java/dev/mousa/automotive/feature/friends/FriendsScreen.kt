@@ -45,6 +45,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mousa.automotive.data.Person
+import dev.mousa.automotive.data.PersonRef
+import dev.mousa.automotive.feature.gifts.GiftUi
+import dev.mousa.automotive.ui.MousaAccentBright
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material3.IconButton
 import dev.mousa.automotive.data.Playlist
 import dev.mousa.automotive.feature.playlists.LetterCover
 import dev.mousa.automotive.state.FriendsData
@@ -175,6 +180,10 @@ fun FriendsScreen() {
         }
         items(data.friends, key = { "friend-${it.id}" }) { p ->
             PersonRow(p, p.email.orEmpty()) {
+                // ---- song gifts ----
+                IconButton(onClick = { GiftUi.compose(to = PersonRef(p.id, p.name, p.image)) }) {
+                    Icon(Icons.Filled.FavoriteBorder, contentDescription = "Send ${p.name} a song", tint = MousaAccentBright)
+                }
                 OutlinedButton(onClick = { unfriending = p }) { Text("Unfriend", color = MousaDanger) }
             }
         }

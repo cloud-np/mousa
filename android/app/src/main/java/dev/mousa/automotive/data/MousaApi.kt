@@ -853,6 +853,7 @@ class MousaApi(private val settings: SettingsStore) {
             "clock" -> PlayerEvent.Clock(json.decodeFromString<ClockFrame>(payload))
             "hello" -> PlayerEvent.Hello(json.decodeFromString<HelloFrame>(payload).build)
             "friends" -> PlayerEvent.Friends
+            "gifts" -> PlayerEvent.Gifts(json.decodeFromString<GiftEvent>(payload)) // ---- song gifts ----
             else -> null
         }
     }.getOrNull()
@@ -866,6 +867,9 @@ class MousaApi(private val settings: SettingsStore) {
             "read_only" to "that track belongs to the external library and cannot be deleted here",
             "ytdlp_unavailable" to "yt-dlp is not available on the server, so nothing can be downloaded",
             "unauthorized" to "this server needs its access token",
+            // ---- song gifts ----
+            "not_friends" to "you can only send songs to friends",
+            "already_opened" to "they already opened it, so it can't be unsent",
         )
     }
 
@@ -910,4 +914,26 @@ class MousaApi(private val settings: SettingsStore) {
 
     /** `POST /api/shared/playlists/{id}/copy`: a new playlist of mine with the same songs. */
     suspend fun copyPlaylist(id: Long): Playlist = mutate("POST", "/api/shared/playlists/$id/copy")
+
+    // ---- song gifts ----
+
+    /** `GET /api/gifts[?with=userId]`: my sent and received gifts, newest first; [with] narrows to one person. */
+    suspend fun gifts(with: String? = null): GiftsOverview =
+        decode(execute("GET", "/api/gifts" + if (with.isNullOrBlank()) "" else "?with=${encode(with)}"))
+
+    /** `POST /api/gifts`: 201 with the gift; 403 `not_friends`, 400 `invalid_field`, 404 when the track is gone. */
+    suspend fun sendGift(gift: NewGift): Gift =
+        mutate("POST", "/api/gifts", json.encodeToString(NewGift.serializer(), gift))
+
+    /** `POST /api/gifts/{id}/open` (recipient): idempotent; the first open tells the sender. */
+    suspend fun openGift(id: Long): Gift = mutate("POST", "/api/gifts/$id/open")
+
+    /** `PUT /api/gifts/{id}/reaction` (recipient): null takes it back; opens a sealed gift too. */
+    suspend fun reactToGift(id: Long, emoji: String?): Gift =
+        mutate("PUT", "/api/gifts/$id/reaction", obj { put("emoji", emoji) })
+
+    /** `DELETE /api/gifts/{id}` (sender): unsend while still sealed; 409 `already_opened` otherwise. */
+    suspend fun unsendGift(id: Long) {
+        execute("DELETE", "/api/gifts/$id")
+    }
 }
