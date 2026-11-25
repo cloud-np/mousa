@@ -18,7 +18,7 @@
  * believed open kept the device "in use" — play pressed on the laptop then went to a phone in
  * a pocket. It opens again when the app comes back (or starts playing in the background).
  */
-import { playerEventsUrl, type ClockFrame, type DeviceInfo, type PlayerState } from "./api.ts";
+import { playerEventsUrl, type ClockFrame, type DeviceInfo, type GiftEvent, type PlayerState } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow, reportServerOk } from "./connectivity.ts";
 
 export interface LiveHandlers {
@@ -36,6 +36,8 @@ export interface LiveHandlers {
   hello?(build: string): void;
   /** The account's friends or friend requests changed (a request came in, was accepted…). */
   friends?(): void;
+  /** Something happened to a song gift involving me (one came in, mine was opened…). */
+  gifts?(event: GiftEvent): void;
 }
 
 /** How often the watchdog looks, and how long a stream may stay silent (pings come every 15 s). */
@@ -200,6 +202,16 @@ function connect(): void {
     if (source !== stream) return;
     alive();
     handlers.friends?.();
+  });
+  stream.addEventListener("gifts", (event) => {
+    if (source !== stream) return;
+    alive();
+    try {
+      const gift = JSON.parse((event as MessageEvent).data) as GiftEvent;
+      if (gift && typeof gift.type === "string" && typeof gift.giftId === "number") handlers.gifts?.(gift);
+    } catch {
+      /* ignore malformed frame */
+    }
   });
   stream.addEventListener("ping", alive);
   stream.addEventListener("open", () => {

@@ -12,6 +12,7 @@ import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb } from "./local-db.ts";
 import type { DiscoverState } from "./discover.ts";
 import type { FriendsState } from "./friends.ts";
+import type { GiftsState } from "./gifts.ts";
 import { manifestPlaylist, manifestTracks, requestSync, storedTracks } from "./offline.ts";
 import { isTrackSortKey, sortedIndices, type TrackSort } from "../../server/src/track-sort.ts";
 
@@ -22,7 +23,7 @@ export interface ImportFile {
   text: string;
 }
 
-export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme" | "friends" | "rewind";
+export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme" | "friends" | "rewind" | "messages";
 export type LibrarySort = "added" | "title" | "artist" | "plays" | "album";
 
 export interface AppState {
@@ -137,6 +138,11 @@ export interface AppState {
   // ---- friends & sharing ----
   /** The Friends page: friends, requests and what is shared with me (friends.ts). */
   friends: FriendsState;
+  // ---- song gifts ----
+  /** Songs sent to and from me (gifts.ts); the Messages view and the badges draw from it. */
+  gifts: GiftsState;
+  /** The Messages view's open conversation (the other person's id); null: the list. */
+  messagesWith: string | null;
 }
 
 const SORTS_KEY = "mousa.playlistSorts";
@@ -241,6 +247,9 @@ const state: AppState = {
   themeRev: 0,
   // the same as friends.ts's EMPTY_FRIENDS (not imported: friends.ts imports this module)
   friends: { loaded: false, overview: null, shared: [] },
+  // the same as gifts.ts's EMPTY_GIFTS (not imported: gifts.ts imports this module)
+  gifts: { loaded: false, overview: null },
+  messagesWith: null,
 };
 
 export type StateKey = keyof AppState;

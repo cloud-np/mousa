@@ -26,6 +26,8 @@ import { generatedCoverHtml } from "./cover-gen.ts";
 import { renderFriendsView, visibilityLabel } from "./friends-view.ts";
 import { renderHomeInto } from "./home-view.ts";
 import { renderRewind } from "./rewind-view.ts";
+import { countUnopened } from "./gift-threads.ts";
+import { noteThreadScroll, placeThreadScroll, renderMessagesView } from "./messages-view.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -137,6 +139,9 @@ const ICON_PATHS: Record<string, string> = {
   key: '<path d="M12.65 10C11.83 7.67 9.61 6 7 6c-3.31 0-6 2.69-6 6s2.69 6 6 6c2.61 0 4.83-1.67 5.65-4H17v4h4v-4h2v-4H12.65zM7 14c-1.1 0-2-.9-2-2s.9-2 2-2 2 .9 2 2-.9 2-2 2z"/>',
   link: '<path d="M3.9 12c0-1.71 1.39-3.1 3.1-3.1h4V7H7c-2.76 0-5 2.24-5 5s2.24 5 5 5h4v-1.9H7c-1.71 0-3.1-1.39-3.1-3.1zM8 13h8v-2H8v2zm9-6h-4v1.9h4c1.71 0 3.1 1.39 3.1 3.1s-1.39 3.1-3.1 3.1h-4V17h4c2.76 0 5-2.24 5-5s-2.24-5-5-5z"/>',
   // the queue's drag grips (Material's drag_indicator)
+  // song gifts (Material's mail, favorite): the Messages view and "Send to a friend…"
+  mail: '<path d="M20 4H4c-1.1 0-1.99.9-1.99 2L2 18c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4l-8 5-8-5V6l8 5 8-5v2z"/>',
+  heart: '<path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/>',
   dragHandle: '<path d="M11 18c0 1.1-.9 2-2 2s-2-.9-2-2 .9-2 2-2 2 .9 2 2zm-2-8c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0-6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm6 4c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
 };
 
@@ -168,6 +173,8 @@ function renderSidebar(state: AppState): void {
       { view: "import", label: "Import", icon: "import", badge: state.importJobs.filter(jobWorking).length },
       { view: "downloads", label: "Downloads", icon: "download", badge: state.downloadsActive },
       { view: "friends", label: "Friends", icon: "group", badge: state.friends.overview?.incoming.length ?? 0 },
+      // ---- song gifts ---- songs sent to me that are still sealed
+      { view: "messages", label: "Messages", icon: "mail", badge: unopenedOf(state) },
       { view: "rewind", label: "Rewind", icon: "insights" },
       { view: "theme", label: "Theme", icon: "palette" },
     ];
@@ -220,6 +227,11 @@ function renderSidebar(state: AppState): void {
       <div class="small muted" title="${esc(state.health.musicDir)}">${esc(truncatePath(state.health.musicDir))}</div>`,
     );
   }
+}
+
+/** How many songs sent to me wait unopened (the nav's and Your Library's badges). */
+function unopenedOf(state: AppState): number {
+  return countUnopened(state.gifts.overview?.gifts ?? []);
 }
 
 function truncatePath(path: string): string {
@@ -525,6 +537,7 @@ function libraryShortcuts(state: AppState): string {
       ${row("import", "plus", "Import from Spotify", importing ? `${importing} import${importing === 1 ? "" : "s"} running` : "Playlists, albums, Liked Songs", importing)}
       ${row("downloads", "download", "Downloads", state.downloadsActive ? `${state.downloadsActive} in progress` : "From YouTube Music", state.downloadsActive)}
       ${row("friends", "group", "Friends", state.friends.overview?.incoming.length ? `${state.friends.overview.incoming.length} request${state.friends.overview.incoming.length === 1 ? "" : "s"} waiting` : "Share playlists with people here", state.friends.overview?.incoming.length ?? 0)}
+      ${row("messages", "mail", "Messages", unopenedOf(state) ? `${unopenedOf(state)} song${unopenedOf(state) === 1 ? "" : "s"} waiting for you` : "Send a song to a friend", unopenedOf(state))}
       ${row("rewind", "insights", "Your Rewind", "Your top songs, artists and genres")}
       ${row("theme", "palette", "Theme", "Colours and background")}
     </div>`;
@@ -749,7 +762,7 @@ const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "preview", "health", "reachable"],
   library: ["library", "libraryTotal", "librarySort"],
   // (+ what the phone layout's Your Library shortcuts count: songs, imports, downloads)
-  playlists: ["playlists", "home", "importJobs", "downloadsActive"],
+  playlists: ["playlists", "home", "importJobs", "downloadsActive", "friends", "gifts"],
   playlist: ["currentPlaylist", "playlistSorts"],
   // a fixed frame: its regions are redrawn on their own (import-view.ts), never by the jobs poll
   import: ["reachable"],
@@ -757,6 +770,7 @@ const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   // its inputs change the theme without a redraw (theme-view.ts); themeRev says when one is due
   theme: ["themeRev", "reachable"],
   friends: ["friends", "reachable"],
+  messages: ["gifts", "friends", "messagesWith", "reachable"],
   rewind: ["rewind", "reachable"],
 };
 
@@ -801,8 +815,14 @@ function renderView(state: AppState): boolean {
     case "friends":
       html = state.reachable ? renderFriendsView(state) : serverOnlyView("Friends", "Friends and sharing live on the server.");
       break;
+    case "messages":
+      // the thread keeps its place across a redraw (or goes to the newest): noted before, put back after
+      noteThreadScroll();
+      html = state.reachable ? renderMessagesView(state) : serverOnlyView("Messages", "Songs from friends arrive through the server.");
+      break;
   }
   if (changed === null) changed = setHtml(container, html);
+  if (changed && state.view === "messages") placeThreadScroll();
   // Opening a different playlist counts as a view change even though the view name is the same.
   const key =
     state.view === "playlist"
@@ -1331,7 +1351,7 @@ export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
   const selectionEnd = isText ? active.selectionEnd : null;
 
   if (has("reachable")) renderNetBar(state.reachable);
-  if (has("view", "playlists", "currentPlaylist", "downloadsActive", "home", "health", "importJobs")) renderSidebar(state);
+  if (has("view", "playlists", "currentPlaylist", "downloadsActive", "home", "health", "importJobs", "friends", "gifts")) renderSidebar(state);
   if (all) renderAccount();
   const drawn = has("view", ...VIEW_DEPS[state.view]) ? renderView(state) : false;
   // the Import view's regions follow their own state; a freshly drawn frame gets all of them

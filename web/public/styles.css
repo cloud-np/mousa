@@ -5506,3 +5506,1010 @@ html[data-backdrop] .drawer {
   border-color: var(--line-strong);
 }
 
+/* ---- song gifts: messages, composer & notifications ---- */
+/* A gift's own colours come in as --g1 / --g2 (its theme's gradient) and --ga (its accent),
+   set inline from gift-themes.ts; everything else is the app's own palette. */
+
+/* the Messages view: list | thread, filling the page below its header */
+body[data-view="messages"] #view {
+  display: flex;
+  flex-direction: column;
+  padding-bottom: 20px;
+}
+.msg-head {
+  flex: none;
+}
+.msg-layout {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: minmax(220px, 300px) minmax(0, 1fr);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  overflow: hidden;
+  background: var(--bg-soft);
+}
+.msg-list {
+  overflow-y: auto;
+  border-right: 1px solid var(--line);
+  padding: 8px;
+}
+.msg-list ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.msg-conv {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  border-radius: 12px;
+  text-align: left;
+}
+.msg-conv:hover {
+  background: var(--bg-hover);
+}
+.msg-conv.active {
+  background: var(--tint);
+}
+.msg-conv .fr-avatar {
+  width: 44px;
+  height: 44px;
+}
+.msg-conv-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.msg-conv-name,
+.msg-conv-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-conv-name {
+  font-weight: 600;
+}
+.msg-conv-preview {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+/* something waits from them: bold, like an unread chat */
+.msg-conv.unread .msg-conv-name {
+  font-weight: 800;
+}
+.msg-conv.unread .msg-conv-preview {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.msg-thread {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.msg-thread-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+}
+.msg-thread-name {
+  font-weight: 700;
+  font-size: 16px;
+}
+.msg-thread-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 18px 18px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.msg-thread-foot {
+  flex: none;
+  display: flex;
+  justify-content: center;
+  padding: 12px 18px;
+  border-top: 1px solid var(--line);
+  text-align: center;
+}
+.msg-thread-foot p {
+  margin: 4px 0;
+}
+.msg-send {
+  min-width: 220px;
+  justify-content: center;
+  padding: 11px 24px;
+  font-size: 15px;
+}
+.msg-day {
+  align-self: center;
+  margin: 6px 0 2px;
+}
+.msg-day span {
+  display: inline-block;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  color: var(--text-dim);
+  font-size: 12px;
+  font-weight: 600;
+}
+.msg-empty-thread {
+  margin: auto;
+  max-width: 320px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+.msg-empty-thread .fr-avatar {
+  width: 64px;
+  height: 64px;
+  font-size: 24px;
+  margin-bottom: 6px;
+}
+.msg-empty-thread p {
+  margin: 0;
+}
+.msg-empty-glyph {
+  font-size: 56px;
+  margin: 0 0 8px;
+}
+.msg-empty .btn {
+  margin-top: 14px;
+}
+
+/* a bubble: received on the left, mine on the right */
+.msg-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-width: min(360px, 82%);
+  animation: msg-in 0.22s ease both;
+}
+.msg-item.in {
+  align-self: flex-start;
+  align-items: flex-start;
+}
+.msg-item.out {
+  align-self: flex-end;
+  align-items: flex-end;
+}
+.msg-meta {
+  padding: 0 8px;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+.msg-gift {
+  border-radius: 20px;
+}
+.msg-item.in .msg-gift {
+  border-bottom-left-radius: 6px;
+}
+.msg-item.out .msg-gift {
+  border-bottom-right-radius: 6px;
+}
+
+/* sealed, to me: the theme's card, the cover blurred past recognition, a slow glow */
+.msg-sealed {
+  position: relative;
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 20px 12px 12px;
+  color: #fff;
+  text-align: left;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  background: linear-gradient(135deg, var(--g1), var(--g2));
+  box-shadow: 0 10px 28px color-mix(in srgb, var(--g2) 45%, transparent);
+  animation: msg-glow 2.8s ease-in-out infinite;
+}
+.msg-sealed::after {
+  /* a sheen passing over the card now and then */
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(105deg, transparent 35%, rgba(255, 255, 255, 0.28) 50%, transparent 65%);
+  transform: translateX(-100%);
+  animation: msg-sheen 3.6s ease-in-out 0.8s infinite;
+  pointer-events: none;
+}
+.msg-sealed:hover {
+  filter: brightness(1.07);
+}
+.msg-sealed:active {
+  transform: scale(0.98);
+}
+.msg-sealed-art {
+  position: relative;
+  flex: none;
+  width: 76px;
+  height: 76px;
+  border-radius: 14px;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.16);
+}
+.msg-sealed-cover {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  filter: blur(14px) saturate(1.5);
+  transform: scale(1.5);
+  opacity: 0.85;
+}
+.msg-sealed-glyph {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  font-size: 34px;
+  animation: msg-bob 2.4s ease-in-out infinite;
+}
+.msg-sealed-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.msg-sealed-emoji {
+  display: flex;
+  gap: 4px;
+  font-size: 18px;
+}
+.msg-sealed-from {
+  font-size: 15px;
+  font-weight: 800;
+}
+.msg-sealed-cta {
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.95;
+}
+
+/* opened (or mine): the song, the note, the reaction */
+.msg-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: color-mix(in srgb, var(--g1) 9%, var(--bg-raised));
+  border: 1px solid color-mix(in srgb, var(--g1) 22%, var(--line));
+}
+.msg-item.out .msg-card {
+  background: color-mix(in srgb, var(--g2) 24%, var(--bg-raised));
+  border-color: color-mix(in srgb, var(--g1) 34%, var(--line));
+}
+.msg-card.waiting {
+  border-style: dashed;
+}
+.msg-song {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px;
+  border-radius: 14px;
+  text-align: left;
+}
+.msg-song:hover {
+  background: var(--tint);
+}
+.msg-song-art {
+  position: relative;
+  flex: none;
+  width: 58px;
+  height: 58px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg-hover);
+}
+.msg-song-cover {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.msg-cover-none {
+  display: grid;
+  place-items: center;
+  background: linear-gradient(135deg, var(--g1, var(--bg-hover)), var(--g2, var(--bg-raised)));
+}
+.msg-cover-none svg {
+  width: 45%;
+  height: 45%;
+  fill: rgba(255, 255, 255, 0.85);
+}
+.msg-song-play {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(0, 0, 0, 0.38);
+  opacity: 0;
+  transition: opacity 0.15s ease;
+}
+.msg-song-play svg {
+  width: 26px;
+  height: 26px;
+  fill: #fff;
+}
+.msg-song:hover .msg-song-play,
+.msg-song:focus-visible .msg-song-play {
+  opacity: 1;
+}
+.msg-song-text {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.msg-song-title,
+.msg-song-artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.msg-song-title {
+  font-weight: 700;
+}
+.msg-song-artist {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.msg-clip {
+  align-self: flex-start;
+  margin-top: 3px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ga) 20%, transparent);
+  color: color-mix(in srgb, var(--ga) 80%, var(--text));
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.msg-note {
+  margin: 0 8px 4px;
+  font-size: 15.5px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.msg-waiting {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 2px 2px 2px 8px;
+  font-size: 12.5px;
+  color: var(--text-dim);
+}
+/* the reaction sits on the bubble's lower corner, like a chat's tapback */
+.msg-reaction {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: -16px;
+  padding: 0 10px;
+}
+.msg-item.in .msg-reaction {
+  align-self: stretch;
+  align-items: flex-end;
+}
+.msg-item.out .msg-reaction {
+  align-self: stretch;
+  align-items: flex-start;
+}
+.msg-reaction-chip {
+  min-width: 36px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 2px solid var(--bg-soft);
+  background: var(--bg-menu);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
+  font-size: 18px;
+  line-height: 1.2;
+  text-align: center;
+}
+button.msg-reaction-chip:hover {
+  background: var(--bg-menu-hover);
+}
+.msg-reaction-chip.theirs {
+  animation: msg-pop 0.35s cubic-bezier(0.2, 1.4, 0.4, 1) both;
+}
+.msg-react-add {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-dim);
+}
+.msg-react-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 5px;
+  border-radius: 24px;
+  background: var(--bg-menu);
+  border: 1px solid var(--line-strong);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  animation: msg-pop 0.22s ease both;
+}
+.msg-react-row[hidden] {
+  display: none;
+}
+.msg-react {
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 21px;
+  transition: transform 0.12s ease;
+}
+.msg-react:hover {
+  transform: scale(1.22);
+  background: var(--bg-menu-hover);
+}
+.msg-react.picked {
+  background: var(--accent-soft);
+  box-shadow: inset 0 0 0 2px var(--accent);
+}
+
+@keyframes msg-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+@keyframes msg-glow {
+  50% {
+    box-shadow: 0 12px 34px color-mix(in srgb, var(--g1) 60%, transparent);
+  }
+}
+@keyframes msg-sheen {
+  0%,
+  60% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+@keyframes msg-bob {
+  50% {
+    transform: translateY(-4px) rotate(-6deg);
+  }
+}
+@keyframes msg-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+}
+
+/* the composer: a centred card here, the usual bottom sheet on a phone */
+.gift-c-card {
+  position: relative;
+  width: min(560px, 94vw);
+  max-height: min(88vh, 900px);
+  gap: 16px;
+}
+.gift-c-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.gift-c-head h2 {
+  font-size: 20px;
+}
+.gift-c-section h3 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+.gift-c-hint {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--text-dim);
+}
+.gift-c-count {
+  font-variant-numeric: tabular-nums;
+}
+.gift-c-count.full {
+  color: var(--warn);
+}
+.gift-c-search {
+  margin-bottom: 6px;
+}
+.gift-c-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  padding: 6px 0;
+}
+.gift-c-results {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 232px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gift-c-results-head,
+.gift-c-none {
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.gift-c-song {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  text-align: left;
+}
+button.gift-c-song:hover {
+  background: var(--bg-hover);
+}
+.gift-c-song.picked {
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+}
+.gift-c-art {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--bg-hover);
+}
+.gift-c-song-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.gift-c-song-title,
+.gift-c-song-artist {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.gift-c-song-title {
+  font-weight: 600;
+}
+.gift-c-song-artist {
+  font-size: 13px;
+  color: var(--text-dim);
+}
+.gift-c-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.gift-c-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 14px 4px 4px;
+  border-radius: 999px;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+  font-weight: 600;
+  transition:
+    border-color 0.15s ease,
+    background 0.15s ease;
+}
+.gift-c-chip:hover {
+  background: var(--bg-hover);
+}
+.gift-c-chip .fr-avatar {
+  width: 28px;
+  height: 28px;
+  font-size: 12px;
+}
+.gift-c-chip.picked {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+.gift-c-nofriends {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin: 0;
+}
+.gift-c-themes {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.gift-c-theme {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 0 0 10px;
+  overflow: hidden;
+  border-radius: 14px;
+  border: 2px solid transparent;
+  background: var(--bg-soft);
+  text-align: left;
+  transition:
+    transform 0.18s ease,
+    border-color 0.18s ease,
+    box-shadow 0.18s ease;
+}
+.gift-c-theme:hover {
+  transform: translateY(-1px);
+}
+.gift-c-theme.picked {
+  border-color: var(--ga);
+  transform: translateY(-2px);
+  box-shadow: 0 10px 24px color-mix(in srgb, var(--g2) 40%, transparent);
+}
+.gift-c-swatch {
+  position: relative;
+  display: block;
+  height: 78px;
+  margin-bottom: 6px;
+  overflow: hidden;
+  background: linear-gradient(135deg, var(--g1), var(--g2));
+}
+.gift-c-theme-label {
+  padding: 0 10px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.gift-c-theme-tag {
+  padding: 0 10px;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+.gift-c-note {
+  width: 100%;
+  min-height: 76px;
+  resize: vertical;
+  font-size: 15px;
+  line-height: 1.45;
+}
+.gift-c-toggle {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.gift-c-toggle input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+.gift-c-switch {
+  position: relative;
+  flex: none;
+  width: 40px;
+  height: 24px;
+  border-radius: 999px;
+  background: var(--slider-track);
+  transition: background 0.18s ease;
+}
+.gift-c-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.18s ease;
+}
+.gift-c-toggle input:checked + .gift-c-switch {
+  background: var(--accent);
+}
+.gift-c-toggle input:checked + .gift-c-switch::after {
+  transform: translateX(16px);
+}
+.gift-c-toggle input:focus-visible + .gift-c-switch {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.gift-c-toggle:has(input:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
+.gift-c-range:not(:empty) {
+  margin-top: 12px;
+}
+.gift-c-foot {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 2px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  background: inherit;
+}
+.gift-c-send {
+  min-width: 170px;
+  justify-content: center;
+}
+.gift-c-foot .btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+/* sent: the card fills with the theme and its glyph flies off */
+.gift-c-card.gift-c-sent {
+  overflow: hidden;
+}
+.gift-c-flourish {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  color: #fff;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.3);
+  background: linear-gradient(135deg, var(--g1), var(--g2));
+  animation: gift-c-fill 0.3s ease both;
+}
+.gift-c-flourish-glyph {
+  font-size: 72px;
+  animation: gift-c-fly 0.9s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.gift-c-flourish-text {
+  font-size: 24px;
+  font-weight: 800;
+}
+@keyframes gift-c-fill {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes gift-c-fly {
+  0% {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+  35% {
+    transform: scale(1.15) rotate(-8deg);
+    opacity: 1;
+  }
+  70% {
+    transform: scale(1) rotate(0);
+  }
+  100% {
+    transform: translate(40px, -60px) scale(0.8) rotate(12deg);
+    opacity: 0.2;
+  }
+}
+
+/* a gift arriving: a card in its theme's colours slides down from the top */
+.gift-banner {
+  position: fixed;
+  top: calc(12px + var(--safe-top));
+  left: 50%;
+  z-index: 70;
+  width: min(480px, calc(100vw - 24px));
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 12px 12px 16px;
+  border-radius: 20px;
+  color: #fff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+  background: linear-gradient(135deg, var(--g1), var(--g2));
+  box-shadow:
+    0 18px 44px rgba(0, 0, 0, 0.5),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  transform: translate(-50%, calc(-100% - 40px));
+  transition:
+    transform 0.45s cubic-bezier(0.2, 1.25, 0.35, 1),
+    opacity 0.25s ease;
+}
+.gift-banner.in {
+  transform: translate(-50%, 0);
+}
+.gift-banner.out {
+  opacity: 0;
+  transform: translate(-50%, calc(-100% - 40px));
+  transition-duration: 0.25s;
+}
+.gift-banner-glyph {
+  flex: none;
+  font-size: 34px;
+  animation: gift-banner-wiggle 1.2s ease-in-out 0.45s 2;
+}
+.gift-banner-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.gift-banner-title {
+  font-size: 15.5px;
+  font-weight: 800;
+}
+.gift-banner-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  opacity: 0.92;
+}
+.gift-banner-actions {
+  flex: none;
+  display: flex;
+  gap: 4px;
+}
+.gift-banner-open {
+  padding: 9px 18px;
+  border-radius: 999px;
+  background: #fff;
+  color: color-mix(in srgb, var(--g2) 80%, #000);
+  font-weight: 800;
+  text-shadow: none;
+}
+.gift-banner-open:hover {
+  filter: brightness(0.95);
+}
+.gift-banner-later {
+  padding: 9px 10px;
+  border-radius: 999px;
+  color: #fff;
+  font-weight: 600;
+  opacity: 0.88;
+}
+.gift-banner-later:hover {
+  background: rgba(255, 255, 255, 0.16);
+  opacity: 1;
+}
+@keyframes gift-banner-wiggle {
+  25% {
+    transform: rotate(-12deg) scale(1.12);
+  }
+  50% {
+    transform: rotate(9deg) scale(1.12);
+  }
+  75% {
+    transform: rotate(-4deg);
+  }
+}
+
+/* phones: the list, then one thread (the top bar has its name and the way back) */
+@media (max-width: 767px) {
+  body[data-view="messages"] #view {
+    padding-bottom: 0;
+  }
+  .msg-layout {
+    grid-template-columns: minmax(0, 1fr);
+    border: 0;
+    border-radius: 0;
+    background: none;
+  }
+  .msg-list {
+    border-right: 0;
+    padding: 0;
+  }
+  .msg-layout[data-open="0"] .msg-thread,
+  .msg-layout[data-open="1"] .msg-list {
+    display: none;
+  }
+  #view:has(.msg-layout[data-open="1"]) .msg-head,
+  .msg-thread-head {
+    display: none;
+  }
+  .msg-conv {
+    padding: 10px 4px;
+  }
+  /* the list alone: no row is "the open one" */
+  .msg-layout[data-open="0"] .msg-conv.active {
+    background: none;
+  }
+  .msg-thread-scroll {
+    padding: 12px 2px 20px;
+  }
+  .msg-thread-foot {
+    padding: 10px 0 12px;
+  }
+  .msg-send {
+    width: 100%;
+    min-height: 48px;
+  }
+  .msg-item {
+    max-width: 88%;
+  }
+  .msg-song-play {
+    opacity: 1;
+    background: rgba(0, 0, 0, 0.25);
+  }
+  .gift-c-card {
+    width: 100%;
+    gap: 14px;
+  }
+  .gift-c-themes {
+    gap: 8px;
+  }
+  .gift-c-swatch {
+    height: 64px;
+  }
+  .gift-c-theme-tag {
+    display: none;
+  }
+  .gift-c-foot {
+    padding-bottom: 2px;
+  }
+  .gift-c-foot .btn {
+    flex: 1;
+  }
+  .gift-c-results {
+    max-height: 200px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .msg-item,
+  .msg-sealed,
+  .msg-sealed::after,
+  .msg-sealed-glyph,
+  .msg-reaction-chip.theirs,
+  .msg-react-row,
+  .gift-banner-glyph,
+  .gift-c-flourish,
+  .gift-c-flourish-glyph {
+    animation: none;
+  }
+  .gift-banner,
+  .gift-banner.out {
+    transition: opacity 0.2s ease;
+  }
+  .gift-c-theme,
+  .gift-c-theme.picked {
+    transform: none;
+  }
+}

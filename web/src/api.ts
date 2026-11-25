@@ -5,10 +5,16 @@ import type {
   DeviceInfo,
   DownloadJob,
   FriendsOverview,
+  Gift,
+  GiftEvent,
+  GiftsOverview,
+  GiftTheme,
   ImportJob,
   ImportJobTrack,
   PlayerState as WirePlayerState,
+  NewGift,
   Person,
+  PersonRef,
   Playlist,
   SearchResult,
   ThemeBackground,
@@ -17,7 +23,7 @@ import type {
 } from "../../server/src/types.ts";
 import type { TrackSortKey } from "../../server/src/track-sort.ts";
 
-export type { DeviceInfo, FriendsOverview, ImportJob, ImportJobTrack, Person, Visibility };
+export type { DeviceInfo, FriendsOverview, Gift, GiftEvent, GiftsOverview, GiftTheme, ImportJob, ImportJobTrack, NewGift, Person, PersonRef, Visibility };
 
 /** Every /api/theme answer: the account's look (null: the default) and its background images. */
 export interface ThemeAnswer {
@@ -283,6 +289,8 @@ const CODE_MESSAGES: Record<string, string> = {
   read_only: "that track belongs to the external library and cannot be deleted here",
   ytdlp_unavailable: "yt-dlp is not available on the server, so nothing can be downloaded",
   unauthorized: "this server needs its access token",
+  not_friends: "you can only send songs to your friends",
+  already_opened: "they have already opened it",
 };
 
 async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
@@ -605,6 +613,18 @@ export const api = {
   followPlaylist: (id: number) => request<{ following: boolean }>(`/api/shared/playlists/${id}/follow`, { method: "POST" }),
   unfollowPlaylist: (id: number) => request<{ following: boolean }>(`/api/shared/playlists/${id}/follow`, { method: "DELETE" }),
   copyPlaylist: (id: number) => request<Playlist>(`/api/shared/playlists/${id}/copy`, { method: "POST", body: "{}" }),
+
+  // ---- song gifts
+  /** My sent and received gifts, newest first; `withUser` narrows them to one person. */
+  gifts: (withUser?: string) => request<GiftsOverview>(`/api/gifts${withUser ? `?with=${encodeURIComponent(withUser)}` : ""}`),
+  sendGift: (gift: NewGift) => request<Gift>("/api/gifts", { method: "POST", body: JSON.stringify(gift) }),
+  /** Mark a gift sent to me opened (idempotent: the first open is what tells the sender). */
+  openGift: (id: number) => request<Gift>(`/api/gifts/${id}/open`, { method: "POST" }),
+  /** React to a gift sent to me; null takes the reaction back. */
+  reactGift: (id: number, emoji: string | null) =>
+    request<Gift>(`/api/gifts/${id}/reaction`, { method: "PUT", body: JSON.stringify({ emoji }) }),
+  /** Take back a gift I sent, while it is still sealed. */
+  unsendGift: (id: number) => request<{ ok: boolean }>(`/api/gifts/${id}`, { method: "DELETE" }),
 };
 
 /** Audio stream URL for the <audio> element (token in the query, no headers there). */

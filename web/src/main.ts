@@ -102,6 +102,8 @@ import { installQueueDrag } from "./queue-drag.ts";
 import { applyStoredTheme, flushTheme, forgetTheme, loadTheme } from "./theme.ts";
 import { handleThemeAction, handleThemeChange, handleThemeInput } from "./theme-view.ts";
 import { friendsChanged, handleFriendsAction, handleFriendsInput, loadFriends, watchFriendsAccount } from "./friends.ts";
+import { catchUpGifts, giftsEvent, handleGiftsAction, installGifts, loadGifts } from "./gifts.ts";
+import { installGiftAudio } from "./gift-audio.ts";
 import {
   bootstrap,
   compareAlbumOrder,
@@ -160,6 +162,8 @@ installMobile();
 installMenus();
 // a search result listened to before downloading it: the player pauses for it, and playing again stops it
 installPreview({ playerElement: audio.el, pausePlayer: () => mediaCommands.pause() });
+// a song gift's clip (the reveal, the composer's range picker) plays apart from the player in the same way
+installGiftAudio({ playerElement: audio.el, pausePlayer: () => mediaCommands.pause() });
 // a swipe across the playing song: the next / previous buttons' path, inside the touch (iOS);
 // back is always the previous song, never a restart — that song is what slid into view
 onTrackSwipe((step) => {
@@ -1053,10 +1057,16 @@ document.addEventListener("click", (event) => {
     stopAnd(() => handleFriendsAction(action, target));
     return;
   }
+  // ---- song gifts ---- the Messages view, the banner, "Send a song" (gifts.ts)
+  if (action.startsWith("msg-")) {
+    stopAnd(() => handleGiftsAction(action, target));
+    return;
+  }
 
   switch (action) {
     case "set-view":
-      setState({ view: (target.dataset.view ?? "home") as never });
+      // Messages opens on the list of people (a phone shows one thread only once one is picked)
+      setState({ view: (target.dataset.view ?? "home") as never, ...(target.dataset.view === "messages" ? { messagesWith: null } : {}) });
       void guard("library", async () => {
         if (target.dataset.view === "discover") await enterDiscover();
         if (target.dataset.view === "library") await refreshLibrary();
@@ -1067,6 +1077,7 @@ document.addEventListener("click", (event) => {
         if (target.dataset.view === "downloads") await refreshDownloads();
         if (target.dataset.view === "theme") await loadTheme();
         if (target.dataset.view === "friends") await loadFriends();
+        if (target.dataset.view === "messages") await Promise.all([loadGifts(), loadFriends()]);
       });
       break;
 
@@ -2572,6 +2583,21 @@ void (async () => {
   // ---- friends & sharing ---- (the nav badge counts waiting requests)
   watchFriendsAccount();
   void guard("friends", loadFriends);
+  // ---- song gifts ---- (the badges and the title count unopened ones; one that came while
+  // the app was closed is announced once)
+  installGifts({
+    playTrack: (track) => {
+      if (track.missing) {
+        toast(MISSING_MESSAGE, "error");
+        return;
+      }
+      audio.prime();
+      void guard("play", () =>
+        startPlayback({ tracks: [track], startIndex: 0, context: null, offline: () => localPlayer.playTracks([track], track.id, null) }),
+      );
+    },
+  });
+  void guard("messages", catchUpGifts);
   // the server's late answer to /api/me named another account than the cached one we started as
   // (signed out altogether: returnToSignIn() is already on it)
   if (accountId !== deviceAccount) {
@@ -2591,12 +2617,15 @@ void (async () => {
     hello: noteServerBuild,
     // a friend request came in (or was answered): the nav badge and the Friends page follow
     friends: () => void guard("friends", friendsChanged),
+    // a song came in, or one I sent was opened or reacted to: the banner / a toast says so
+    gifts: (event) => void guard("messages", () => giftsEvent(event)),
     // frames were missed while the stream was down: the whole state, once — and whatever
     // other devices changed meanwhile
     reopened: () => {
       void catchUpPlayer();
       checkForChangesElsewhere();
       void guard("friends", loadFriends);
+      void guard("messages", catchUpGifts);
     },
   });
   followChangesElsewhere();
