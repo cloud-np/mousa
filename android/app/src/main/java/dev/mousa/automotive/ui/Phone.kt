@@ -153,7 +153,7 @@ private val tabs = listOf(
 
 /** The views that sit under Your Library and show a back arrow (SUB_VIEWS in mobile.ts). */
 private fun isSubView(route: Route) = route is Route.Playlist || route == Route.Library ||
-    route == Route.Import || route == Route.Downloads || route == Route.Theme
+    route == Route.Import || route == Route.Downloads || route == Route.Theme || route == Route.Friends
 
 private fun greeting(): String {
     val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
@@ -175,6 +175,7 @@ private fun titleOf(route: Route): String = when (route) {
     Route.Import -> "Import"
     Route.Downloads -> "Downloads"
     Route.Theme -> "Theme"
+    Route.Friends -> "Friends"
     else -> ""
 }
 

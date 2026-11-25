@@ -58,6 +58,9 @@ import dev.mousa.automotive.data.Playlist
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.ui.CoverArt
+import dev.mousa.automotive.feature.friends.byOwner
+import dev.mousa.automotive.state.FriendsData
+import androidx.compose.material.icons.filled.Group
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaAccent
 import dev.mousa.automotive.ui.MousaAccentBright
@@ -150,6 +153,14 @@ fun PlaylistsScreen() {
                     if (downloading > 0) "$downloading in progress" else "From YouTube Music",
                     badge = downloading,
                 ) { nav.open(Route.Downloads) }
+                // ---- friends & sharing ----
+                val waiting = FriendsData.overview.collectAsStateWithLifecycle().value?.incoming?.size ?: 0
+                ShortcutRow(
+                    Icons.Filled.Group,
+                    "Friends",
+                    if (waiting > 0) "$waiting request${if (waiting == 1) "" else "s"} waiting" else "Share playlists with people here",
+                    badge = waiting,
+                ) { nav.open(Route.Friends) }
                 ShortcutRow(Icons.Filled.Palette, "Theme", "Colours and background") { nav.open(Route.Theme) }
             }
         }
@@ -220,7 +231,7 @@ fun PlaylistsScreen() {
                         overflow = TextOverflow.Ellipsis,
                     )
                     Text(
-                        playlistSubtitle(p),
+                        playlistSubtitle(p) + (p.byOwner()?.let { " · $it" } ?: ""), // ---- friends & sharing ----
                         style = MaterialTheme.typography.bodyMedium,
                         color = MousaTextDim,
                         maxLines = 1,

@@ -28,6 +28,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.AlertDialog
@@ -66,6 +67,9 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.PlaylistDetail
+import dev.mousa.automotive.feature.friends.FriendsActions
+import dev.mousa.automotive.feature.friends.ShareDialog
+import dev.mousa.automotive.feature.friends.editable
 import dev.mousa.automotive.data.Track
 import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.offline.formatBytes
@@ -137,6 +141,7 @@ fun PlaylistScreen(id: Long) {
     var sort by remember(id) { mutableStateOf(PlaylistSorts.load(context, id)) }
     var sortMenu by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
+    var sharing by remember(id) { mutableStateOf(false) } // ---- friends & sharing ----
     // the order while rows are dragged; null the rest of the time (it follows `detail`)
     var dragOrder by remember(id) { mutableStateOf<List<Track>?>(null) }
 
@@ -170,7 +175,9 @@ fun PlaylistScreen(id: Long) {
     val words = remember(filter) { filterWords(filter) }
     val filtering = words.isNotEmpty()
     val visible = remember(shown, words) { shown.withIndex().filter { trackMatches(it.value, words) } }
-    val canDrag = !filtering && sort == null
+    // ---- friends & sharing ---- someone else's playlist (followed, or opened from a friend) is read-only
+    val readOnly = !playlist.editable
+    val canDrag = !filtering && sort == null && !readOnly
     val playable = remember(shown) { shown.filter { !it.missing } }
     val dl = downloadState(data.tracks, stored, queued)
     val context_ = "playlist:$id"
@@ -189,6 +196,7 @@ fun PlaylistScreen(id: Long) {
         }
     }
 
+    val friendActions = remember(container) { FriendsActions(container) } // ---- friends & sharing ----
     val listState = rememberLazyListState()
     var draggingId by remember { mutableStateOf<Long?>(null) }
     var dragOffset by remember { mutableFloatStateOf(0f) }
@@ -208,7 +216,8 @@ fun PlaylistScreen(id: Long) {
                     val pickCover = rememberCoverPicker(container, id)
                     Box {
                         CoverArt(playlist.coverUrl, playlist.name, Dims.artLarge, fallbackUrl = first?.let { container.api.coverUrl(it) })
-                        IconButton(
+                        // someone else's playlist (read-only): no cover change
+                        if (!readOnly) IconButton(
                             onClick = pickCover,
                             modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp).size(36.dp).background(MousaSurface.copy(alpha = 0.8f), CircleShape),
                         ) {
@@ -218,7 +227,11 @@ fun PlaylistScreen(id: Long) {
                     // ---- end discover playlists / covers ----
                     Column(Modifier.weight(1f).padding(start = 14.dp)) {
                         Text(
-                            if (playlist.source == "spotify") "Imported from Spotify" else "Playlist",
+                            when {
+                                readOnly -> "Playlist by ${playlist.owner?.name ?: "someone"}" // ---- friends & sharing ----
+                                playlist.source == "spotify" -> "Imported from Spotify"
+                                else -> "Playlist"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MousaTextDim,
                         )
@@ -302,6 +315,22 @@ fun PlaylistScreen(id: Long) {
                             modifier = Modifier.padding(start = 4.dp),
                         )
                     }
+                    // ---- friends & sharing ----
+                    if (readOnly) {
+                        OutlinedButton(onClick = { friendActions.follow(id, !playlist.following) }) {
+                            Text(if (playlist.following) "Unfollow" else "Follow", color = MousaText)
+                        }
+                        OutlinedButton(onClick = { friendActions.copy(id) }) { Text("Save a copy", color = MousaText) }
+                    } else {
+                        OutlinedButton(onClick = { sharing = true }) {
+                            Icon(Icons.Filled.Person, contentDescription = null, tint = MousaText)
+                            Text(
+                                when (playlist.visibility) { "network" -> "Shared: Everyone"; "friends" -> "Shared: Friends"; else -> "Share" },
+                                color = MousaText,
+                                modifier = Modifier.padding(start = 4.dp),
+                            )
+                        }
+                    }
                     IconButton(onClick = { Menus.playlist(playlist) }) {
                         Icon(Icons.Filled.MoreVert, contentDescription = "More options for ${playlist.name}", tint = MousaText)
                     }
@@ -347,7 +376,7 @@ fun PlaylistScreen(id: Long) {
                                     onClick = { pick(TrackSort(by, if (on) !sort!!.desc else by.defaultDesc)) },
                                 )
                             }
-                            if (sort != null) {
+                            if (sort != null && !readOnly) {
                                 DropdownMenuItem(
                                     text = { Text("Keep this order") },
                                     onClick = {
@@ -470,11 +499,11 @@ fun PlaylistScreen(id: Long) {
                     onClick = {
                         if (track.missing) Toasts.show(MISSING_MESSAGE) else playFrom(track.id, false)
                     },
-                    onLongClick = { Menus.track(track, TrackMenuContext(playlistId = id, source = "playlist")) },
+                    onLongClick = { Menus.track(track, TrackMenuContext(playlistId = if (readOnly) null else id, source = "playlist")) },
                     // removing is in the song's menu ("Remove from this playlist"), not a button on every row
                     trailing = {
                         IconButton(onClick = {
-                            Menus.track(track, TrackMenuContext(playlistId = id, source = "playlist"))
+                            Menus.track(track, TrackMenuContext(playlistId = if (readOnly) null else id, source = "playlist"))
                         }) {
                             Icon(Icons.Filled.MoreVert, contentDescription = "More options", tint = MousaTextDim)
                         }
@@ -488,6 +517,8 @@ fun PlaylistScreen(id: Long) {
             }
         }
     }
+
+    if (sharing) ShareDialog(playlist, onDismiss = { sharing = false }) // ---- friends & sharing ----
 
     if (confirmRemove) {
         val here = data.tracks.filter { it.id in stored }

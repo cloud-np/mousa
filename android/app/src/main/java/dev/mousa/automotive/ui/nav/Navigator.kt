@@ -54,7 +54,7 @@ class Navigator {
         /** The phone tab a route belongs to (LIBRARY_VIEWS in mobile.ts go under Your Library). */
         fun tabOf(route: Route): Route = when (route) {
             Route.Home, Route.Discover, Route.Search -> route
-            is Route.Playlist, Route.Library, Route.Playlists, Route.Import, Route.Downloads, Route.Theme -> Route.Playlists
+            is Route.Playlist, Route.Library, Route.Playlists, Route.Import, Route.Downloads, Route.Theme, Route.Friends -> Route.Playlists
             Route.Queue, Route.NowPlaying, Route.Account, Route.SignIn -> Route.Home
         }
     }

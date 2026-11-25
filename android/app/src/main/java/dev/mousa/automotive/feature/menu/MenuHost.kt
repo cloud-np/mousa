@@ -57,6 +57,11 @@ import dev.mousa.automotive.feature.playlists.resetPlaylistCover
 import dev.mousa.automotive.ui.CoverArt
 import dev.mousa.automotive.ui.isUploadedCover
 import dev.mousa.automotive.data.Playlist
+import dev.mousa.automotive.feature.friends.FriendsActions
+import dev.mousa.automotive.feature.friends.ShareDialog
+import dev.mousa.automotive.feature.friends.editable
+import dev.mousa.automotive.feature.friends.editablePlaylists
+import dev.mousa.automotive.feature.friends.visibilityHint
 import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.feature.search.Preview
 import dev.mousa.automotive.data.Track
@@ -266,6 +271,9 @@ private fun PlaylistMenuSheet(playlist: Playlist, actions: MenuActions) {
     var tracks by remember(playlist.id) { mutableStateOf<List<Track>?>(null) }
     LaunchedEffect(playlist.id) { tracks = actions.playlistTracks(playlist.id) }
     var rename by remember { mutableStateOf(false) }
+    var share by remember { mutableStateOf(false) } // ---- friends & sharing ----
+    val appContainer = LocalContainer.current
+    val friendActions = remember(appContainer) { FriendsActions(appContainer) }
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmRemoveDownloads by remember { mutableStateOf(false) }
     // ---- discover playlists / covers ----
@@ -296,19 +304,32 @@ private fun PlaylistMenuSheet(playlist: Playlist, actions: MenuActions) {
                 })
             }
         }
-        add(Entry("Rename", Icons.Filled.Edit, separatorBefore = playlist.trackCount > 0) { rename = true })
-        // ---- discover playlists / covers ----
-        add(Entry("Change cover", Icons.Filled.AddPhotoAlternate) { pickCover() })
-        if (isUploadedCover(playlist.coverUrl)) {
-            add(Entry("Reset cover", Icons.Filled.Refresh) { Menus.dismiss(); resetPlaylistCover(container, playlist.id) })
+        // ---- friends & sharing ---- someone else's playlist: follow or leave it, keep a copy; nothing edits it
+        if (!playlist.editable) {
+            add(
+                if (playlist.following) Entry("Unfollow", Icons.Filled.Close, separatorBefore = playlist.trackCount > 0) {
+                    Menus.dismiss(); friendActions.follow(playlist.id, false)
+                } else Entry("Follow", Icons.Filled.Add, separatorBefore = playlist.trackCount > 0) {
+                    Menus.dismiss(); friendActions.follow(playlist.id, true)
+                },
+            )
+            add(Entry("Save a copy", Icons.Filled.Download) { Menus.dismiss(); friendActions.copy(playlist.id) })
+        } else {
+            add(Entry("Share…" + (visibilityHint(playlist.visibility)?.let { " ($it)" } ?: ""), Icons.Filled.Person, separatorBefore = playlist.trackCount > 0) { share = true })
+            add(Entry("Rename", Icons.Filled.Edit) { rename = true })
+            // ---- discover playlists / covers ----
+            add(Entry("Change cover", Icons.Filled.AddPhotoAlternate) { pickCover() })
+            if (isUploadedCover(playlist.coverUrl)) {
+                add(Entry("Reset cover", Icons.Filled.Refresh) { Menus.dismiss(); resetPlaylistCover(container, playlist.id) })
+            }
+            add(Entry("Delete playlist", Icons.Filled.Delete, danger = true) { confirmDelete = true })
         }
-        // ---- end discover playlists / covers ----
-        add(Entry("Delete playlist", Icons.Filled.Delete, danger = true) { confirmDelete = true })
     }
     val songs = "${playlist.trackCount} song${if (playlist.trackCount == 1) "" else "s"}"
-    SheetFrame(title = playlist.name, sub = "Playlist · $songs", art = playlist.coverUrl, artTitle = playlist.name) {
+    SheetFrame(title = playlist.name, sub = "${playlist.owner?.let { "By ${it.name}" } ?: "Playlist"} · $songs", art = playlist.coverUrl, artTitle = playlist.name) {
         EntryList(entries)
     }
+    if (share) ShareDialog(playlist, onDismiss = { share = false; Menus.dismiss() }) // ---- friends & sharing ----
     if (rename) {
         var name by remember { mutableStateOf(playlist.name) }
         AlertDialog(
@@ -364,7 +385,8 @@ private fun PickPlaylistSheet(request: MenuRequest.PickPlaylist, actions: MenuAc
     val video = request.video
     val count = request.trackIds.size
     val heading = "Add ${if (count > 1) "$count tracks" else if (video != null) "song" else "track"} to…"
-    val shown = playlists.filter { it.name.contains(filter.trim(), ignoreCase = true) }
+    // ---- friends & sharing ---- never offer a followed / shared (read-only) playlist
+    val shown = playlists.editablePlaylists().filter { it.name.contains(filter.trim(), ignoreCase = true) }
 
     ModalBottomSheet(
         onDismissRequest = { Menus.dismiss() },

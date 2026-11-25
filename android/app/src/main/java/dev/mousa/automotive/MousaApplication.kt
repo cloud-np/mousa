@@ -9,6 +9,7 @@ import dev.mousa.automotive.offline.Offline
 import dev.mousa.automotive.playback.PlayerSync
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.state.DownloadsWatcher
+import dev.mousa.automotive.state.FriendsData
 import dev.mousa.automotive.state.LibraryEvents
 import dev.mousa.automotive.ui.nav.Navigator
 import dev.mousa.automotive.ui.nav.Route
@@ -47,6 +48,7 @@ class AppContainer(context: Context) {
         if (_signedIn.value) {
             navigator.tab(Route.Home)
             appScope.launch { AppData.refreshPlaylists(this@AppContainer) }
+            appScope.launch { FriendsData.refresh(this@AppContainer) } // ---- friends & sharing ----
         }
     }
 
@@ -55,6 +57,7 @@ class AppContainer(context: Context) {
         settings.token = ""
         playerSync.restart()
         _signedIn.value = false
+        FriendsData.clear() // ---- friends & sharing ----
         navigator.tab(Route.Home)
     }
 
@@ -75,6 +78,7 @@ class MousaApplication : Application() {
         Offline.init(container)
         startThemeSync(container)
         container.appScope.launch { AppData.refreshPlaylists(container) }
+        container.appScope.launch { FriendsData.refresh(container) } // ---- friends & sharing ----
         DownloadsWatcher.start(this, container)
     }
 }

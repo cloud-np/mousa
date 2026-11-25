@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Group
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.Person
@@ -22,6 +23,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.shape.CircleShape
+import dev.mousa.automotive.state.FriendsData
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,13 +62,16 @@ fun NavRail(current: Route, onSelect: (Route) -> Unit) {
             Icons.AutoMirrored.Filled.QueueMusic,
             current == Route.Playlists || current is Route.Playlist,
         ) { onSelect(Route.Playlists) }
+        // ---- friends & sharing ---- (the badge counts requests waiting for an answer)
+        val friends by FriendsData.overview.collectAsState()
+        NavItem("Friends", Icons.Filled.Group, current == Route.Friends, badge = friends?.incoming?.size ?: 0) { onSelect(Route.Friends) }
         NavItem("Queue", Icons.AutoMirrored.Filled.QueueMusic, current == Route.Queue) { onSelect(Route.Queue) }
         NavItem("Account", Icons.Filled.Person, current == Route.Account) { onSelect(Route.Account) }
     }
 }
 
 @Composable
-private fun NavItem(label: String, icon: ImageVector, selected: Boolean, onClick: () -> Unit) {
+private fun NavItem(label: String, icon: ImageVector, selected: Boolean, badge: Int = 0, onClick: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -86,5 +95,14 @@ private fun NavItem(label: String, icon: ImageVector, selected: Boolean, onClick
             color = if (selected) MousaText else MousaTextDim,
             modifier = Modifier.padding(start = 14.dp),
         )
+        if (badge > 0) {
+            Spacer(Modifier.weight(1f))
+            Text(
+                "$badge",
+                style = MaterialTheme.typography.labelSmall,
+                color = MousaOnAccent,
+                modifier = Modifier.clip(CircleShape).background(MousaAccent).padding(horizontal = 8.dp, vertical = 2.dp),
+            )
+        }
     }
 }

@@ -5,6 +5,7 @@ import dev.mousa.automotive.feature.account.AccountScreen
 import dev.mousa.automotive.feature.account.SignInScreen
 import dev.mousa.automotive.feature.discover.DiscoverScreen
 import dev.mousa.automotive.feature.downloads.DownloadsScreen
+import dev.mousa.automotive.feature.friends.FriendsScreen
 import dev.mousa.automotive.feature.home.HomeScreen
 import dev.mousa.automotive.feature.imports.ImportScreen
 import dev.mousa.automotive.feature.library.LibraryScreen
@@ -28,6 +29,7 @@ fun RouteHost(route: Route) {
         Route.Import -> ImportScreen()
         Route.Downloads -> DownloadsScreen()
         Route.Theme -> ThemeScreen()
+        Route.Friends -> FriendsScreen() // ---- friends & sharing ----
         Route.Queue -> QueueScreen()
         Route.NowPlaying -> NowPlayingScreen()
         Route.Account -> AccountScreen()
