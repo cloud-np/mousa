@@ -96,6 +96,7 @@ import { installPreview, togglePreview } from "./preview.ts";
 import { registerServiceWorker } from "./pwa.ts";
 import { installMobile, onTrackSwipe } from "./mobile.ts";
 import { installMenus } from "./menu.ts";
+import { chooseCover, resetCover } from "./covers.ts";
 import { installQueueDrag } from "./queue-drag.ts";
 import { applyStoredTheme, flushTheme, forgetTheme, loadTheme } from "./theme.ts";
 import { handleThemeAction, handleThemeChange, handleThemeInput } from "./theme-view.ts";
@@ -1440,6 +1441,16 @@ document.addEventListener("click", (event) => {
         await api.renamePlaylist(current.id, name);
         await refreshPlaylistData();
       });
+      break;
+
+    // ---- playlist covers (covers.ts): the file picker opens inside the tap
+    case "change-playlist-cover":
+      event.stopPropagation();
+      if (id !== undefined) chooseCover(id);
+      break;
+
+    case "reset-playlist-cover":
+      stopAnd(() => resetCover(id as number));
       break;
 
     case "delete-playlist":

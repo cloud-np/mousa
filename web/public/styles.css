@@ -4957,3 +4957,107 @@ html[data-backdrop] .drawer {
     height: 36px;
   }
 }
+
+/* ---- discover playlists / covers (discover-playlists-view.ts, cover-gen.ts) ---- */
+
+/* a cover drawn from a title: gradient from a hash of it, the title written on top */
+.gen-cover {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 9%;
+  overflow: hidden;
+  container-type: inline-size;
+  background: linear-gradient(var(--gc-angle, 135deg), var(--gc-from, #444), var(--gc-to, #222));
+  color: #fff;
+  text-align: center;
+}
+.gen-cover span {
+  display: -webkit-box;
+  overflow: hidden;
+  max-width: 100%;
+  font-size: clamp(0px, 11cqw, 30px);
+  font-weight: 800;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+  text-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+}
+.dsc-art .gen-cover,
+.dsc-hero-art .gen-cover {
+  width: 100%;
+  height: 100%;
+}
+.art.gen-cover {
+  aspect-ratio: 1;
+}
+.art-sm.gen-cover {
+  aspect-ratio: auto;
+}
+
+/* where a popular playlist comes from, in the corner of its cover */
+.dsc-src {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 2;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  pointer-events: none;
+}
+.dsc-src.spotify {
+  color: #1ed760;
+}
+.dsc-src.youtube {
+  color: #ff6b6b;
+}
+.dsc-note {
+  margin: 10px 0 0;
+}
+
+/* "Change cover" on the open playlist's picture: always there on touch, on hover with a mouse */
+.cover-edit-wrap {
+  position: relative;
+  flex: none;
+}
+.cover-edit {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  cursor: pointer;
+}
+.cover-edit svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+@media (hover: hover) {
+  .cover-edit {
+    opacity: 0;
+    transition: opacity 0.12s;
+  }
+  .cover-edit-wrap:hover .cover-edit,
+  .cover-edit:focus-visible {
+    opacity: 1;
+  }
+}
+.art-sm.gen-cover span,
+.art-md.gen-cover span {
+  display: none;
+}

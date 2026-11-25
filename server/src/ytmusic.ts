@@ -124,6 +124,15 @@ export async function innertubeCall(
   payload: Record<string, unknown>,
   timeoutMs = 12_000,
 ): Promise<{ data: unknown; error: string | null }> {
+  return innertubeRequest(endpoint, payload, timeoutMs);
+}
+
+/** The same with `search` too (a filtered search: Discover's popular playlists, discover-playlists.ts). */
+export async function innertubeRequest(
+  endpoint: "browse" | "next" | "search",
+  payload: Record<string, unknown>,
+  timeoutMs = 12_000,
+): Promise<{ data: unknown; error: string | null }> {
   const cfg = await loadConfig();
   if (!cfg) return { data: null, error: `YouTube Music is unreachable (${configError ?? "no client config"})` };
   try {

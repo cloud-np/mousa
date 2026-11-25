@@ -448,7 +448,7 @@ interface EmbedEntity {
 }
 
 /** Largest cover the embed offers: playlists use coverArt, albums and tracks visualIdentity. */
-function embedCover(entity: EmbedEntity): string | null {
+export function embedCover(entity: EmbedEntity): string | null {
   const fromCoverArt = entity.coverArt?.sources?.[0]?.url;
   if (fromCoverArt) return fromCoverArt;
   const images = [...(entity.visualIdentity?.image ?? [])].sort((a, b) => (b.maxWidth ?? 0) - (a.maxWidth ?? 0));

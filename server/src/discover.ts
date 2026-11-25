@@ -288,7 +288,7 @@ export function libraryShelves(userId: string, now = Date.now()): Shelf[] {
 // InnerTube JSON is untyped: read with optional chaining and type checks at the leaves
 type J = any;
 
-function runsText(node: J): string {
+export function runsText(node: J): string {
   if (!node) return "";
   if (typeof node.simpleText === "string") return node.simpleText;
   if (!Array.isArray(node.runs)) return "";
@@ -305,7 +305,7 @@ function pageTypeOf(endpoint: J): string | null {
 }
 
 /** The largest thumbnail, at a size fit for a card. */
-function bestThumb(node: J): string | null {
+export function bestThumb(node: J): string | null {
   const list =
     node?.musicThumbnailRenderer?.thumbnail?.thumbnails ??
     node?.thumbnail?.musicThumbnailRenderer?.thumbnail?.thumbnails ??
@@ -385,7 +385,7 @@ function twoRowItem(node: J): YtItem | null {
   };
 }
 
-function listItem(node: J): YtItem | null {
+export function listItem(node: J): YtItem | null {
   const columns: J[] = Array.isArray(node?.flexColumns) ? node.flexColumns : [];
   const column = (i: number) => columns[i]?.musicResponsiveListItemFlexColumnRenderer?.text;
   const title = runsText(column(0)).trim();
@@ -580,7 +580,7 @@ const failedAt = new Map<string, number>();
  * The cached value when fresh; else load it. A load that fails (throws, or answers null)
  * falls back to a stale entry, and only then to null. Concurrent callers share one load.
  */
-async function cached<T>(key: string, ttlMs: number, load: () => Promise<T | null>): Promise<T | null> {
+export async function cached<T>(key: string, ttlMs: number, load: () => Promise<T | null>): Promise<T | null> {
   const hit = cache.get(key) as CacheEntry<T> | undefined;
   const now = Date.now();
   if (hit && now - hit.at < ttlMs) return hit.value;

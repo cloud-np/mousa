@@ -11,6 +11,8 @@ import { coverUrl, type Track } from "./api.ts";
 import type { DiscoverDetail, DiscoverShelf, MoodChip, PlaylistCard, ArtistCard, YtItem } from "./discover.ts";
 import type { AppState } from "./store.ts";
 import { esc, fmtDuration, icon } from "./ui.ts";
+import { popularCard, popularRoot, renderPopularDetail } from "./discover-playlists-view.ts";
+import { coverArt } from "./covers.ts";
 
 const CHEVRON_LEFT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>';
 const CHEVRON_RIGHT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/></svg>';
@@ -18,7 +20,7 @@ const CHEVRON_RIGHT = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 
 /** Cards a shelf shows before "Show all" is worth offering. */
 const ROW_LIMIT = 20;
 
-function attrs(data: Record<string, string | number | null | undefined>): string {
+export function attrs(data: Record<string, string | number | null | undefined>): string {
   return Object.entries(data)
     .filter(([, v]) => v !== null && v !== undefined)
     .map(([k, v]) => `data-${k}="${esc(v)}"`)
@@ -41,7 +43,7 @@ function downloadBlocked(state: AppState): string {
   return `Downloading is unavailable: ${health.ytdlpError || "yt-dlp is not installed on the server"}`;
 }
 
-interface CardSpec {
+export interface CardSpec {
   /** the main action, on a button stretched over the whole card */
   hit: { action: string; data: Record<string, string | number | null | undefined>; label: string };
   art: string;
@@ -56,7 +58,7 @@ interface CardSpec {
   cls?: string;
 }
 
-function card(spec: CardSpec): string {
+export function card(spec: CardSpec): string {
   const play = spec.play
     ? `<button class="dsc-play" data-action="${spec.play.action}" ${attrs(spec.play.data)} title="${esc(spec.play.label)}" aria-label="${esc(spec.play.label)}">${icon("play")}</button>`
     : "";
@@ -95,10 +97,14 @@ function artistCard(artist: ArtistCard): string {
 
 function playlistCard({ playlist, covers }: PlaylistCard): string {
   const urls = covers.map((c) => coverUrl(c as Track)).filter((u): u is string => !!u);
-  const art =
-    urls.length >= 4
+  // its own cover (uploaded, or the source's), then a mosaic of its songs' art, then a generated cover
+  const art = playlist.coverUrl
+    ? coverArt(playlist.coverUrl, playlist.name, "dsc-img")
+    : urls.length >= 4
       ? `<div class="dsc-mosaic">${urls.slice(0, 4).map((u) => img(u, playlist.name)).join("")}</div>`
-      : img(playlist.coverUrl ?? urls[0] ?? null, playlist.name);
+      : urls[0]
+        ? img(urls[0], playlist.name)
+        : coverArt(null, playlist.name, "dsc-img");
   return card({
     hit: { action: "open-playlist", data: { id: playlist.id }, label: `Open ${playlist.name}` },
     art,
@@ -180,6 +186,8 @@ function shelfCards(shelf: DiscoverShelf, state: AppState, limit = ROW_LIMIT): s
       return shelf.items.slice(0, limit).map((item) => ytCard(item, state)).join("");
     case "moods":
       return shelf.moods.map(moodTile).join("");
+    case "popular":
+      return shelf.cards.slice(0, limit).map(popularCard).join("");
   }
 }
 
@@ -195,6 +203,8 @@ function shelfSize(shelf: DiscoverShelf): number {
       return shelf.items.length;
     case "moods":
       return shelf.moods.length;
+    case "popular":
+      return shelf.cards.length;
   }
 }
 
@@ -239,12 +249,14 @@ function renderRoot(state: AppState): string {
     { id: "all", label: "All" },
     { id: "library", label: "Your library" },
     { id: "youtube", label: "YouTube Music" },
+    { id: "popular", label: "Popular playlists" },
   ];
-  const showLibrary = d.filter !== "youtube";
-  const showYoutube = d.filter !== "library";
+  const showLibrary = d.filter === "all" || d.filter === "library";
+  const showYoutube = d.filter === "all" || d.filter === "youtube";
   // offline, YouTube items could be neither downloaded nor opened: they wait for the server
   const youtube = showYoutube && state.reachable ? (d.youtube ?? []) : [];
-  const shelves = [...(showLibrary ? (d.library ?? []) : []), ...youtube].sort((a, b) => a.order - b.order);
+  const popular = popularRoot(state);
+  const shelves = [...(showLibrary ? (d.library ?? []) : []), ...youtube, ...popular.shelves].sort((a, b) => a.order - b.order);
 
   const notes: string[] = [];
   if (showYoutube && !state.reachable) {
@@ -255,7 +267,7 @@ function renderRoot(state: AppState): string {
 
   const loadingLibrary = showLibrary && d.library === null;
   const loadingYoutube = showYoutube && state.reachable && d.youtubeLoading && (d.youtube === null || d.youtube.length === 0);
-  const empty = shelves.length === 0 && !loadingLibrary && !loadingYoutube;
+  const empty = shelves.length === 0 && !loadingLibrary && !loadingYoutube && !popular.loading;
 
   return `
     <header class="view-head dsc-head">
@@ -282,6 +294,7 @@ function renderRoot(state: AppState): string {
     ${loadingLibrary ? skeletonShelf() : ""}
     ${shelves.map((shelf) => shelfSection(shelf, state)).join("")}
     ${loadingYoutube ? skeletonShelf() + skeletonShelf() : ""}
+    ${popular.loading ? skeletonShelf() + skeletonShelf() : ""}
 
     ${
       empty
@@ -297,7 +310,7 @@ function renderRoot(state: AppState): string {
     }`;
 }
 
-function backButton(): string {
+export function backButton(): string {
   return `<button class="icon-btn dsc-back" data-action="dsc-back" title="Back" aria-label="Back">${icon("back")}</button>`;
 }
 
@@ -402,6 +415,7 @@ export function renderDiscover(state: AppState): string {
   if (!top) return renderRoot(state);
   if (top.kind === "list") return renderList(top, state);
   if (top.kind === "mood") return renderMood(top, state);
+  if (top.kind === "popular") return renderPopularDetail(top, state);
   return renderShelfPage(top.shelf, state);
 }
 
@@ -409,6 +423,7 @@ export function renderDiscover(state: AppState): string {
 export function discoverViewKey(state: AppState): string {
   const top = state.discover.stack.at(-1);
   if (!top) return "discover";
-  const id = top.kind === "list" ? top.playlistId : top.kind === "mood" ? top.params : top.shelf.id;
+  const id =
+    top.kind === "list" ? top.playlistId : top.kind === "mood" ? top.params : top.kind === "popular" ? `${top.card.source}:${top.card.id}` : top.shelf.id;
   return `discover:${state.discover.stack.length}:${top.kind}:${id}`;
 }

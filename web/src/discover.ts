@@ -16,6 +16,8 @@ import { api, isNetworkError, type Track } from "./api.ts";
 import { isReachable, onReachabilityChange } from "./connectivity.ts";
 import type { Playlist } from "../../server/src/types.ts";
 import { getState, refreshDownloads, refreshPlaylists, setState, subscribe, toast } from "./store.ts";
+import { handlePopularAction, loadPopular, popularItems, type PopularCard, type PopularTrack } from "./discover-playlists.ts";
+import { stopPreview } from "./preview.ts";
 
 // ---------------------------------------------------------------- wire types (server/src/discover.ts)
 
@@ -59,13 +61,15 @@ export type ShelfContent =
   | { layout: "artists"; artists: ArtistCard[] }
   | { layout: "playlists"; playlists: PlaylistCard[] }
   | { layout: "youtube"; items: YtItem[] }
-  | { layout: "moods"; moods: MoodChip[] };
+  | { layout: "moods"; moods: MoodChip[] }
+  // ---- discover playlists (discover-playlists.ts): popular Spotify / YouTube playlists
+  | { layout: "popular"; cards: PopularCard[] };
 
 export type DiscoverShelf = {
   id: string;
   title: string;
   subtitle: string | null;
-  source: "library" | "youtube";
+  source: "library" | "youtube" | "popular";
   order: number;
   playlistId?: string | null;
   seedVideoId?: string | null;
@@ -86,9 +90,11 @@ export type DiscoverDetail =
       items: YtItem[] | null;
       error: string | null;
     }
-  | { kind: "mood"; title: string; params: string; color: string | null; shelves: DiscoverShelf[] | null; error: string | null };
+  | { kind: "mood"; title: string; params: string; color: string | null; shelves: DiscoverShelf[] | null; error: string | null }
+  // a popular Spotify / YouTube playlist being previewed (tracks null while they load)
+  | { kind: "popular"; card: PopularCard; tracks: PopularTrack[] | null; truncated: boolean; error: string | null };
 
-export type DiscoverFilter = "all" | "library" | "youtube";
+export type DiscoverFilter = "all" | "library" | "youtube" | "popular";
 
 export interface DiscoverState {
   /** null until the first load */
@@ -98,6 +104,9 @@ export interface DiscoverState {
   youtube: DiscoverShelf[] | null;
   youtubeError: string | null;
   youtubeLoading: boolean;
+  /** popular Spotify / YouTube playlists (discover-playlists.ts): null until loaded; their own request */
+  popular: DiscoverShelf[] | null;
+  popularLoading: boolean;
   filter: DiscoverFilter;
   stack: DiscoverDetail[];
 }
@@ -108,6 +117,8 @@ export const EMPTY_DISCOVER: DiscoverState = {
   youtube: null,
   youtubeError: null,
   youtubeLoading: false,
+  popular: null,
+  popularLoading: false,
   filter: "all",
   stack: [],
 };
@@ -129,7 +140,7 @@ let deps: DiscoverDeps | null = null;
 
 // ---------------------------------------------------------------- state helpers
 
-function current(): DiscoverState {
+export function current(): DiscoverState {
   return getState().discover;
 }
 
@@ -137,7 +148,7 @@ function current(): DiscoverState {
  * Write the Discover state. The view is rebuilt from scratch on a change, which would throw
  * every shelf back to its first card — so each row's horizontal scroll is put back after.
  */
-function patch(change: Partial<DiscoverState>): void {
+export function patch(change: Partial<DiscoverState>): void {
   const rows = new Map<string, number>();
   if (typeof document !== "undefined") {
     document.querySelectorAll<HTMLElement>("#view .dsc-row[data-shelf]").forEach((row) => {
@@ -155,7 +166,7 @@ function patch(change: Partial<DiscoverState>): void {
 }
 
 /** Replace the top page of the stack (a list or mood page that finished loading). */
-function patchTop(match: (detail: DiscoverDetail) => boolean, change: Partial<DiscoverDetail>): void {
+export function patchTop(match: (detail: DiscoverDetail) => boolean, change: Partial<DiscoverDetail>): void {
   const stack = current().stack.map((detail) => (match(detail) ? ({ ...detail, ...change } as DiscoverDetail) : detail));
   patch({ stack });
 }
@@ -163,7 +174,7 @@ function patchTop(match: (detail: DiscoverDetail) => boolean, change: Partial<Di
 /** Every shelf the page holds, detail pages included. */
 function allShelves(): DiscoverShelf[] {
   const state = current();
-  const out = [...(state.library ?? []), ...(state.youtube ?? [])];
+  const out = [...(state.library ?? []), ...(state.youtube ?? []), ...(state.popular ?? [])];
   for (const detail of state.stack) {
     if (detail.kind === "shelf") out.push(detail.shelf);
     if (detail.kind === "mood") out.push(...(detail.shelves ?? []));
@@ -181,6 +192,7 @@ function allItems(): YtItem[] {
   const out: YtItem[] = [];
   for (const shelf of allShelves()) if (shelf.layout === "youtube") out.push(...shelf.items);
   for (const detail of current().stack) if (detail.kind === "list") out.push(...(detail.items ?? []));
+  out.push(...popularItems());
   return out;
 }
 
@@ -245,6 +257,7 @@ let loadedAt = 0;
 let loading: Promise<void> | null = null;
 /** Bumped by an account switch, so a slow answer for the account being left is dropped. */
 let generation = 0;
+export const discoverGeneration = (): number => generation;
 const STALE_AFTER_MS = 3 * 60_000;
 
 async function loadLibrary(gen: number): Promise<void> {
@@ -284,7 +297,7 @@ export function loadDiscover(force = false): Promise<void> {
   if (loading) return loading;
   if (!force && current().library !== null && Date.now() - loadedAt < STALE_AFTER_MS) return Promise.resolve();
   const gen = generation;
-  loading = Promise.all([loadLibrary(gen), loadYoutube(gen)]).then(() => {
+  loading = Promise.all([loadLibrary(gen), loadYoutube(gen), loadPopular(gen)]).then(() => {
     loadedAt = Date.now();
     loading = null;
   });
@@ -329,6 +342,7 @@ function markDownloaded(done: Map<string, number>): void {
   const stack = state.stack.map((detail): DiscoverDetail => {
     if (detail.kind === "shelf") return { ...detail, shelf: markShelf(detail.shelf) };
     if (detail.kind === "mood") return { ...detail, shelves: detail.shelves?.map(markShelf) ?? null };
+    if (detail.kind === "popular") return { ...detail, tracks: detail.tracks ? (mark(detail.tracks) as PopularTrack[]) : null };
     return { ...detail, items: detail.items ? mark(detail.items) : null };
   });
   if (touched) patch({ youtube, stack });
@@ -463,6 +477,8 @@ function scrollRow(target: HTMLElement): void {
 /** Handle a `dsc-*` click. main.ts routes every one of them here. */
 export async function handleDiscoverAction(action: string, target: HTMLElement): Promise<void> {
   const data = target.dataset;
+  // ---- discover playlists: the popular Spotify / YouTube playlists (discover-playlists.ts)
+  if (action.startsWith("dsc-pl-")) return handlePopularAction(action, target);
   switch (action) {
     case "dsc-refresh":
       await loadDiscover(true);
@@ -474,6 +490,8 @@ export async function handleDiscoverAction(action: string, target: HTMLElement):
       scrollRow(target);
       break;
     case "dsc-back":
+      // a popular playlist's preview ends with its page
+      if (current().stack.at(-1)?.kind === "popular") stopPreview();
       patch({ stack: current().stack.slice(0, -1) });
       break;
     case "dsc-show-all": {

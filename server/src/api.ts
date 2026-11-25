@@ -75,6 +75,8 @@ import {
 import { searchYtMusic, suggest } from "./ytmusic.ts";
 import { isTrackSortKey, TRACK_SORT_KEYS } from "./track-sort.ts";
 import { libraryShelves, moodPage, youtubeList, youtubeShelves } from "./discover.ts";
+import { isPlaylistId, playlistDetail, popularPlaylistShelves, resolveYoutubePlaylist, type PlaylistSource } from "./discover-playlists.ts";
+import { MAX_COVER_BYTES, playlistCoverFile, removePlaylistCover, resetPlaylistCover, setPlaylistCover } from "./playlist-covers.ts";
 import {
   hasSpotifyCredentials,
   libraryArtist,
@@ -524,6 +526,24 @@ on("GET", "/api/discover/mood", async ({ url, userId }) => {
   return json(page);
 });
 
+// ---- discover playlists (server/src/discover-playlists.ts) ----
+
+/**
+ * Popular Spotify and YouTube Music playlists, as shelves of cards. Its own request (Discover
+ * loads it after the rest), cached for hours; a source that fails just has no shelves.
+ */
+on("GET", "/api/discover/playlists", async () => json({ shelves: await popularPlaylistShelves() }));
+
+/** One of them for a preview: its tracks, marked with what this account already has. */
+on("GET", "/api/discover/playlists/:source/:id", async ({ params, userId }) => {
+  const source = params.source as PlaylistSource;
+  if (source !== "spotify" && source !== "youtube") fail(400, "invalid_field", "source must be spotify or youtube");
+  if (!isPlaylistId(source, params.id ?? "")) fail(400, "invalid_field", `id is not a ${source} playlist id`);
+  const detail = await playlistDetail(source, params.id ?? "", userId);
+  if (!detail) fail(502, "playlist_unavailable", `that ${source === "spotify" ? "Spotify" : "YouTube"} playlist could not be read`);
+  return json(detail);
+});
+
 // ---------------------------------------------------------------- downloads
 
 /** A YouTube video id: 11 characters of base64url. Anything else would only fail in yt-dlp. */
@@ -646,8 +666,31 @@ on("PATCH", "/api/playlists/:id", async ({ req, params, userId }) => {
 
 on("DELETE", "/api/playlists/:id", ({ params, userId }) => {
   if (!deletePlaylist(userId, Number(params.id))) fail(404, "not_found", "playlist not found");
+  removePlaylistCover(Number(params.id));
   return json({ deleted: true });
 });
+
+// ---- playlist covers (server/src/playlist-covers.ts) ----
+
+/** The image itself is the body (the client scales it down and re-encodes it first). Answers the playlist. */
+on("POST", "/api/playlists/:id/cover", async ({ req, params, userId }) => {
+  if (Number(req.headers.get("content-length") ?? 0) > MAX_COVER_BYTES) {
+    fail(413, "too_large", `a cover can be at most ${MAX_COVER_BYTES / 1024 / 1024} MB`);
+  }
+  return json(await setPlaylistCover(userId, Number(params.id), new Uint8Array(await req.arrayBuffer())));
+});
+
+/** The custom cover's bytes. A new upload changes `?v=` in cover_url, so a URL's bytes never change. */
+on("GET", "/api/playlists/:id/cover", async ({ params, userId }) => {
+  const file = await playlistCoverFile(userId, Number(params.id));
+  if (!file) fail(404, "not_found", "this playlist has no custom cover");
+  return new Response(Bun.file(file.path), {
+    headers: { "Content-Type": file.mime, "Cache-Control": "private, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" },
+  });
+});
+
+/** Back to the source's picture (an imported playlist) or none. Answers the playlist. */
+on("DELETE", "/api/playlists/:id/cover", ({ params, userId }) => json(resetPlaylistCover(userId, Number(params.id))));
 
 on("POST", "/api/playlists/:id/tracks", async ({ req, params, userId }) => {
   const body = await readJson(req);
@@ -1029,8 +1072,18 @@ on("POST", "/api/import/jobs", async ({ req, userId }) => {
     }
     // still only partly readable: the running job as before, or a fresh import of a done one
     if (active) return json({ job: active });
+  } else if (typeof body.youtubePlaylistId === "string" && body.youtubePlaylistId.trim()) {
+    // ---- discover playlists: a YouTube Music playlist from Discover (server/src/discover-playlists.ts)
+    const id = body.youtubePlaylistId.trim();
+    source = "pasted";
+    sourceKey = `youtube:${id}`;
+    const active = findActiveImportJob(userId, sourceKey);
+    if (active) return json({ job: active });
+    const found = await resolveYoutubePlaylist(id);
+    if (!found) fail(502, "playlist_unavailable", "that YouTube playlist could not be read");
+    resolved = found;
   } else {
-    fail(400, "invalid_body", "provide { url }, { text } or { likedSongs: true }");
+    fail(400, "invalid_body", "provide { url }, { text }, { youtubePlaylistId } or { likedSongs: true }");
   }
 
   if (resolved.tracks.length === 0) fail(400, "empty_playlist", "that playlist has no tracks we could read");

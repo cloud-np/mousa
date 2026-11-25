@@ -86,7 +86,8 @@ export function togglePreview(videoId: string): void {
   // the player, if it makes sound here, pauses as it would for the pause button
   if (playerElement && !playerElement.paused) pausePlayer();
   current = videoId;
-  audio.src = previewUrl(videoId);
+  // Discover's Spotify rows preview Spotify's own 30-second clip: the "id" is then its URL
+  audio.src = /^https:\/\//.test(videoId) ? videoId : previewUrl(videoId);
   show("loading");
   void audio.play().catch((err: Error) => {
     if (err.name === "AbortError") return; // stopped (or another one started) before it began

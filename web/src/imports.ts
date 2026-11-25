@@ -263,19 +263,25 @@ function nameFromFile(file: ImportFile | null): string {
     .trim();
 }
 
-type StartSource = { kind: "url" } | { kind: "text" } | { kind: "liked" } | { kind: "playlist"; url: string; key: string };
+type StartSource =
+  | { kind: "url" }
+  | { kind: "text" }
+  | { kind: "liked" }
+  | { kind: "playlist"; url: string; key: string }
+  | { kind: "youtube-playlist"; id: string; key: string };
 
-export async function startImport(source: StartSource): Promise<void> {
+/** Start an import; the job's id, or null when nothing started (a missing field, an error already toasted). */
+export async function startImport(source: StartSource): Promise<number | null> {
   const state = getState();
-  if (state.importBusy) return;
-  let payload: { url?: string; text?: string; name?: string; likedSongs?: true };
+  if (state.importBusy) return null;
+  let payload: { url?: string; text?: string; name?: string; likedSongs?: true; youtubePlaylistId?: string };
   let busy: string;
   switch (source.kind) {
     case "url": {
       const url = state.importUrl.trim();
       if (!url) {
         toast("Paste a Spotify playlist, album or track link first", "error");
-        return;
+        return null;
       }
       payload = { url };
       busy = "url";
@@ -285,7 +291,7 @@ export async function startImport(source: StartSource): Promise<void> {
       const text = state.importFile?.text ?? state.importText;
       if (!text.trim()) {
         toast("Paste the CSV, or choose the exported file, first", "error");
-        return;
+        return null;
       }
       const name = state.importName.trim() || nameFromFile(state.importFile);
       payload = { text, ...(name ? { name } : {}) };
@@ -300,11 +306,15 @@ export async function startImport(source: StartSource): Promise<void> {
       payload = { url: source.url };
       busy = source.key;
       break;
+    case "youtube-playlist":
+      payload = { youtubePlaylistId: source.id };
+      busy = source.key;
+      break;
   }
 
   setState({ importBusy: busy });
   const result = await attempt("Import", null, () => api.createImportJob(payload)).finally(() => setState({ importBusy: null }));
-  if (!result) return;
+  if (!result) return null;
   const { job, existing, upgraded, added } = result;
   upsertJob(job);
   setState({ importFocus: job.id });
@@ -325,6 +335,7 @@ export async function startImport(source: StartSource): Promise<void> {
   // the job's playlist exists now (created, or reused from an earlier import of the link)
   void refreshPlaylistData().catch(() => undefined);
   void pollJobs();
+  return job.id;
 }
 
 /** Read a chosen file as text (an Exportify CSV of a long playlist is a few MB). */

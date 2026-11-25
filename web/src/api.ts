@@ -407,6 +407,14 @@ export const api = {
   renamePlaylist: (id: number, name: string) =>
     request<Playlist>(`/api/playlists/${id}`, { method: "PATCH", body: JSON.stringify({ name }) }),
   deletePlaylist: (id: number) => request<{ deleted: boolean }>(`/api/playlists/${id}`, { method: "DELETE" }),
+  // ---- playlist covers (covers.ts): the picture itself is the body; both answer the playlist
+  uploadPlaylistCover: (id: number, image: Blob) =>
+    request<Playlist>(`/api/playlists/${id}/cover`, { method: "POST", body: image, headers: { "Content-Type": image.type || "image/jpeg" } }, 60_000),
+  resetPlaylistCover: (id: number) => request<Playlist>(`/api/playlists/${id}/cover`, { method: "DELETE" }),
+  // ---- discover playlists (discover-playlists.ts): popular Spotify / YouTube playlists, own request
+  discoverPlaylists: <T>() => request<{ shelves: T[] }>("/api/discover/playlists", {}, 60_000),
+  discoverPlaylist: <T>(source: string, id: string) =>
+    request<T>(`/api/discover/playlists/${encodeURIComponent(source)}/${encodeURIComponent(id)}`, {}, 45_000),
   addToPlaylist: (id: number, trackIds: number[]) =>
     request<{ added: number; skipped: number }>(`/api/playlists/${id}/tracks`, {
       method: "POST",
@@ -425,7 +433,7 @@ export const api = {
    * `upgraded`, an earlier import that had only the first 100 tracks now reads the whole list
    * (Spotify connected), `added` more of them.
    */
-  createImportJob: async (payload: { url?: string; text?: string; name?: string; likedSongs?: true }) => {
+  createImportJob: async (payload: { url?: string; text?: string; name?: string; likedSongs?: true; youtubePlaylistId?: string }) => {
     const { status, body } = await requestFull<{ job: ImportJob; upgraded?: boolean; added?: number }>(
       "/api/import/jobs",
       { method: "POST", body: JSON.stringify(payload) },

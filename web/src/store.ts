@@ -227,7 +227,7 @@ const state: AppState = {
   localMode: false,
   offlineRev: 0,
   // the same as discover.ts's EMPTY_DISCOVER (not imported: discover.ts imports this module)
-  discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, filter: "all", stack: [] },
+  discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, popular: null, popularLoading: false, filter: "all", stack: [] },
   themeRev: 0,
 };
 

@@ -246,6 +246,49 @@ MoodChip { "title": "Chill", "params": "ggMPOg1u…", "color": "#a4c5ff | null" 
   play" watches the job and plays the track once it is `done`. An album or playlist can be
   downloaded whole, optionally into a new playlist named after it (`playlistId`).
 
+### Popular playlists (Spotify and YouTube Music)
+
+Its own request, so a slow source never holds the rest of Discover up. Spotify's editorial
+playlists come from a curated id list read through the public embed page (no credentials);
+YouTube Music's from InnerTube playlist searches. Cached for hours (6 h at least), the last
+good copy served when a refresh fails; a source that fails only thins the shelves.
+
+| Method | Path | Body / query | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/discover/playlists` | – | `{"shelves":[{"id":"spotify-charts","title":"Popular on Spotify","subtitle":"string \| null","cards":[PlaylistCard]}]}` — **always `200`**, `[]` when nothing is reachable. A playlist appears on one shelf only |
+| GET | `/api/discover/playlists/{source}/{id}` | `source` = `spotify` \| `youtube`; `id`: a 22-character Spotify id / a YouTube playlist id (`RDCLAK…`, `PL…`) | `{"playlist":PlaylistCard,"tracks":[PreviewTrack],"truncated":false}` — `400 invalid_field` for a bad `source` / `id`, `502 playlist_unavailable` when it cannot be read |
+| POST | `/api/import/jobs` | Spotify: `{"url": card.url}`. YouTube: `{"youtubePlaylistId": card.id}` | the usual import job (`201` / `200` as above); a YouTube one is `source: "pasted"`, `via: "pasted"`, and its playlist takes the source's name, cover and `sourceUrl`; `502 playlist_unavailable` when YouTube cannot be reached |
+
+```jsonc
+PlaylistCard {
+  "source": "spotify | youtube", "id": "…", "title": "…",
+  "description": "…",                   // Spotify: a one-line blurb; YouTube: "YouTube Music • 50 songs" / "Author • 224M views"
+  "coverUrl": "https://… | null",       // null: draw a generated cover (below)
+  "trackCount": 50,                     // null when unknown (Spotify's embed stops at 100)
+  "url": "https://open.spotify.com/playlist/… | https://music.youtube.com/playlist?list=…"
+}
+PreviewTrack {                          // a YtItem plus the clip
+  "type": "song", "title": "…", "subtitle": "…", "artist": "…", "thumbnailUrl": "…|null",
+  "videoId": "string | null",           // YouTube tracks: preview with GET /api/youtube/{videoId}/audio, download with POST /api/downloads
+  "previewUrl": "https://p.scdn.co/mp3-preview/… | null",   // Spotify tracks: a 30-second MP3, played straight from Spotify
+  "durationMs": 224877, "downloaded": false, "trackId": "int | null"
+}
+```
+
+`downloaded` / `trackId` are worked out per account on every request (YouTube: by `videoId`;
+Spotify: the same title, and the first credited artist found in the library track's artist).
+`truncated` is true when Spotify's embed gave as many tracks as it ever does (100) and there
+may be more.
+
+### Generated covers
+
+A playlist or card with no picture is drawn by the client: a two-colour gradient from a hash of
+the title (FNV-1a of the lower-cased, whitespace-collapsed title: hue `h % 360`, second hue
+`+ 50 + (h>>>9) % 70`, saturation `55 + (h>>>17) % 20` %, lightness 42 % → 26 %, angle
+`120 + (h>>>5) % 60`°) with the title written on it — see `web/src/cover-gen.ts`, which a
+native client can port as is. A playlist shows, in order: `coverUrl`, a mosaic of its first
+tracks' art, the generated cover.
+
 ## Playlists
 
 | Method | Path | Body | Returns |
@@ -258,6 +301,9 @@ MoodChip { "title": "Chill", "params": "ggMPOg1u…", "color": "#a4c5ff | null" 
 | POST | `/api/playlists/{id}/tracks` | `{"trackIds":[1,2,3],"position":null}` (append when null) | `{"added":3,"skipped":0}` |
 | DELETE | `/api/playlists/{id}/tracks/{trackId}` | – | `{"deleted":true}` |
 | PUT | `/api/playlists/{id}/order` | `{"trackIds":[3,1,2]}` full replacement order | `{"ok":true}` |
+| POST | `/api/playlists/{id}/cover` | the image itself (`Content-Type: image/jpeg\|png\|webp`; at most 5 MB; the web client scales it to a ≤640 px square first) | `Playlist` — `coverUrl` becomes `/api/playlists/{id}/cover?v=<version>`. `415 unsupported_image` unless the bytes are a JPEG, PNG or WebP image, `413 too_large`, `404` for a playlist that is not the caller's |
+| GET | `/api/playlists/{id}/cover` | – | the uploaded picture (immutable cache; `?token=` works for `<img>`). `404` when none |
+| DELETE | `/api/playlists/{id}/cover` | – | `Playlist` — back to the picture the playlist had before the upload (an imported playlist's Spotify / YouTube cover) or `null`; a no-op without an upload |
 
 `position` is an index into the playlist as it is ordered at that moment: `0` inserts
 before the first track, anything past the end appends, negative counts as `0`. Tracks

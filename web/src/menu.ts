@@ -19,6 +19,8 @@ import { getState, subscribe } from "./store.ts";
 import { filterWords, textMatches } from "./text-filter.ts";
 import { defaultDesc, sortDirectionLabel, sortLabel, TRACK_SORT_KEYS } from "../../server/src/track-sort.ts";
 import { esc, icon } from "./ui.ts";
+import { coverArt } from "./covers.ts";
+import { isUploadedCover } from "./cover-gen.ts";
 import { SEPARATOR, trackMenuEntries, type MenuEntry, type MenuItem, type TrackPlace } from "./track-menu.ts";
 
 interface Menu {
@@ -81,10 +83,14 @@ function playlistMenu(playlist: Playlist): Menu {
   }
   entries.push(
     { label: "Rename", icon: "edit", action: "rename-playlist", data: { id } },
+    { label: "Change cover", icon: "addImage", action: "change-playlist-cover", data: { id } },
+    ...(isUploadedCover(playlist.coverUrl)
+      ? [{ label: "Reset cover", icon: "refresh", action: "reset-playlist-cover", data: { id } }]
+      : []),
     { label: "Delete playlist", icon: "trash", action: "delete-playlist", data: { id }, danger: true },
   );
   const songs = `${playlist.trackCount} song${playlist.trackCount === 1 ? "" : "s"}`;
-  return { head: { art: cover(null, playlist.name), title: playlist.name, sub: `Playlist · ${songs}` }, entries };
+  return { head: { art: coverArt(playlist.coverUrl, playlist.name, "art art-sm"), title: playlist.name, sub: `Playlist · ${songs}` }, entries };
 }
 
 /**

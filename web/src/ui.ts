@@ -21,6 +21,8 @@ import { markOfflineRows, markPlayerCached, playlistDownloadButton, renderNetBar
 import { discoverViewKey, renderDiscover } from "./discover-view.ts";
 import { filterWords, trackMatches } from "./text-filter.ts";
 import { renderThemeView } from "./theme-view.ts";
+import { coverArt } from "./covers.ts";
+import { generatedCoverHtml } from "./cover-gen.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -572,7 +574,7 @@ function renderPlaylists(state: AppState): string {
                .map(
                  (p) => `
                <button class="card" data-action="open-playlist" data-id="${p.id}">
-                 <div class="art art-fallback">${esc(p.name.slice(0, 1).toUpperCase())}</div>
+                 ${coverArt(p.coverUrl, p.name, "art")}
                  <div class="card-title">${esc(p.name)}</div>
                  <div class="card-sub small muted">${p.trackCount} track${p.trackCount === 1 ? "" : "s"}${
                    p.totalDurationMs ? ` · ${fmtDuration(p.totalDurationMs)}` : ""
@@ -617,11 +619,17 @@ function renderPlaylist(state: AppState): string {
   return `
     <header class="view-head playlist-head">
       <div class="playlist-hero">
-        ${
-          tracks[0]
-            ? art(tracks[0], "art art-lg")
-            : `<div class="art art-lg art-fallback">${esc(playlist.name.slice(0, 1).toUpperCase())}</div>`
-        }
+        <div class="cover-edit-wrap">
+          ${
+            // its own picture (uploaded, or the source's), then the first song's art, then a generated one
+            playlist.coverUrl
+              ? coverArt(playlist.coverUrl, playlist.name, "art art-lg")
+              : tracks[0]
+                ? art(tracks[0], "art art-lg")
+                : generatedCoverHtml(playlist.name, "art art-lg")
+          }
+          <button class="cover-edit" data-action="change-playlist-cover" data-id="${playlist.id}" title="Change cover" aria-label="Change cover">${icon("addImage")}</button>
+        </div>
         <div>
           <p class="small muted upper">${playlist.source === "spotify" ? "Imported from Spotify" : "Playlist"}</p>
           <h1 contenteditable="false">${esc(playlist.name)}</h1>
@@ -797,7 +805,7 @@ let lastViewKey: string | null = null;
  */
 const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   home: ["home", "recent", "health"],
-  discover: ["discover", "health", "reachable"],
+  discover: ["discover", "health", "reachable", "preview", "importBusy"],
   // the server-only views turn into a "needs the server" page while it is out of reach
   search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "preview", "health", "reachable"],
   library: ["library", "libraryTotal", "librarySort"],
