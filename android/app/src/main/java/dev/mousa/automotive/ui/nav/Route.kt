@@ -17,6 +17,7 @@ sealed interface Route {
     data object Import : Route
     data object Downloads : Route
     data object Theme : Route
+    data object Friends : Route // ---- friends & sharing ----
     data class Playlist(val id: Long) : Route
 
     data object Queue : Route { override val overlay get() = true }

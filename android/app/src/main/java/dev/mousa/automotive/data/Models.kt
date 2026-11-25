@@ -68,6 +68,15 @@ data class Playlist(
     val totalDurationMs: Long = 0,
     val createdAt: Long = 0,
     val updatedAt: Long = 0,
+    // ---- friends & sharing ----
+    /** Who may see it: "private" (default), "friends" or "network" (everyone on this server). */
+    val visibility: String = "private",
+    /** Someone else's playlist (followed, or opened from a friend): it cannot be edited. */
+    val readOnly: Boolean = false,
+    /** The owner, on a playlist that is not mine. */
+    val owner: PersonRef? = null,
+    /** Whether I follow it (shared playlist views). */
+    val following: Boolean = false,
 )
 
 @Serializable

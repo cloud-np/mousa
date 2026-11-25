@@ -840,4 +840,46 @@ class MousaApi(private val settings: SettingsStore) {
             "unauthorized" to "this server needs its access token",
         )
     }
+
+    // ---- friends & sharing ----
+
+    /** `GET /api/people?q=`: the other accounts (never emails), filtered by name or exact email. */
+    suspend fun people(query: String = ""): PeopleResponse =
+        decode(execute("GET", "/api/people" + if (query.isBlank()) "" else "?q=${encode(query)}"))
+
+    /** `GET /api/friends`: my friends and the requests in both directions. */
+    suspend fun friends(): FriendsOverview = decode(execute("GET", "/api/friends"))
+
+    /** `POST /api/friends/requests` by account id; 409 `already_requested` / `already_friends`. */
+    suspend fun requestFriend(userId: String): FriendRequestResult =
+        mutate("POST", "/api/friends/requests", obj { put("userId", userId) })
+
+    /** `POST /api/friends/requests/{id}/accept`. */
+    suspend fun acceptFriend(requestId: Long) {
+        execute("POST", "/api/friends/requests/$requestId/accept")
+    }
+
+    /** `POST /api/friends/requests/{id}/decline`: declines, or cancels a request I sent. */
+    suspend fun declineFriend(requestId: Long) {
+        execute("POST", "/api/friends/requests/$requestId/decline")
+    }
+
+    /** `DELETE /api/friends/{userId}`. */
+    suspend fun unfriend(userId: String) {
+        execute("DELETE", "/api/friends/${encode(userId)}")
+    }
+
+    /** `PATCH /api/playlists/{id}/visibility` (owner only): "private", "friends" or "network". */
+    suspend fun setVisibility(id: Long, visibility: String): Playlist =
+        mutate("PATCH", "/api/playlists/$id/visibility", obj { put("visibility", visibility) })
+
+    /** `GET /api/shared/playlists`: playlists others share with me, newest first. */
+    suspend fun sharedPlaylists(): PlaylistsResponse = decode(execute("GET", "/api/shared/playlists"))
+
+    /** `POST` / `DELETE /api/shared/playlists/{id}/follow`: keep a shared playlist in my list (read-only). */
+    suspend fun followPlaylist(id: Long, follow: Boolean): FollowResponse =
+        mutate(if (follow) "POST" else "DELETE", "/api/shared/playlists/$id/follow")
+
+    /** `POST /api/shared/playlists/{id}/copy`: a new playlist of mine with the same songs. */
+    suspend fun copyPlaylist(id: Long): Playlist = mutate("POST", "/api/shared/playlists/$id/copy")
 }
