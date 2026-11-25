@@ -2,7 +2,9 @@ package dev.mousa.automotive.playback
 
 import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.MousaApi
+import dev.mousa.automotive.data.PlayerEvent
 import dev.mousa.automotive.data.PlayerState
+import dev.mousa.automotive.state.FriendsData
 import dev.mousa.automotive.offline.Offline
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,7 +47,15 @@ class PlayerSync(private val api: MousaApi, private val scope: CoroutineScope) {
                 // the server can't be reached: open on the last state it gave (the phone then drives itself)
                 if (_state.value == null) PlayerHolder.loadSnapshot()?.let { snapshot -> publish(snapshot) }
             }
-            api.playerEvents().collect { publish(it) }
+            api.events().collect { event ->
+                when (event) {
+                    is PlayerEvent.State -> publish(event.state)
+                    // a friend request came in or was answered; `hello` opens every stream, so a
+                    // reconnect catches up on whatever changed while it was down
+                    PlayerEvent.Friends, is PlayerEvent.Hello -> FriendsData.changed()
+                    else -> Unit
+                }
+            }
         }
     }
 

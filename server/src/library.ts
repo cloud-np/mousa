@@ -1062,6 +1062,12 @@ export function listTracks(options: ListTracksOptions = {}): { tracks: ExportTra
     where.push(inLibraryOf("tracks"));
     params.push(options.userId);
   }
+  // With an account, play counts (and the "plays" sort) are that account's own: the column on
+  // `tracks` counts everyone's plays on this server, which is nobody's business but theirs.
+  const playsJoin = options.userId !== undefined ? "LEFT JOIN user_track_plays utp ON utp.track_id = tracks.id AND utp.user_id = ?" : "";
+  const joinParams: string[] = options.userId !== undefined ? [options.userId] : [];
+  const playsColumn = options.userId !== undefined ? "COALESCE(utp.play_count, 0)" : "play_count";
+  const lastPlayedColumn = options.userId !== undefined ? "utp.last_played_at" : "last_played_at";
   if (options.q?.trim()) {
     where.push("(title LIKE ? OR artist LIKE ? OR album LIKE ? OR album_artist LIKE ?)");
     const like = `%${options.q.trim()}%`;
@@ -1076,7 +1082,7 @@ export function listTracks(options: ListTracksOptions = {}): { tracks: ExportTra
     artist: `artist COLLATE NOCASE ${dir}, album COLLATE NOCASE, ${IN_ALBUM_ORDER}`,
     // albums by name (same-named albums kept apart by album artist), tracks in disc/track order
     album: `album IS NULL, album COLLATE NOCASE ${dir}, COALESCE(album_artist, artist) COLLATE NOCASE, ${IN_ALBUM_ORDER}`,
-    plays: `play_count ${dir}, id`,
+    plays: `${playsColumn} ${dir}, tracks.id`,
     duration: `duration_ms ${dir}, id`,
   };
   const limit = wholeNumber(options.limit, 500, 1, 2000);
@@ -1084,8 +1090,11 @@ export function listTracks(options: ListTracksOptions = {}): { tracks: ExportTra
 
   const total = (db.query(`SELECT COUNT(*) AS n FROM tracks ${clause}`).get(...params) as { n: number }).n;
   const rows = db
-    .query(`SELECT * FROM tracks ${clause} ORDER BY ${orderBy[sort]} LIMIT ? OFFSET ?`)
-    .all(...params, limit, offset) as TrackRow[];
+    .query(
+      `SELECT tracks.*, ${playsColumn} AS play_count, ${lastPlayedColumn} AS last_played_at
+         FROM tracks ${playsJoin} ${clause} ORDER BY ${orderBy[sort]} LIMIT ? OFFSET ?`,
+    )
+    .all(...joinParams, ...params, limit, offset) as TrackRow[];
   return { tracks: rows.map(toTrack), total };
 }
 
@@ -1158,8 +1167,19 @@ export function recordPlay(userId: string, id: number): void {
        play_count = play_count + 1,
        last_played_at = excluded.last_played_at`,
   ).run(userId, id, now);
-  // keep history bounded
-  db.query("DELETE FROM play_history WHERE id NOT IN (SELECT id FROM play_history ORDER BY played_at DESC LIMIT 5000)").run();
+  // Keep each account's history bounded — its own, so one heavy listener never trims anyone
+  // else's away (the Rewind page reads years of it). Checked now and then, not on every play.
+  if (Math.random() < 0.01) trimHistory(userId);
+}
+
+/** Plays kept per account: years of heavy listening. */
+export const HISTORY_PER_ACCOUNT = 200_000;
+
+export function trimHistory(userId: string, keep = HISTORY_PER_ACCOUNT): void {
+  const cutoff = db
+    .query("SELECT played_at FROM play_history WHERE user_id = ? ORDER BY played_at DESC LIMIT 1 OFFSET ?")
+    .get(userId, keep) as { played_at: number } | null;
+  if (cutoff) db.query("DELETE FROM play_history WHERE user_id = ? AND played_at <= ?").run(userId, cutoff.played_at);
 }
 
 /**
@@ -1206,7 +1226,7 @@ export function recentlyPlayed(userId: string, limit = 20): ExportTrack[] {
   const bounded = wholeNumber(limit, 20, 1, 100);
   const rows = db
     .query(
-      `SELECT t.* FROM user_track_plays p
+      `SELECT t.*, p.play_count AS play_count, p.last_played_at AS last_played_at FROM user_track_plays p
          JOIN tracks t ON t.id = p.track_id
         WHERE p.user_id = ? AND p.play_count > 0 AND t.missing = 0 AND ${inLibraryOf("t")}
         ORDER BY COALESCE(p.last_played_at, 0) DESC, p.track_id DESC
@@ -1217,3 +1237,23 @@ export function recentlyPlayed(userId: string, limit = 20): ExportTrack[] {
 }
 
 export { sanitizeFilename };
+
+/**
+ * The songs this account itself added (downloaded, imported, put in a playlist), newest first.
+ * Unlike the library, never the shared ones — the music folder scan, or songs nobody claimed —
+ * so Home's "Recently added" only ever shows what this account did.
+ */
+export function recentlyAddedBy(userId: string, limit = 20): ExportTrack[] {
+  const bounded = wholeNumber(limit, 20, 1, 100);
+  const rows = db
+    .query(
+      `SELECT t.*, COALESCE(p.play_count, 0) AS play_count, p.last_played_at AS last_played_at
+         FROM library_tracks lt JOIN tracks t ON t.id = lt.track_id
+         LEFT JOIN user_track_plays p ON p.track_id = t.id AND p.user_id = lt.user_id
+        WHERE lt.user_id = ? AND t.missing = 0
+        ORDER BY lt.added_at DESC, t.id DESC
+        LIMIT ?`,
+    )
+    .all(userId, bounded) as TrackRow[];
+  return rows.map(toTrack);
+}

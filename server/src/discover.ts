@@ -17,7 +17,8 @@
  */
 import { DISCOVER_CACHE_TTL_MS } from "./config.ts";
 import { db, toTrack, type ExportTrack, type TrackRow } from "./db.ts";
-import { inLibraryOf, recentlyPlayed } from "./library.ts";
+import { byTaste, genreLabel, genresIn, tasteOf, tasteScore, type Taste } from "./genres.ts";
+import { inLibraryOf, recentlyAddedBy, recentlyPlayed } from "./library.ts";
 import { listPlaylists } from "./playlists.ts";
 import { friendsPlaylistCards } from "./social.ts";
 import type { Playlist } from "./types.ts";
@@ -117,13 +118,15 @@ function topArtists(userId: string): { artists: ArtistCard[]; fromPlays: boolean
     )
     .all(userId, userId) as { name: string; plays: number }[];
   const fromPlays = played.length >= 2;
+  // before any plays: the artists of the songs this account added itself — not the shared
+  // folder's or anyone else's, which would put other people's music on a new account's page
   const rows = fromPlays
     ? played
     : (db
         .query(
-          `SELECT artist AS name, 0 AS plays FROM tracks t
-            WHERE artist <> '' AND missing = 0 AND ${inLibraryOf("t")}
-            GROUP BY artist COLLATE NOCASE ORDER BY COUNT(*) DESC, artist COLLATE NOCASE LIMIT 12`,
+          `SELECT t.artist AS name, 0 AS plays FROM library_tracks lt JOIN tracks t ON t.id = lt.track_id
+            WHERE lt.user_id = ? AND t.artist <> '' AND t.missing = 0
+            GROUP BY t.artist COLLATE NOCASE ORDER BY COUNT(*) DESC, t.artist COLLATE NOCASE LIMIT 12`,
         )
         .all(userId) as { name: string; plays: number }[]);
   const count = db.query(`SELECT COUNT(*) AS n FROM tracks t WHERE artist = ? COLLATE NOCASE AND missing = 0 AND ${inLibraryOf("t")}`);
@@ -234,6 +237,20 @@ export function libraryShelves(userId: string, now = Date.now()): Shelf[] {
       order: 30,
       layout: "artists",
       artists,
+    });
+  }
+
+  // only what this account added itself: never songs from the shared folder or anyone else
+  const added = recentlyAddedBy(userId, SHELF_SIZE);
+  if (added.length >= 3) {
+    shelves.push({
+      id: "recently-added",
+      title: "Recently added",
+      subtitle: "New in your library",
+      source: "library",
+      order: 35,
+      layout: "tracks",
+      tracks: added,
     });
   }
 
@@ -720,6 +737,74 @@ async function radioShelves(userId: string): Promise<Shelf[]> {
   return shelves.filter((s): s is Shelf => s !== null);
 }
 
+/** YouTube Music's "Moods & genres" tiles, grouped as it groups them. */
+function moodGroups(): Promise<{ title: string; moods: MoodChip[] }[] | null> {
+  return cached("browse:moods", DISCOVER_CACHE_TTL_MS, async () => {
+    const data = await browse("FEmusic_moods_and_genres");
+    const parsed = data ? parseMoods(data) : [];
+    return parsed.length > 0 ? parsed : null;
+  });
+}
+
+/** Genres played less than this share of the time get no shelf of their own. */
+const GENRE_SHELF_MIN_SHARE = 0.12;
+const GENRE_SHELVES = 3;
+
+/**
+ * "Metal for you": for the account's top genres, the playlists on YouTube Music's own page for
+ * that genre (its "Moods & genres" tile of the same name). Nothing until the account's genres
+ * are known (genres.ts looks them up in the background).
+ */
+async function genreShelves(taste: Taste, userId: string): Promise<Shelf[]> {
+  const top = taste.genres.filter((g) => g.share >= GENRE_SHELF_MIN_SHARE).slice(0, GENRE_SHELVES);
+  if (top.length === 0) return [];
+  const tiles = (await moodGroups())?.flatMap((g) => g.moods) ?? [];
+  const shelves = await Promise.all(
+    top.map(async (genre, index): Promise<Shelf | null> => {
+      // the tile named after the genre ("Metal", "Hip-Hop", "Dance & Electronic" …)
+      const tile = tiles.find((m) => genresIn(m.title)[0] === genre.id) ?? tiles.find((m) => genresIn(m.title).includes(genre.id));
+      if (!tile) return null;
+      const page = await moodPage(tile.params, userId);
+      const items = (page?.shelves ?? []).flatMap((s) => (s.layout === "youtube" ? s.items : []));
+      const seen = new Set<string>();
+      const unique = items.filter((i) => {
+        const key = i.playlistId ?? i.videoId ?? i.title;
+        if (seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      });
+      if (unique.length < 3) return null;
+      return {
+        id: `genre-${genre.id}`,
+        title: `${genre.label} for you`,
+        subtitle: `Because you listen to a lot of ${genreLabel(genre.id).toLowerCase()}`,
+        source: "youtube",
+        order: 22 + index * 2,
+        layout: "youtube",
+        items: unique.slice(0, SHELF_SIZE),
+      };
+    }),
+  );
+  return shelves.filter((s): s is Shelf => s !== null);
+}
+
+/**
+ * The shared shelves (home feed, new releases, charts) are the same for everyone: once the
+ * account's taste is known they go after what is picked for it — and a shelf that names a
+ * genre it never plays (pop charts, for a metal listener) goes last.
+ */
+export function orderForTaste(shelves: Shelf[], taste: Taste): Shelf[] {
+  if (!taste.confident) return shelves;
+  return shelves.map((shelf) => {
+    if (shelf.source !== "youtube" || shelf.id.startsWith("radio-") || shelf.id.startsWith("genre-")) return shelf;
+    const items = shelf.layout === "youtube" ? shelf.items.slice(0, 8).map((i) => i.title).join(" · ") : "";
+    const score = tasteScore(`${shelf.title} ${items}`, taste);
+    const order = score > 0 ? shelf.order + 20 : score < 0 ? shelf.order + 200 : shelf.order + 60;
+    const reordered = shelf.layout === "youtube" ? { ...shelf, items: byTaste(shelf.items, (i) => `${i.title} ${i.subtitle}`, taste) } : shelf;
+    return { ...reordered, order };
+  });
+}
+
 /** The shared (not per-account) YouTube Music shelves: home feed, new releases, charts, moods. */
 async function feedShelves(): Promise<Shelf[]> {
   const [home, releases, charts, moods] = await Promise.all([
@@ -735,11 +820,7 @@ async function feedShelves(): Promise<Shelf[]> {
       const data = await browse("FEmusic_charts");
       return data ? parseBrowseShelves(data) : null;
     }),
-    cached("browse:moods", DISCOVER_CACHE_TTL_MS, async () => {
-      const data = await browse("FEmusic_moods_and_genres");
-      const parsed = data ? parseMoods(data) : [];
-      return parsed.length > 0 ? parsed : null;
-    }),
+    moodGroups(),
   ]);
 
   const shelves: Shelf[] = [];
@@ -751,9 +832,10 @@ async function feedShelves(): Promise<Shelf[]> {
     shelves.push({ id, title, subtitle, source: "youtube", order, layout: "youtube", items: items.slice(0, 24) });
   };
 
-  // the home feed: the first few shelves (quick picks, mixes, new releases…)
+  // the home feed: the first few shelves (quick picks, mixes, new releases…) — YouTube Music's
+  // feed for nobody in particular, the same for every account
   (home ?? []).filter((s) => s.title).slice(0, 5).forEach((s, i) => {
-    add(`yt-home-${i}`, s.title, "From YouTube Music", 25 + i * 10, s.items);
+    add(`yt-home-${i}`, s.title, "Popular on YouTube Music", 25 + i * 10, s.items);
   });
   // new releases: albums & singles (the grid on top is a few YouTube mixes)
   const albums = (releases ?? []).find((s) => s.items.some((i) => i.type === "album")) ?? null;
@@ -778,9 +860,14 @@ async function feedShelves(): Promise<Shelf[]> {
 /** Every YouTube Music shelf for this account, already marked with what is downloaded. */
 export async function youtubeShelves(userId: string): Promise<{ shelves: Shelf[]; error: string | null }> {
   lastError = null;
-  const [radio, feed] = await Promise.all([
+  const taste = tasteOf(userId);
+  const [radio, genres, feed] = await Promise.all([
     radioShelves(userId).catch((err: Error) => {
       log("discover", "radio failed:", err.message);
+      return [] as Shelf[];
+    }),
+    genreShelves(taste, userId).catch((err: Error) => {
+      log("discover", "genre shelves failed:", err.message);
       return [] as Shelf[];
     }),
     feedShelves().catch((err: Error) => {
@@ -788,7 +875,7 @@ export async function youtubeShelves(userId: string): Promise<{ shelves: Shelf[]
       return [] as Shelf[];
     }),
   ]);
-  const shelves = [...radio, ...feed].map((shelf) =>
+  const shelves = orderForTaste([...radio, ...genres, ...feed], taste).map((shelf) =>
     shelf.layout === "youtube" ? { ...shelf, items: annotateItems(shelf.items, userId) } : shelf,
   );
   return { shelves, error: shelves.length === 0 ? (lastError ?? "YouTube Music returned nothing") : null };

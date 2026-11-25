@@ -22,6 +22,8 @@ process.env.MOUSA_REQUIRE_LOGIN ??= "0";
 // often than that from the one address. Off unless a test wants it: cloudauth.test.ts runs a
 // child process with the limiter on to cover it.
 process.env.MOUSA_AUTH_RATE_LIMIT ??= "0";
+// the tests never ask MusicBrainz for artists' genres: they seed artist_genres themselves
+process.env.MOUSA_GENRE_LOOKUP ??= "0";
 // test files make their own scratch dirs inside MOUSA_DATA_DIR, so it has to exist up front
 mkdirSync(process.env.MOUSA_DATA_DIR, { recursive: true });
 mkdirSync(process.env.MOUSA_MUSIC_DIR, { recursive: true });

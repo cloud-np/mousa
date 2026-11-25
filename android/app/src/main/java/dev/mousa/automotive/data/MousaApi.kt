@@ -852,6 +852,7 @@ class MousaApi(private val settings: SettingsStore) {
             "devices" -> PlayerEvent.Devices(json.decodeFromString(ListSerializer(Device.serializer()), payload))
             "clock" -> PlayerEvent.Clock(json.decodeFromString<ClockFrame>(payload))
             "hello" -> PlayerEvent.Hello(json.decodeFromString<HelloFrame>(payload).build)
+            "friends" -> PlayerEvent.Friends
             else -> null
         }
     }.getOrNull()

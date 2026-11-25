@@ -106,6 +106,17 @@ CREATE TABLE IF NOT EXISTS play_history (
   played_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS play_history_idx ON play_history(played_at DESC);
+-- one account's plays over a period (the Rewind page, the per-account trim in recordPlay)
+CREATE INDEX IF NOT EXISTS play_history_user_idx ON play_history(user_id, played_at);
+
+-- An artist's genres (genres.ts): MusicBrainz's tags folded into broad genres, as
+-- {"metal":0.7,"rock":0.3}; '{}' when nothing is known. Keyed by the lower-cased name.
+CREATE TABLE IF NOT EXISTS artist_genres (
+  artist_key  TEXT PRIMARY KEY,
+  genres_json TEXT NOT NULL,
+  source      TEXT NOT NULL DEFAULT 'musicbrainz',
+  fetched_at  INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS player_state (
   id            INTEGER PRIMARY KEY CHECK (id = 1),

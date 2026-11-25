@@ -6,7 +6,7 @@
  * rebuild the page someone is typing into.
  */
 import type { DeviceInfo, DownloadJob, Playlist, SearchResult } from "../../server/src/types.ts";
-import type { ImportJob, ImportJobTrack, ImportTrackFilter, PlayerState, SpotifyPlaylistSummary, SpotifyStatus, Track } from "./api.ts";
+import type { ImportJob, ImportJobTrack, ImportTrackFilter, PlayerState, Rewind as RewindData, RewindRange, SpotifyPlaylistSummary, SpotifyStatus, Taste, Track } from "./api.ts";
 import { api, isNetworkError, NetworkError } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb } from "./local-db.ts";
@@ -22,7 +22,7 @@ export interface ImportFile {
   text: string;
 }
 
-export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme" | "friends";
+export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme" | "friends" | "rewind";
 export type LibrarySort = "added" | "title" | "artist" | "plays" | "album";
 
 export interface AppState {
@@ -38,6 +38,10 @@ export interface AppState {
   home: { tracks: Track[]; total: number; artists: { name: string; trackCount: number }[] };
   /** What this account played most recently, newest first. */
   recent: Track[];
+  /** The genres this account listens to (GET /api/taste); null until known. Orders Home. */
+  taste: Taste | null;
+  /** The Rewind page (rewind.ts): the period shown and its numbers, per period as loaded. */
+  rewind: { range: RewindRange; data: Partial<Record<RewindRange, RewindData>>; loading: boolean; error: string | null };
   playlists: Playlist[];
   /** `addedAt[i]`: when `tracks[i]` went into the playlist (absent from an older server or an offline copy) */
   currentPlaylist: { playlist: Playlist; tracks: Track[]; addedAt?: number[] } | null;
@@ -193,6 +197,8 @@ const state: AppState = {
   libraryFilter: "",
   home: { tracks: [], total: 0, artists: [] },
   recent: [],
+  taste: null,
+  rewind: { range: "4w", data: {}, loading: false, error: null },
   playlists: [],
   currentPlaylist: null,
   playlistSorts: loadPlaylistSorts(),
@@ -231,7 +237,7 @@ const state: AppState = {
   localMode: false,
   offlineRev: 0,
   // the same as discover.ts's EMPTY_DISCOVER (not imported: discover.ts imports this module)
-  discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, popular: null, popularLoading: false, filter: "all", stack: [] },
+  discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, popular: null, popularLoading: false, filter: "all", stack: [], origin: null },
   themeRev: 0,
   // the same as friends.ts's EMPTY_FRIENDS (not imported: friends.ts imports this module)
   friends: { loaded: false, overview: null, shared: [] },
@@ -552,6 +558,15 @@ export async function refreshRecent(): Promise<void> {
   const { tracks } = await api.recent();
   setState({ recent: tracks });
   saveSnapshot(account, "recent", tracks);
+}
+
+/** Re-read the genres this account listens to (Home's "Your sound", and how it orders). */
+export async function refreshTaste(): Promise<void> {
+  if (!isReachable()) return;
+  const taste = await api.taste();
+  // the same answer must not count as a change
+  if (JSON.stringify(taste) === JSON.stringify(state.taste)) return;
+  setState({ taste });
 }
 
 export async function refreshDownloads(): Promise<void> {

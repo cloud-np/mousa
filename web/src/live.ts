@@ -34,6 +34,8 @@ export interface LiveHandlers {
   idle?(): boolean;
   /** The web client the server hands out now (its build), said on every open. */
   hello?(build: string): void;
+  /** The account's friends or friend requests changed (a request came in, was accepted…). */
+  friends?(): void;
 }
 
 /** How often the watchdog looks, and how long a stream may stay silent (pings come every 15 s). */
@@ -193,6 +195,11 @@ function connect(): void {
     } catch {
       /* ignore malformed frame */
     }
+  });
+  stream.addEventListener("friends", () => {
+    if (source !== stream) return;
+    alive();
+    handlers.friends?.();
   });
   stream.addEventListener("ping", alive);
   stream.addEventListener("open", () => {

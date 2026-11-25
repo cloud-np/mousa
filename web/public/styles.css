@@ -3076,12 +3076,11 @@ body[data-auth="gate"] .netbar {
   body[data-view="playlists"] .view-head {
     display: none;
   }
-  /* Home: "Play all" and "Rescan" as chips, the line about the library under them */
-  body[data-view="home"] #view {
-    display: flex;
-    flex-direction: column;
+  /* Home: the greeting is the top bar's; "Play all" and "Rescan" as chips under the library line */
+  body[data-view="home"] .home-head h1 {
+    display: none;
   }
-  body[data-view="home"] .view-head {
+  body[data-view="home"] .home-head {
     flex-direction: column-reverse;
     align-items: flex-start;
     gap: 8px;
@@ -3098,86 +3097,34 @@ body[data-auth="gate"] .netbar {
     font-size: 24px;
   }
 
-  /* ---- Home: recent tiles (2 columns), shelves that scroll sideways */
-  body[data-view="home"] .home-recent {
-    order: -1;
-  }
-  /* (the recent tiles come first here, so "first section" is not Recently added) */
-  body[data-view="home"] #view section h2 {
-    margin-top: 22px;
-  }
-  body[data-view="home"] #view .home-recent h2 {
-    margin-top: 4px;
-  }
-  body[data-view="home"] .view-head {
-    order: -2;
-  }
-  .recent-grid {
+  /* ---- Home: the quick tiles go two by two */
+  .home-quick-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
   }
-  .recent-grid .card:nth-child(n + 9) {
+  .home-quick {
+    grid-template-columns: 52px minmax(0, 1fr);
+    min-height: 52px;
+  }
+  .home-quick-art {
+    width: 52px;
+    height: 52px;
+  }
+  .home-quick .small {
     display: none;
   }
-  .recent-grid .card {
-    display: grid;
-    grid-template-columns: 56px minmax(0, 1fr);
-    align-items: center;
-    gap: 10px;
-    padding: 0 8px 0 0;
-    min-height: 56px;
-    overflow: hidden;
-    border: 0;
-    border-radius: 6px;
-    background: var(--bg-menu);
+  .rw-totals {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .recent-grid .card .art {
-    width: 56px;
-    height: 56px;
-    border-radius: 0;
+  .rw-charts {
+    grid-template-columns: minmax(0, 1fr);
   }
-  .recent-grid .card-title {
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.25;
+  .rw-top-artist-name {
+    font-size: 24px;
   }
-  .recent-grid .card-sub {
-    display: none;
-  }
-  .card-grid.shelf {
-    grid-template-columns: none;
-    grid-auto-flow: column;
-    grid-auto-columns: 140px;
-    gap: 14px;
-    margin: 0 calc(-1 * max(16px, var(--safe-right))) 0 calc(-1 * max(16px, var(--safe-left)));
-    padding: 0 max(16px, var(--safe-right)) 4px max(16px, var(--safe-left));
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scroll-snap-type: x mandatory;
-    scroll-padding: 0 16px;
-    scrollbar-width: none;
-  }
-  .card-grid.shelf::-webkit-scrollbar,
-  .home-artists .chip-row::-webkit-scrollbar {
-    display: none;
-  }
-  .shelf .card {
-    padding: 0;
-    background: none;
-    border: 0;
-    scroll-snap-align: start;
-  }
-  .shelf .card-title {
-    margin-top: 8px;
-    font-size: 13.5px;
-    line-height: 1.3;
-  }
-  .home-artists .chip-row {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    margin: 0 calc(-1 * max(16px, var(--safe-right))) 0 calc(-1 * max(16px, var(--safe-left)));
-    padding: 0 max(16px, var(--safe-right)) 2px max(16px, var(--safe-left));
-    scrollbar-width: none;
+  .rw-artist-art.big {
+    width: 104px;
+    height: 104px;
   }
   .chip {
     flex: none;
@@ -3622,6 +3569,23 @@ body[data-auth="gate"] .netbar {
     height: 8px;
     border-radius: 50%;
     background: var(--accent);
+    box-shadow: 0 0 0 2px var(--bg);
+  }
+  /* waiting friend requests: a count, like the sidebar's badge */
+  .tab-badge {
+    position: absolute;
+    top: -5px;
+    left: calc(100% - 8px);
+    min-width: 16px;
+    height: 16px;
+    padding: 0 4px;
+    border-radius: 8px;
+    background: var(--accent);
+    color: var(--on-accent);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 16px;
+    text-align: center;
     box-shadow: 0 0 0 2px var(--bg);
   }
 
@@ -5163,3 +5127,382 @@ html[data-backdrop] .drawer {
 .modal-item.checked svg {
   fill: var(--accent);
 }
+
+/* ---- home ---- */
+/* The page the app opens on (web/src/home-view.ts): quick tiles of the recent plays, the Rewind
+   card, then Discover's shelves in three groups — yours, made for you, for everyone. */
+
+.home-taste {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+.home-taste .pill {
+  color: var(--text);
+}
+.home-quick-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  gap: 10px;
+  margin: 0 0 24px;
+}
+.home-quick {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  padding: 0 10px 0 0;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--bg-menu);
+  text-align: left;
+  transition: background-color 0.15s ease;
+}
+.home-quick:hover {
+  background: var(--bg-menu-hover);
+}
+.home-quick:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.home-quick.missing {
+  opacity: 0.5;
+}
+.home-quick-art {
+  width: 64px;
+  height: 64px;
+  object-fit: cover;
+  display: grid;
+  place-items: center;
+}
+.home-quick-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.home-quick-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.home-quick-text .small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.home-group-head {
+  margin: 14px 0 18px;
+  padding-top: 18px;
+  border-top: 1px solid var(--line);
+}
+.home-group-title {
+  margin: 0;
+  font-size: 22px;
+  letter-spacing: -0.01em;
+}
+.home-group-head p {
+  margin: 4px 0 0;
+}
+.home-empty {
+  margin-bottom: 24px;
+}
+
+/* ---- rewind ---- */
+/* An account's listening over a period (web/src/rewind-view.ts). One hue for every chart: the
+   accent, so a theme recolours them all; the tallest bar is the full accent, the rest softer. */
+
+.rw-teaser {
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  margin: 0 0 28px;
+  padding: 12px 14px 12px 12px;
+  border-radius: var(--radius);
+  background: linear-gradient(120deg, var(--accent-deep), var(--accent-soft));
+  border: 1px solid var(--accent-edge);
+  text-align: left;
+  transition: border-color 0.15s ease;
+}
+.rw-teaser:hover {
+  border-color: var(--accent);
+}
+.rw-teaser-art .rw-track-art,
+.rw-teaser-art svg {
+  width: 64px;
+  height: 64px;
+  border-radius: 6px;
+}
+.rw-teaser-art svg {
+  padding: 14px;
+  fill: var(--text);
+}
+.rw-teaser-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rw-teaser-text > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rw-teaser-title {
+  font-size: 17px;
+  font-weight: 700;
+}
+.rw-teaser-go svg {
+  width: 24px;
+  height: 24px;
+  fill: currentColor;
+}
+
+.rw-totals {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr);
+  gap: 16px;
+  margin: 0 0 32px;
+}
+.rw-minutes {
+  padding: 22px;
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, var(--accent-deep), var(--bg-raised));
+}
+.rw-minutes-value {
+  font-size: clamp(40px, 7vw, 64px);
+  font-weight: 800;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  margin: 6px 0;
+  font-variant-numeric: tabular-nums;
+}
+.rw-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.rw-stat {
+  padding: 16px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+}
+.rw-stat-value {
+  font-size: 28px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.rw-section {
+  margin: 0 0 34px;
+}
+.rw-section h2 {
+  margin-top: 0;
+}
+.rw-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.rw-section-head h2 {
+  margin-bottom: 12px;
+}
+.rw-top-artist {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  margin: 0 0 14px;
+}
+.rw-top-artist-name {
+  font-size: 32px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  line-height: 1.1;
+}
+.rw-artist-art {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  object-fit: cover;
+  display: grid;
+  place-items: center;
+}
+.rw-artist-art.big {
+  width: 140px;
+  height: 140px;
+  font-size: 40px;
+}
+.rw-track-art {
+  width: 44px;
+  height: 44px;
+  border-radius: 4px;
+  object-fit: cover;
+  display: grid;
+  place-items: center;
+}
+.rw-rank {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.rw-rank li {
+  display: grid;
+  grid-template-columns: 28px 44px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 0;
+}
+.rw-rank li.missing {
+  opacity: 0.5;
+}
+.rw-rank-n {
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+.rw-rank-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.rw-rank-main > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rw-rank-title {
+  font-weight: 600;
+}
+.rw-rank-count {
+  font-variant-numeric: tabular-nums;
+}
+.rw-genres {
+  list-style: none;
+  margin: 0 0 8px;
+  padding: 0;
+  display: grid;
+  gap: 10px;
+}
+.rw-genres li {
+  display: grid;
+  grid-template-columns: minmax(90px, 160px) minmax(0, 1fr) 44px;
+  align-items: center;
+  gap: 12px;
+}
+.rw-genre-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--bg-raised);
+  overflow: hidden;
+}
+.rw-genre-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+.rw-genre-share {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.rw-callout {
+  margin: -4px 0 16px;
+  font-size: 17px;
+  font-weight: 600;
+}
+.rw-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  gap: 24px;
+}
+.rw-chart {
+  margin: 0;
+}
+.rw-chart figcaption {
+  margin-bottom: 8px;
+}
+.rw-bars {
+  display: flex;
+  align-items: stretch;
+  gap: 3px;
+  height: 140px;
+}
+.rw-bar {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+/* the fill's height is a share of this area, so the tallest bar never pushes its label down */
+.rw-bar-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  align-items: flex-end;
+}
+.rw-bar-fill {
+  display: block;
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+  background: var(--accent-deep);
+}
+.rw-bar.peak .rw-bar-fill {
+  background: var(--accent);
+}
+.rw-bar-label {
+  height: 18px;
+  margin-top: 4px;
+  font-size: 10.5px;
+  white-space: nowrap;
+  overflow: visible;
+}
+.rw-highlights {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px;
+  margin: 0 0 34px;
+}
+.rw-highlight {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px;
+  border-radius: var(--radius);
+  background: var(--bg-raised);
+  border: 1px solid var(--line);
+  text-align: left;
+}
+.rw-highlight-value {
+  font-size: 18px;
+  font-weight: 700;
+}
+.rw-first {
+  flex-direction: row;
+  align-items: center;
+  gap: 14px;
+}
+.rw-first .rw-track-art {
+  width: 56px;
+  height: 56px;
+  flex: none;
+}
+.rw-first > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.rw-first:hover {
+  border-color: var(--line-strong);
+}
+

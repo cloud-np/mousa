@@ -24,6 +24,8 @@ import { renderThemeView } from "./theme-view.ts";
 import { coverArt } from "./covers.ts";
 import { generatedCoverHtml } from "./cover-gen.ts";
 import { renderFriendsView, visibilityLabel } from "./friends-view.ts";
+import { renderHomeInto } from "./home-view.ts";
+import { renderRewind } from "./rewind-view.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -117,6 +119,8 @@ const ICON_PATHS: Record<string, string> = {
   chevronDown: '<path d="M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z"/>',
   chevronRight: '<path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"/>',
   more: '<path d="M6 10c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm12 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm-6 0c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z"/>',
+  insights:
+    '<path d="M21 8c-1.45 0-2.26 1.44-1.93 2.51l-3.55 3.56c-.3-.09-.74-.09-1.04 0l-2.55-2.55C12.27 10.45 11.46 9 10 9c-1.45 0-2.27 1.44-1.93 2.52l-4.56 4.55C2.44 15.74 1 16.55 1 18c0 1.1.9 2 2 2 1.45 0 2.26-1.44 1.93-2.51l4.55-4.56c.3.09.74.09 1.04 0l2.55 2.55C12.73 16.55 13.54 18 15 18c1.45 0 2.27-1.44 1.93-2.52l3.56-3.55c1.07.33 2.51-.48 2.51-1.93 0-1.1-.9-2-2-2z"/><path d="M15 9l.94-2.07L18 6l-2.06-.93L15 3l-.92 2.07L12 6l2.08.93zM3.5 11L4 9l2-.5L4 8l-.5-2L3 8l-2 .5L3 9z"/>',
   explore: '<path d="M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z"/>',
   person: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 4c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm0 14c-2.03 0-4.43-.82-6.14-2.88C7.55 15.8 9.68 15 12 15s4.45.8 6.14 2.12C16.43 19.18 14.03 20 12 20z"/>',
   cloudOff: '<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/>',
@@ -164,6 +168,7 @@ function renderSidebar(state: AppState): void {
       { view: "import", label: "Import", icon: "import", badge: state.importJobs.filter(jobWorking).length },
       { view: "downloads", label: "Downloads", icon: "download", badge: state.downloadsActive },
       { view: "friends", label: "Friends", icon: "group", badge: state.friends.overview?.incoming.length ?? 0 },
+      { view: "rewind", label: "Rewind", icon: "insights" },
       { view: "theme", label: "Theme", icon: "palette" },
     ];
     setHtml(
@@ -278,97 +283,6 @@ function rowMore(track: Track, playlistId?: number): string {
   return `<button class="icon-btn row-more" data-action="track-menu" data-id="${track.id}"${
     playlistId ? ` data-playlist="${playlistId}"` : ""
   } title="More" aria-label="More options for ${esc(track.title)}">${icon("more")}</button>`;
-}
-
-/** A card in a grid — used by "Recently added", "Recently played" and the playlists view. */
-function trackCard(track: Track): string {
-  const missing = missingAttrs(track);
-  return `
-    <button class="card ${missing.cls}" data-action="play-track" data-id="${track.id}"${missing.title}>
-      ${art(track, "art")}
-      <div class="card-title">${esc(track.title)}</div>
-      <div class="card-sub small muted">${esc(track.artist || "Unknown")}</div>
-    </button>`;
-}
-
-function renderHome(state: AppState): string {
-  // Home reads its own unfiltered copy: the Library view's filter and sort are not Home's
-  const library = state.home.tracks;
-  const recent = library.slice(0, 24);
-  const artists = state.home.artists.slice(0, 12);
-
-  return `
-    <header class="view-head">
-      <div>
-        <h1>Home</h1>
-        <p class="muted">${state.health?.version ? `mousa v${esc(state.health.version)} · ` : ""}${state.home.total} tracks in your library</p>
-      </div>
-      <div class="head-actions">
-        <button class="btn" data-action="scan">${icon("refresh")}<span>Rescan folder</span></button>
-        <button class="btn primary" data-action="play-all" data-source="library">${icon("play")}<span>Play all</span></button>
-      </div>
-    </header>
-
-    ${
-      library.length === 0
-        ? `<div class="empty">
-             <h2>Your library is empty</h2>
-             <p class="muted">Search YouTube Music and download something, or import a Spotify playlist.</p>
-             <div class="row gap">
-               <button class="btn primary" data-action="set-view" data-view="search">${icon("search")}<span>Search YouTube Music</span></button>
-               <button class="btn" data-action="set-view" data-view="import">${icon("import")}<span>Import from Spotify</span></button>
-             </div>
-           </div>`
-        : `
-      <section class="home-added">
-        <h2>Recently added</h2>
-        <div class="card-grid shelf">
-          ${recent.map((track) => trackCard(track)).join("")}
-        </div>
-      </section>
-
-      ${
-        state.recent.length > 0
-          ? `<section class="home-recent">
-              <h2>Recently played</h2>
-              <div class="card-grid recent-grid">
-                ${state.recent.slice(0, 12).map((track) => trackCard(track)).join("")}
-              </div>
-            </section>`
-          : ""
-      }
-
-      ${
-        artists.length > 1
-          ? `<section class="home-artists">
-              <h2>Artists</h2>
-              <div class="chip-row">
-                ${artists
-                  .map(
-                    (artist) =>
-                      `<button class="chip" data-action="play-artist" data-artist="${esc(artist.name)}">${esc(artist.name)} <span class="muted small">${artist.trackCount}</span></button>`,
-                  )
-                  .join("")}
-              </div>
-            </section>`
-          : ""
-      }
-
-      <section class="home-songs">
-        <h2>All songs</h2>
-        <ul class="track-list">
-          ${library
-            .slice(0, 40)
-            .map((track, index) => trackRow(track, { index }))
-            .join("")}
-        </ul>
-        ${
-          library.length > 40
-            ? `<button class="btn ghost" data-action="set-view" data-view="library">Show all ${state.home.total} tracks</button>`
-            : ""
-        }
-      </section>`
-    }`;
 }
 
 /**
@@ -611,6 +525,7 @@ function libraryShortcuts(state: AppState): string {
       ${row("import", "plus", "Import from Spotify", importing ? `${importing} import${importing === 1 ? "" : "s"} running` : "Playlists, albums, Liked Songs", importing)}
       ${row("downloads", "download", "Downloads", state.downloadsActive ? `${state.downloadsActive} in progress` : "From YouTube Music", state.downloadsActive)}
       ${row("friends", "group", "Friends", state.friends.overview?.incoming.length ? `${state.friends.overview.incoming.length} request${state.friends.overview.incoming.length === 1 ? "" : "s"} waiting` : "Share playlists with people here", state.friends.overview?.incoming.length ?? 0)}
+      ${row("rewind", "insights", "Your Rewind", "Your top songs, artists and genres")}
       ${row("theme", "palette", "Theme", "Colours and background")}
     </div>`;
 }
@@ -827,7 +742,8 @@ let lastViewKey: string | null = null;
  * <select> or a text selection survives it.
  */
 const VIEW_DEPS: Record<ViewName, StateKey[]> = {
-  home: ["home", "recent", "health"],
+  // Home shows Discover's shelves and the Rewind card too (home-view.ts writes only what changed)
+  home: ["home", "recent", "health", "taste", "discover", "reachable", "preview", "rewind"],
   discover: ["discover", "health", "reachable", "preview", "importBusy"],
   // the server-only views turn into a "needs the server" page while it is out of reach
   search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "preview", "health", "reachable"],
@@ -841,6 +757,7 @@ const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   // its inputs change the theme without a redraw (theme-view.ts); themeRev says when one is due
   theme: ["themeRev", "reachable"],
   friends: ["friends", "reachable"],
+  rewind: ["rewind", "reachable"],
 };
 
 /** Returns whether the DOM was actually rewritten. */
@@ -848,9 +765,14 @@ function renderView(state: AppState): boolean {
   const container = document.getElementById("view");
   if (!container) return false;
   let html = "";
+  let changed: boolean | null = null;
   switch (state.view) {
     case "home":
-      html = renderHome(state);
+      // drawn part by part, so a new song does not rebuild the page (home-view.ts)
+      changed = renderHomeInto(container, state);
+      break;
+    case "rewind":
+      html = renderRewind(state);
       break;
     case "discover":
       html = renderDiscover(state);
@@ -880,7 +802,7 @@ function renderView(state: AppState): boolean {
       html = state.reachable ? renderFriendsView(state) : serverOnlyView("Friends", "Friends and sharing live on the server.");
       break;
   }
-  const changed = setHtml(container, html);
+  if (changed === null) changed = setHtml(container, html);
   // Opening a different playlist counts as a view change even though the view name is the same.
   const key =
     state.view === "playlist"

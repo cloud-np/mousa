@@ -280,7 +280,9 @@ function currentPosition(snapshot: PlayerRow, at = Date.now()): number {
 export type PlayerFrame =
   | { kind: "state"; state: PlayerState }
   | { kind: "clock"; clock: ClockFrame }
-  | { kind: "devices"; devices: DeviceInfo[] };
+  | { kind: "devices"; devices: DeviceInfo[] }
+  /** the account's friends or friend requests changed: reload GET /api/friends */
+  | { kind: "friends" };
 type Listener = (frame: PlayerFrame) => void;
 /** One set of subscribers per account. */
 const listeners = new Map<string, Set<Listener>>();
@@ -441,6 +443,20 @@ function fanOut(userId: string, frame: PlayerFrame): void {
       listener(frame);
     } catch {
       /* a broken client must not break the others */
+    }
+  }
+}
+
+/** Tell each account's open clients that its friends or friend requests changed. */
+export function notifyFriends(...userIds: string[]): void {
+  // not fanOut: this says nothing about playback, so it must not hold back the clock heartbeat
+  for (const userId of new Set(userIds)) {
+    for (const listener of listeners.get(userId) ?? []) {
+      try {
+        listener({ kind: "friends" });
+      } catch {
+        /* a broken client must not break the others */
+      }
     }
   }
 }

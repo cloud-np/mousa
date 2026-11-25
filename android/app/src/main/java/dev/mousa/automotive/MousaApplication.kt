@@ -64,6 +64,8 @@ class AppContainer(context: Context) {
     init {
         // the playlists' song counts follow the library
         appScope.launch { LibraryEvents.changed.collect { if (_signedIn.value) AppData.refreshPlaylists(this@AppContainer) } }
+        // ---- friends & sharing ---- a request came in (live): the badges and the Friends page follow
+        appScope.launch { FriendsData.changes.collect { if (_signedIn.value) FriendsData.refreshAndAnnounce(this@AppContainer) } }
     }
 }
 

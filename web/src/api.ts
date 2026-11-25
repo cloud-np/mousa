@@ -414,6 +414,10 @@ export const api = {
   uploadPlaylistCover: (id: number, image: Blob) =>
     request<Playlist>(`/api/playlists/${id}/cover`, { method: "POST", body: image, headers: { "Content-Type": image.type || "image/jpeg" } }, 60_000),
   resetPlaylistCover: (id: number) => request<Playlist>(`/api/playlists/${id}/cover`, { method: "DELETE" }),
+  // ---- taste and Rewind (server/src/genres.ts, server/src/rewind.ts): this account's own
+  taste: () => request<Taste>("/api/taste"),
+  rewind: (range: RewindRange) =>
+    request<Rewind>(`/api/rewind?range=${encodeURIComponent(range)}&tz=${new Date().getTimezoneOffset()}`, {}, 30_000),
   // ---- discover playlists (discover-playlists.ts): popular Spotify / YouTube playlists, own request
   discoverPlaylists: <T>() => request<{ shelves: T[] }>("/api/discover/playlists", {}, 60_000),
   discoverPlaylist: <T>(source: string, id: string) =>
@@ -650,4 +654,32 @@ export function playerEventsUrl(): string {
   const query = new URLSearchParams({ device: thisDevice.id, deviceName: thisDevice.name });
   if (current) query.set("token", current);
   return `/api/player/events?${query}`;
+}
+
+// ---------------------------------------------------------------- taste and Rewind (wire types)
+
+export interface Taste {
+  genres: { id: string; label: string; share: number }[];
+  coverage: number;
+  confident: boolean;
+}
+
+export type RewindRange = "4w" | "6m" | "year" | "all";
+
+export interface Rewind {
+  range: RewindRange;
+  from: number;
+  to: number;
+  totals: { plays: number; minutes: number; tracks: number; artists: number; days: number };
+  topTracks: { track: Track; plays: number; minutes: number }[];
+  topArtists: { name: string; plays: number; minutes: number; tracks: number; artUrl: string | null; thumbnailUrl: string | null }[];
+  topGenres: { id: string; label: string; share: number }[];
+  genreCoverage: number;
+  byHour: number[];
+  byWeekday: number[];
+  timeline: { label: string; plays: number }[];
+  timelineUnit: "day" | "month";
+  topDay: { date: string; plays: number } | null;
+  longestStreak: number;
+  firstPlay: { track: Track; at: number } | null;
 }

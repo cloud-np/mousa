@@ -26,6 +26,7 @@
  *        (a Spotify one is the usual POST /api/import/jobs { url: card.url })
  */
 import { DISCOVER_CACHE_TTL_MS } from "./config.ts";
+import { byTaste, tasteScore, type Taste } from "./genres.ts";
 import { annotateItems, bestThumb, cached, listItem, runsText, setDiscoverSourcesForTests, type YtItem } from "./discover.ts";
 import { db } from "./db.ts";
 import { inLibraryOf } from "./library.ts";
@@ -56,6 +57,8 @@ export interface PlaylistShelfData {
   title: string;
   subtitle: string | null;
   cards: PlaylistCardData[];
+  /** Where it goes among Discover's shelves, when the account's taste moved it (rankForTaste). */
+  order?: number;
 }
 
 /** A track of a previewed playlist: a YouTube song, or a Spotify one that has no video yet. */
@@ -578,3 +581,40 @@ export async function resolveYoutubePlaylist(id: string): Promise<ResolvedSpotif
     })),
   };
 }
+
+// ---------------------------------------------------------------- for one account's taste
+
+/** Cards in the "Picked for your taste" shelf. */
+const FOR_YOU_SIZE = 12;
+
+/**
+ * The same popular playlists, in this account's order: a "Picked for your taste" shelf of the
+ * ones that name its genres goes first, and inside every shelf the fitting ones lead and the ones
+ * naming a genre it never plays (pop, for a metal listener) trail. The headline charts shelf
+ * moves down the page when the account does not play pop. Nothing changes before a taste is known.
+ */
+export function rankForTaste(shelves: PlaylistShelfData[], taste: Taste): PlaylistShelfData[] {
+  if (taste.genres.length === 0) return shelves;
+  const text = (card: PlaylistCardData) => `${card.title} ${card.description}`;
+  const picks = shelves
+    .flatMap((shelf) => shelf.cards)
+    .map((card) => ({ card, score: tasteScore(text(card), taste) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, FOR_YOU_SIZE)
+    .map((x) => x.card);
+  const ranked = shelves.map((shelf) => {
+    const cards = byTaste(shelf.cards, text, taste);
+    const fit = Math.max(...cards.map((card) => tasteScore(text(card), taste)), -1);
+    // the charts are pop: for an account that does not play it, they make way
+    const order = shelf.id === "spotify-charts" && taste.confident && fit <= 0 ? 85 : shelf.order;
+    return order === undefined ? { ...shelf, cards } : { ...shelf, cards, order };
+  });
+  const forYou: PlaylistShelfData[] =
+    picks.length >= 3
+      ? [{ id: "for-your-taste", title: "Picked for your taste", subtitle: `Playlists for ${taste.genres.slice(0, 3).map((g) => g.label.toLowerCase()).join(", ")}`, cards: picks, order: 21 }]
+      : [];
+  // a playlist shows on one shelf only: the picks keep theirs
+  return dedupeShelves([...forYou, ...ranked]);
+}
+

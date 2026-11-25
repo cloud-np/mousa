@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -57,6 +59,7 @@ import dev.mousa.automotive.MousaApplication
 import dev.mousa.automotive.feature.account.SignInScreen
 import dev.mousa.automotive.feature.menu.MenuHost
 import dev.mousa.automotive.feature.nowplaying.MiniPlayer
+import dev.mousa.automotive.state.FriendsData
 import dev.mousa.automotive.ui.nav.LocalContainer
 import dev.mousa.automotive.ui.nav.LocalNavigator
 import dev.mousa.automotive.ui.nav.Navigator
@@ -189,6 +192,7 @@ private fun PhoneShell(navigator: Navigator) {
     val base = stack.lastOrNull { !it.overlay } ?: Route.Home
     val overlay = stack.last().takeIf { it.overlay }
     val activeTab = Navigator.tabOf(base)
+    val friends by FriendsData.overview.collectAsStateWithLifecycle()
 
     Box(Modifier.fillMaxSize()) {
         Column(
@@ -210,7 +214,17 @@ private fun PhoneShell(navigator: Navigator) {
                     NavigationBarItem(
                         selected = activeTab == tab.route,
                         onClick = { navigator.tab(tab.route) },
-                        icon = { Icon(tab.icon, contentDescription = null) },
+                        icon = {
+                            // friend requests waiting: a count on Your Library (the Friends row inside says the rest)
+                            val requests = if (tab.route == Route.Playlists) friends?.incoming?.size ?: 0 else 0
+                            if (requests > 0) {
+                                BadgedBox(badge = {
+                                    Badge(containerColor = MousaAccentBright) { Text(if (requests > 9) "9+" else "$requests") }
+                                }) { Icon(tab.icon, contentDescription = "$requests friend request${if (requests == 1) "" else "s"}") }
+                            } else {
+                                Icon(tab.icon, contentDescription = null)
+                            }
+                        },
                         label = { Text(tab.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MousaAccentBright,

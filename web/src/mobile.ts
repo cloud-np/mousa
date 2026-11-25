@@ -22,6 +22,7 @@
  * The actions on the sheet are the ordinary data-action buttons, handled by main.ts. Wider
  * screens never see any of this: the CSS keeps it hidden and the handlers check isPhone().
  */
+import { greeting } from "./home-view.ts";
 import { coverUrl, type Track } from "./api.ts";
 import { GUARD, planPop, planSync, readEntry, rootBackStep, type BackEntry } from "./back-history.ts";
 import { handheld, isThisDevice } from "./device.ts";
@@ -35,8 +36,8 @@ const phoneQuery = window.matchMedia("(max-width: 767px)");
 export const isPhone = (): boolean => phoneQuery.matches;
 
 /** The views under the Your Library tab (with a back arrow to it, except the tab's own). */
-const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme", "friends"]);
-const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme", "friends"]);
+const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme", "friends", "rewind"]);
+const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme", "friends", "rewind"]);
 
 const TABS: { view: string; label: string; icon: string }[] = [
   { view: "home", label: "Home", icon: "home" },
@@ -44,14 +45,6 @@ const TABS: { view: string; label: string; icon: string }[] = [
   { view: "search", label: "Search", icon: "search" },
   { view: "playlists", label: "Your Library", icon: "library" },
 ];
-
-function greeting(): string {
-  const hour = new Date().getHours();
-  if (hour < 5) return "Good night";
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
-}
 
 const TITLES: Record<string, () => string> = {
   home: greeting,
@@ -63,6 +56,7 @@ const TITLES: Record<string, () => string> = {
   downloads: () => "Downloads",
   theme: () => "Theme",
   friends: () => "Friends",
+  rewind: () => "Your Rewind",
   // the playlist's own header says its name
   playlist: () => "",
 };
@@ -74,13 +68,23 @@ function renderTabBar(state: AppState): void {
   if (!bar) return;
   const active = LIBRARY_VIEWS.has(state.view) ? "playlists" : state.view;
   const busy = state.importJobs.filter(jobWorking).length + state.downloadsActive > 0;
+  // friend requests waiting: a count on Your Library (the Friends row inside says the rest)
+  const requests = state.friends.overview?.incoming.length ?? 0;
   setHtml(
     bar,
     TABS.map(
       (tab) => `
       <button class="tab ${active === tab.view ? "active" : ""}" data-action="set-view" data-view="${tab.view}"
               ${active === tab.view ? 'aria-current="page"' : ""}>
-        <span class="tab-icon">${icon(tab.icon)}${tab.view === "playlists" && busy ? `<span class="tab-dot" aria-label="working"></span>` : ""}</span>
+        <span class="tab-icon">${icon(tab.icon)}${
+          tab.view !== "playlists"
+            ? ""
+            : requests > 0
+              ? `<span class="tab-badge" aria-label="${requests} friend request${requests === 1 ? "" : "s"}">${requests > 9 ? "9+" : requests}</span>`
+              : busy
+                ? `<span class="tab-dot" aria-label="working"></span>`
+                : ""
+        }</span>
         <span class="tab-label">${esc(tab.label)}</span>
       </button>`,
     ).join(""),
