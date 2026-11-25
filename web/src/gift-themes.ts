@@ -1,7 +1,13 @@
 /**
  * Song gifts: the three looks a gift can open with, their palettes and emoji, and the
  * reactions a recipient can send back. Pure data, shared by the composer, the reveal and the
- * Messages thread. (STUB: builder B fills in the real content; keep the exported names/types.)
+ * Messages thread.
+ *
+ * The gradients are the theme's own, not the app theme's: a gift looks the same to both
+ * people, whatever colours each of them picked. Both ends are saturated mid-tones, so white
+ * text sits on them, and they stand out from a dark background as well as from a light one.
+ * The accent is a pale tint of the same hue, for what is drawn on top of the gradient (a seal,
+ * a ribbon, a glow) — never for text on the page's own background.
  */
 import type { GiftTheme } from "../../server/src/types.ts";
 
@@ -23,9 +29,36 @@ export interface GiftThemeInfo {
 }
 
 export const GIFT_THEMES: Record<GiftTheme, GiftThemeInfo> = {
-  love: { id: "love", label: "With love", tagline: "For your person", glyph: "💌", defaultEmojis: ["❤️"], suggestions: ["❤️"], gradient: ["#ff5f8f", "#a1236b"], accent: "#ff8fb1" },
-  friends: { id: "friends", label: "For a friend", tagline: "Made me think of you", glyph: "🎉", defaultEmojis: ["🎉"], suggestions: ["🎉"], gradient: ["#ffb347", "#6a3df0"], accent: "#ffd166" },
-  family: { id: "family", label: "For family", tagline: "Something warm", glyph: "🏡", defaultEmojis: ["🌻"], suggestions: ["🌻"], gradient: ["#f6c177", "#c0582f"], accent: "#ffe0a3" },
+  love: {
+    id: "love",
+    label: "With love",
+    tagline: "For your person",
+    glyph: "💌",
+    defaultEmojis: ["❤️"],
+    suggestions: ["❤️", "💖", "💕", "💘", "💞", "🥰", "😘", "🫶", "🌹", "💐", "🦋", "🌙", "✨", "💋", "🍓", "🕊️"],
+    gradient: ["#ff5c8d", "#9c1c66"],
+    accent: "#ffc2d4",
+  },
+  friends: {
+    id: "friends",
+    label: "For a friend",
+    tagline: "Made me think of you",
+    glyph: "🎉",
+    defaultEmojis: ["🎉"],
+    suggestions: ["🎉", "🥳", "🔥", "🙌", "😎", "🤘", "🕺", "💃", "🎸", "🎧", "⚡", "🌈", "🚀", "🍕", "🍻", "👯", "🤪", "💥"],
+    gradient: ["#ff9a3d", "#6a3df0"],
+    accent: "#ffd166",
+  },
+  family: {
+    id: "family",
+    label: "For family",
+    tagline: "Something warm",
+    glyph: "🏡",
+    defaultEmojis: ["🌻"],
+    suggestions: ["🌻", "🏡", "🌞", "🤗", "🫂", "🧡", "🌼", "🌷", "🌳", "🍂", "☕", "🍰", "🥧", "🕯️", "🐣", "🧸"],
+    gradient: ["#f5b04a", "#b54a2a"],
+    accent: "#ffe2a6",
+  },
 };
 
 export const GIFT_THEME_ORDER: GiftTheme[] = ["love", "friends", "family"];
