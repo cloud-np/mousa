@@ -99,6 +99,7 @@ import { installMenus } from "./menu.ts";
 import { installQueueDrag } from "./queue-drag.ts";
 import { applyStoredTheme, flushTheme, forgetTheme, loadTheme } from "./theme.ts";
 import { handleThemeAction, handleThemeChange, handleThemeInput } from "./theme-view.ts";
+import { handleFriendsAction, handleFriendsInput, loadFriends, watchFriendsAccount } from "./friends.ts";
 import {
   bootstrap,
   compareAlbumOrder,
@@ -1000,6 +1001,11 @@ document.addEventListener("click", (event) => {
     stopAnd(() => handleThemeAction(action, target));
     return;
   }
+  // ---- friends & sharing ---- the Friends page, the Share dialog, Follow / Save a copy (friends.ts)
+  if (action.startsWith("fr-")) {
+    stopAnd(() => handleFriendsAction(action, target));
+    return;
+  }
 
   switch (action) {
     case "set-view":
@@ -1012,6 +1018,7 @@ document.addEventListener("click", (event) => {
         if (target.dataset.view === "playlists") await refreshPlaylists();
         if (target.dataset.view === "downloads") await refreshDownloads();
         if (target.dataset.view === "theme") await loadTheme();
+        if (target.dataset.view === "friends") await loadFriends();
       });
       break;
 
@@ -1872,6 +1879,7 @@ document.addEventListener("input", (event) => {
     filterTimer = window.setTimeout(() => void guard("filter", refreshLibrary), 300);
   }
   if (target.id === "playlist-filter") setState({ playlistFilter: (target as HTMLInputElement).value });
+  if (target.id === "friends-search" && target instanceof HTMLInputElement) handleFriendsInput(target);
   // the Theme page's colour pickers and sliders: the app follows as they move
   if (target.id.startsWith("theme-") && target instanceof HTMLInputElement) handleThemeInput(target);
   if (target.id === "queue-add-input") {
@@ -2480,6 +2488,9 @@ void (async () => {
   const player = await bootstrap();
   accountId = currentAccount()?.id ?? null;
   void guard("theme", loadTheme);
+  // ---- friends & sharing ---- (the nav badge counts waiting requests)
+  watchFriendsAccount();
+  void guard("friends", loadFriends);
   // the server's late answer to /api/me named another account than the cached one we started as
   // (signed out altogether: returnToSignIn() is already on it)
   if (accountId !== deviceAccount) {

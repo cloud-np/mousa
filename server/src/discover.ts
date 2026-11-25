@@ -19,6 +19,7 @@ import { DISCOVER_CACHE_TTL_MS } from "./config.ts";
 import { db, toTrack, type ExportTrack, type TrackRow } from "./db.ts";
 import { inLibraryOf, recentlyPlayed } from "./library.ts";
 import { listPlaylists } from "./playlists.ts";
+import { friendsPlaylistCards } from "./social.ts";
 import type { Playlist } from "./types.ts";
 import { log, parseDurationText } from "./util.ts";
 import { collect, innertubeCall, searchYtMusicSongs } from "./ytmusic.ts";
@@ -246,6 +247,20 @@ export function libraryShelves(userId: string, now = Date.now()): Shelf[] {
       order: 40,
       layout: "playlists",
       playlists,
+    });
+  }
+
+  // ---- friends & sharing ----
+  const fromFriends = friendsPlaylistCards(userId);
+  if (fromFriends.length > 0) {
+    shelves.push({
+      id: "from-your-friends",
+      title: "From your friends",
+      subtitle: "Playlists shared with you",
+      source: "library",
+      order: 45,
+      layout: "playlists",
+      playlists: fromFriends,
     });
   }
 

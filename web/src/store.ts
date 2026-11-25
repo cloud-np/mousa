@@ -11,6 +11,7 @@ import { api, isNetworkError, NetworkError } from "./api.ts";
 import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb } from "./local-db.ts";
 import type { DiscoverState } from "./discover.ts";
+import type { FriendsState } from "./friends.ts";
 import { manifestPlaylist, manifestTracks, requestSync, storedTracks } from "./offline.ts";
 import { isTrackSortKey, sortedIndices, type TrackSort } from "../../server/src/track-sort.ts";
 
@@ -21,7 +22,7 @@ export interface ImportFile {
   text: string;
 }
 
-export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme";
+export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme" | "friends";
 export type LibrarySort = "added" | "title" | "artist" | "plays" | "album";
 
 export interface AppState {
@@ -129,6 +130,9 @@ export interface AppState {
   discover: DiscoverState;
   /** Bumped when the Theme page's markup has to change (theme.ts holds the theme itself). */
   themeRev: number;
+  // ---- friends & sharing ----
+  /** The Friends page: friends, requests and what is shared with me (friends.ts). */
+  friends: FriendsState;
 }
 
 const SORTS_KEY = "mousa.playlistSorts";
@@ -229,6 +233,8 @@ const state: AppState = {
   // the same as discover.ts's EMPTY_DISCOVER (not imported: discover.ts imports this module)
   discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, filter: "all", stack: [] },
   themeRev: 0,
+  // the same as friends.ts's EMPTY_FRIENDS (not imported: friends.ts imports this module)
+  friends: { loaded: false, overview: null, shared: [] },
 };
 
 export type StateKey = keyof AppState;
@@ -603,6 +609,8 @@ async function offlinePlaylist(account: string | null, id: number): Promise<{ pl
     totalDurationMs: known.tracks.reduce((sum, track) => sum + (track.durationMs || 0), 0),
     createdAt: seen?.createdAt ?? known.updatedAt,
     updatedAt: known.updatedAt,
+    visibility: seen?.visibility ?? "private",
+    ...(seen?.readOnly ? { readOnly: true, owner: seen.owner } : {}),
   };
   return { playlist, tracks: known.tracks };
 }

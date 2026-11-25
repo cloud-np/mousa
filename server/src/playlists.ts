@@ -1,10 +1,12 @@
 /** Playlist CRUD on top of the playlist_tracks join table. */
 import { db, toTrack, tx, type ExportTrack, type TrackRow } from "./db.ts";
 import { addToLibrary, getTrack, getTracksByIds, inLibraryOf } from "./library.ts";
-import type { Playlist, SyncManifest } from "./types.ts";
+import type { PersonRef, Playlist, SyncManifest, Visibility } from "./types.ts";
 
 interface PlaylistRow {
   id: number;
+  user_id: string | null;
+  visibility: string;
   name: string;
   description: string | null;
   cover_url: string | null;
@@ -31,9 +33,38 @@ function toPlaylist(row: PlaylistWithCounts): Playlist {
     totalDurationMs: row.totalDurationMs ?? 0,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    visibility: toVisibility(row.visibility),
   };
 }
 
+export function toVisibility(raw: string | null | undefined): Visibility {
+  return raw === "friends" || raw === "network" ? raw : "private";
+}
+
+/** A person for display (no email), or a placeholder once their account is gone. */
+export function personRef(id: string): PersonRef {
+  const row = db.query("SELECT id, name, image FROM user WHERE id = ?").get(id) as
+    | { id: string; name: string | null; image: string | null }
+    | null;
+  // a base64 profile picture would bloat every list that names its owner
+  const image = row?.image && !(row.image.startsWith("data:") && row.image.length > 20000) ? row.image : null;
+  return { id, name: row?.name?.trim() || "Someone", image };
+}
+
+/**
+ * Playlists matching `where` (an SQL condition on `p`), the way `viewerId` sees them: one that
+ * belongs to somebody else is marked read-only and carries its owner.
+ */
+export function queryPlaylists(where: string, params: (string | number)[], viewerId: string, order = "p.created_at DESC"): Playlist[] {
+  const rows = db.query(`${SELECT_WITH_COUNTS} WHERE ${where} ORDER BY ${order}`).all(...params) as PlaylistWithCounts[];
+  const owners = new Map<string, PersonRef>();
+  return rows.map((row) => {
+    const playlist = toPlaylist(row);
+    if (!row.user_id || row.user_id === viewerId) return playlist;
+    if (!owners.has(row.user_id)) owners.set(row.user_id, personRef(row.user_id));
+    return { ...playlist, readOnly: true, owner: owners.get(row.user_id) };
+  });
+}
 const SELECT_WITH_COUNTS = `
   SELECT p.*,
          (SELECT COUNT(*) FROM playlist_tracks pt WHERE pt.playlist_id = p.id) AS trackCount,
@@ -41,11 +72,13 @@ const SELECT_WITH_COUNTS = `
             JOIN tracks t ON t.id = pt.track_id WHERE pt.playlist_id = p.id) AS totalDurationMs
     FROM playlists p`;
 
+/** The account's own playlists, plus the shared ones it follows (read-only, with their owner). */
 export function listPlaylists(userId: string): Playlist[] {
-  const rows = db
-    .query(`${SELECT_WITH_COUNTS} WHERE p.user_id = ? ORDER BY p.created_at DESC`)
-    .all(userId) as PlaylistWithCounts[];
-  return rows.map(toPlaylist);
+  return queryPlaylists(
+    "(p.user_id = ? OR p.id IN (SELECT playlist_id FROM playlist_follows WHERE user_id = ?))",
+    [userId, userId],
+    userId,
+  ).map((p) => (p.readOnly ? { ...p, following: true } : p));
 }
 
 /** Fetch a playlist only if this account owns it — the gate for every mutation below. */
@@ -85,7 +118,7 @@ const OWN_ENTRIES = `
   FROM playlist_tracks pt
   JOIN playlists p ON p.id = pt.playlist_id
   JOIN tracks t ON t.id = pt.track_id
- WHERE p.user_id = ?`;
+ WHERE (p.user_id = ? OR p.id IN (SELECT playlist_id FROM playlist_follows WHERE user_id = ?))`;
 
 /**
  * Everything a device needs to keep this account's music offline, in a fixed number of
@@ -96,19 +129,23 @@ const OWN_ENTRIES = `
  */
 export function syncManifest(userId: string, includeLibrary = false): SyncManifest {
   const playlists = db
-    .query("SELECT id, name, updated_at FROM playlists WHERE user_id = ? ORDER BY created_at DESC")
-    .all(userId) as { id: number; name: string; updated_at: number }[];
+    .query(
+      `SELECT id, name, updated_at FROM playlists
+        WHERE user_id = ? OR id IN (SELECT playlist_id FROM playlist_follows WHERE user_id = ?)
+        ORDER BY created_at DESC`,
+    )
+    .all(userId, userId) as { id: number; name: string; updated_at: number }[];
   const entries = db
     .query(`SELECT pt.playlist_id, pt.track_id ${OWN_ENTRIES} ORDER BY pt.playlist_id, pt.position ASC, pt.rowid ASC`)
-    .all(userId) as { playlist_id: number; track_id: number }[];
+    .all(userId, userId) as { playlist_id: number; track_id: number }[];
   const trackIds = new Map<number, number[]>(playlists.map((p) => [p.id, []]));
   for (const entry of entries) trackIds.get(entry.playlist_id)?.push(entry.track_id);
 
   const referenced = `SELECT pt.track_id ${OWN_ENTRIES}`;
   const rows = (
     includeLibrary
-      ? db.query(`SELECT * FROM tracks t WHERE (t.missing = 0 AND ${inLibraryOf("t")}) OR t.id IN (${referenced}) ORDER BY t.id`).all(userId, userId)
-      : db.query(`SELECT * FROM tracks WHERE id IN (${referenced}) ORDER BY id`).all(userId)
+      ? db.query(`SELECT * FROM tracks t WHERE (t.missing = 0 AND ${inLibraryOf("t")}) OR t.id IN (${referenced}) ORDER BY t.id`).all(userId, userId, userId)
+      : db.query(`SELECT * FROM tracks WHERE id IN (${referenced}) ORDER BY id`).all(userId, userId)
   ) as TrackRow[];
 
   const manifest: SyncManifest = {
@@ -176,6 +213,7 @@ export function deletePlaylist(userId: string, id: number): boolean {
   if (!existing) return false;
   tx(() => {
     db.query("DELETE FROM playlist_tracks WHERE playlist_id = ?").run(id);
+    db.query("DELETE FROM playlist_follows WHERE playlist_id = ?").run(id);
     db.query("DELETE FROM playlists WHERE id = ?").run(id);
   });
   return true;

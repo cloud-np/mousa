@@ -21,6 +21,7 @@ import { markOfflineRows, markPlayerCached, playlistDownloadButton, renderNetBar
 import { discoverViewKey, renderDiscover } from "./discover-view.ts";
 import { filterWords, trackMatches } from "./text-filter.ts";
 import { renderThemeView } from "./theme-view.ts";
+import { renderFriendsView, visibilityLabel } from "./friends-view.ts";
 
 /** Write markup only when it differs, so identical re-renders leave the DOM (and focus) alone. */
 const lastHtml = new WeakMap<Element, string>();
@@ -119,6 +120,7 @@ const ICON_PATHS: Record<string, string> = {
   cloudOff: '<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/>',
   offlinePin: '<path d="M12,2C6.5,2,2,6.5,2,12s4.5,10,10,10s10-4.5,10-10S17.5,2,12,2z M17,18H7v-2h10V18z M10.3,14L7,10.7l1.4-1.4l1.9,1.9 l5.3-5.3L17,7.3L10.3,14z"/>',
   // the Theme page (Material's palette, add_photo_alternate)
+  group: '<path d="M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5c-1.66 0-3 1.34-3 3s1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5C6.34 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5c0-2.33-4.67-3.5-7-3.5zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z"/>',
   palette: '<path d="M12,2C6.49,2,2,6.49,2,12s4.49,10,10,10c1.38,0,2.5-1.12,2.5-2.5c0-0.61-0.23-1.2-0.64-1.67c-0.08-0.1-0.13-0.21-0.13-0.33 c0-0.28,0.22-0.5,0.5-0.5H16c3.31,0,6-2.69,6-6C22,6.04,17.51,2,12,2z M17.5,13c-0.83,0-1.5-0.67-1.5-1.5c0-0.83,0.67-1.5,1.5-1.5 s1.5,0.67,1.5,1.5C19,12.33,18.33,13,17.5,13z M14.5,9C13.67,9,13,8.33,13,7.5C13,6.67,13.67,6,14.5,6S16,6.67,16,7.5 C16,8.33,15.33,9,14.5,9z M5,11.5C5,10.67,5.67,10,6.5,10S8,10.67,8,11.5C8,12.33,7.33,13,6.5,13S5,12.33,5,11.5z M11,7.5 C11,8.33,10.33,9,9.5,9S8,8.33,8,7.5C8,6.67,8.67,6,9.5,6S11,6.67,11,7.5z"/>',
   addImage: '<path d="M19 7v2.99s-1.99.01-2 0V7h-3s.01-1.99 0-2h3V2h2v3h3v2h-3zm-3 4V8h-3V5H5c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2v-8h-3zM5 19l3-4 2 3 3-4 4 5H5z"/>',
   // the sidebar and buttons (Material's music_note, playlist_play, move_to_inbox, logout, vpn_key, link)
@@ -159,6 +161,7 @@ function renderSidebar(state: AppState): void {
       // imports run in the background: the badge says how many are still working
       { view: "import", label: "Import", icon: "import", badge: state.importJobs.filter(jobWorking).length },
       { view: "downloads", label: "Downloads", icon: "download", badge: state.downloadsActive },
+      { view: "friends", label: "Friends", icon: "group", badge: state.friends.overview?.incoming.length ?? 0 },
       { view: "theme", label: "Theme", icon: "palette" },
     ];
     setHtml(
@@ -185,11 +188,12 @@ function renderSidebar(state: AppState): void {
         state.playlists
           .map((p) => {
             const tracks = `${p.trackCount} track${p.trackCount === 1 ? "" : "s"}`;
+            const by = p.owner ? ` · by ${p.owner.name}` : "";
             return `
         <li>
           <button class="playlist-link ${state.view === "playlist" && state.currentPlaylist?.playlist.id === p.id ? "active" : ""}"
-                  data-action="open-playlist" data-id="${p.id}" title="${esc(p.name)} · ${tracks}" aria-label="${esc(p.name)}, ${tracks}">
-            <span class="pl-name">${esc(p.name)}</span>
+                  data-action="open-playlist" data-id="${p.id}" title="${esc(p.name)} · ${tracks}${esc(by)}" aria-label="${esc(p.name)}, ${tracks}${esc(by)}">
+            <span class="pl-name">${esc(p.name)}</span>${p.owner ? `<span class="pl-by" aria-hidden="true">${icon("person")}</span>` : ""}
             <span class="pl-count" aria-hidden="true">${p.trackCount}</span>
           </button>
         </li>`;
@@ -577,6 +581,7 @@ function renderPlaylists(state: AppState): string {
                  <div class="card-sub small muted">${p.trackCount} track${p.trackCount === 1 ? "" : "s"}${
                    p.totalDurationMs ? ` · ${fmtDuration(p.totalDurationMs)}` : ""
                  }</div>
+                 ${p.owner ? `<div class="card-sub small muted">by ${esc(p.owner.name)}</div>` : ""}
                </button>`,
                )
                .join("")}
@@ -603,6 +608,7 @@ function libraryShortcuts(state: AppState): string {
       ${row("library", "library", "All songs", `${state.home.total} track${state.home.total === 1 ? "" : "s"}`, 0, "songs")}
       ${row("import", "plus", "Import from Spotify", importing ? `${importing} import${importing === 1 ? "" : "s"} running` : "Playlists, albums, Liked Songs", importing)}
       ${row("downloads", "download", "Downloads", state.downloadsActive ? `${state.downloadsActive} in progress` : "From YouTube Music", state.downloadsActive)}
+      ${row("friends", "group", "Friends", state.friends.overview?.incoming.length ? `${state.friends.overview.incoming.length} request${state.friends.overview.incoming.length === 1 ? "" : "s"} waiting` : "Share playlists with people here", state.friends.overview?.incoming.length ?? 0)}
       ${row("theme", "palette", "Theme", "Colours and background")}
     </div>`;
 }
@@ -614,6 +620,9 @@ function renderPlaylist(state: AppState): string {
   const sort = state.playlistSorts[playlist.id];
   // sorted, the rows are not dragged: a drop would not say where in the playlist's own order it goes
   const shown = shownPlaylistTracks(state);
+  // ---- friends & sharing ---- someone else's playlist (followed or shared with me): read-only
+  const readOnly = !!playlist.readOnly;
+  const ownerName = playlist.owner?.name ?? "someone";
   return `
     <header class="view-head playlist-head">
       <div class="playlist-hero">
@@ -623,7 +632,7 @@ function renderPlaylist(state: AppState): string {
             : `<div class="art art-lg art-fallback">${esc(playlist.name.slice(0, 1).toUpperCase())}</div>`
         }
         <div>
-          <p class="small muted upper">${playlist.source === "spotify" ? "Imported from Spotify" : "Playlist"}</p>
+          <p class="small muted upper">${readOnly ? `Playlist by ${esc(ownerName)}` : playlist.source === "spotify" ? "Imported from Spotify" : "Playlist"}</p>
           <h1 contenteditable="false">${esc(playlist.name)}</h1>
           <p class="muted small">
             ${tracks.length} track${tracks.length === 1 ? "" : "s"} · ${fmtDuration(totalDuration(tracks))}
@@ -635,8 +644,18 @@ function renderPlaylist(state: AppState): string {
         <button class="btn primary" data-action="play-all" data-source="playlist" data-id="${playlist.id}">${icon("play")}<span>Play</span></button>
         <button class="btn" data-action="shuffle-play" data-source="playlist" data-id="${playlist.id}">${icon("shuffle")}<span>Shuffle</span></button>
         ${playlistDownloadButton(playlist.id, tracks)}
-        <button class="btn" data-action="rename-playlist" data-id="${playlist.id}">${icon("edit")}<span>Rename</span></button>
-        <button class="btn danger" data-action="delete-playlist" data-id="${playlist.id}">${icon("trash")}<span>Delete</span></button>
+        ${
+          readOnly
+            ? `${
+                playlist.following
+                  ? `<button class="btn" data-action="fr-unfollow" data-id="${playlist.id}">${icon("check")}<span>Following</span></button>`
+                  : `<button class="btn" data-action="fr-follow" data-id="${playlist.id}">${icon("plus")}<span>Follow</span></button>`
+              }
+               <button class="btn" data-action="fr-copy" data-id="${playlist.id}">${icon("download")}<span>Save a copy</span></button>`
+            : `<button class="btn" data-action="fr-share" data-id="${playlist.id}" title="Who can see this playlist">${icon("person")}<span>Share · ${esc(visibilityLabel(playlist.visibility))}</span></button>
+               <button class="btn" data-action="rename-playlist" data-id="${playlist.id}">${icon("edit")}<span>Rename</span></button>
+               <button class="btn danger" data-action="delete-playlist" data-id="${playlist.id}">${icon("trash")}<span>Delete</span></button>`
+        }
         <button class="icon-btn" data-action="playlist-menu" data-id="${playlist.id}" title="More options" aria-label="More options for ${esc(playlist.name)}">${icon("more")}</button>
       </div>
     </header>
@@ -657,13 +676,13 @@ function renderPlaylist(state: AppState): string {
         : ""
     }
 
-    <ul class="track-list" data-playlist-id="${playlist.id}">
+    <ul class="track-list" data-playlist-id="${playlist.id}"${readOnly ? " data-readonly=\"1\"" : ""}>
       ${shown
         .map((track, index) => {
           const missing = missingAttrs(track);
           return `
-        <li class="track-row ${sort ? "" : "draggable"} ${missing.cls}"${missing.title}
-            draggable="${sort ? "false" : "true"}" data-track-id="${track.id}" data-action="play-from-row" data-id="${track.id}">
+        <li class="track-row ${sort || readOnly ? "" : "draggable"} ${missing.cls}"${missing.title}
+            draggable="${sort || readOnly ? "false" : "true"}" data-track-id="${track.id}" data-action="play-from-row" data-id="${track.id}">
           <span class="col-index drag-handle">${index + 1}</span>
           <div class="col-art">${art(track, "art art-sm")}</div>
           <div class="col-main">
@@ -674,9 +693,13 @@ function renderPlaylist(state: AppState): string {
           <div class="col-actions">
             ${button("queue-next", "Play next", { id: track.id }, "icon-btn tiny", "queue")}
             ${button("queue-add", "Add to queue", { id: track.id }, "icon-btn tiny", "queueAdd")}
-            <button class="icon-btn tiny danger-only" data-action="remove-from-playlist"
-                    data-id="${track.id}" data-playlist="${playlist.id}" title="Remove from playlist">${icon("close")}</button>
-            ${rowMore(track, playlist.id)}
+            ${
+              readOnly
+                ? ""
+                : `<button class="icon-btn tiny danger-only" data-action="remove-from-playlist"
+                    data-id="${track.id}" data-playlist="${playlist.id}" title="Remove from playlist">${icon("close")}</button>`
+            }
+            ${rowMore(track, readOnly ? undefined : playlist.id)}
           </div>
           <div class="col-duration small muted">${fmtDuration(track.durationMs)}</div>
         </li>`;
@@ -809,6 +832,7 @@ const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   downloads: ["downloads", "reachable"],
   // its inputs change the theme without a redraw (theme-view.ts); themeRev says when one is due
   theme: ["themeRev", "reachable"],
+  friends: ["friends", "reachable"],
 };
 
 /** Returns whether the DOM was actually rewritten. */
@@ -843,6 +867,9 @@ function renderView(state: AppState): boolean {
       break;
     case "theme":
       html = renderThemeView(state);
+      break;
+    case "friends":
+      html = state.reachable ? renderFriendsView(state) : serverOnlyView("Friends", "Friends and sharing live on the server.");
       break;
   }
   const changed = setHtml(container, html);

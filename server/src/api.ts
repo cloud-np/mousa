@@ -85,6 +85,7 @@ import {
   type ResolvedSpotifyPlaylist,
 } from "./spotify.ts";
 import { ytDlpVersion } from "./ytdlp.ts";
+import * as social from "./social.ts";
 import { canonicalUrl, readSpotifyRef } from "./spotify.ts";
 import {
   beginSpotifyConnect,
@@ -629,7 +630,12 @@ on("POST", "/api/playlists", async ({ req, userId }) => {
 
 on("GET", "/api/playlists/:id", ({ params, userId }) => {
   const playlist = getPlaylist(userId, Number(params.id));
-  if (!playlist) fail(404, "not_found", "playlist not found");
+  // not mine: a followed or shared playlist opens read-only (404 when it is not visible to me)
+  if (!playlist) {
+    const shared = social.getVisiblePlaylistWithTracks(userId, Number(params.id));
+    if (!shared) fail(404, "not_found", "playlist not found");
+    return json(shared);
+  }
   // addedAt[i]: when tracks[i] went into this playlist
   return json({ playlist, tracks: getPlaylistTracks(playlist.id), addedAt: getPlaylistAddedAt(playlist.id) });
 });
@@ -659,7 +665,9 @@ on("POST", "/api/playlists/:id/tracks", async ({ req, params, userId }) => {
   return json(addTracksToPlaylist(userId, playlistId, trackIds, position));
 });
 
-on("DELETE", "/api/playlists/:id/tracks/:trackId", ({ params }) => {
+on("DELETE", "/api/playlists/:id/tracks/:trackId", ({ params, userId }) => {
+  // owner only (a followed playlist is somebody else's)
+  if (!getPlaylist(userId, Number(params.id))) fail(404, "not_found", "playlist not found");
   const ok = removeTrackFromPlaylist(Number(params.id), Number(params.trackId));
   if (!ok) fail(404, "not_found", "track is not in that playlist");
   return json({ deleted: true });
@@ -671,6 +679,86 @@ on("PUT", "/api/playlists/:id/order", async ({ req, params, userId }) => {
   const ordered = (body.trackIds as unknown[]).map((v) => asInt(v, "trackIds[]"));
   if (!reorderPlaylist(userId, Number(params.id), ordered)) fail(404, "not_found", "playlist not found");
   return json({ ok: true });
+});
+
+// ---- friends & sharing ----
+// Documented in docs/API.md ("Friends & sharing"). Logic and access rules live in social.ts.
+
+function playlistIdParam(raw: string | undefined): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) fail(404, "not_found", "playlist not found");
+  return id;
+}
+
+on("GET", "/api/people", ({ url, userId }) => json({ people: social.listPeople(userId, url.searchParams.get("q") ?? "") }));
+
+on("GET", "/api/friends", ({ userId }) => json(social.listFriends(userId)));
+
+on("POST", "/api/friends/requests", async ({ req, userId }) => {
+  const body = await readJson(req);
+  const target = {
+    userId: body.userId === undefined || body.userId === null ? undefined : asString(body.userId, "userId"),
+    email: body.email === undefined || body.email === null ? undefined : asString(body.email, "email"),
+  };
+  if (!target.userId && !target.email) fail(400, "invalid_body", "pass userId or email");
+  return json(social.requestFriend(userId, target), { status: 201 });
+});
+
+on("POST", "/api/friends/requests/:id/accept", ({ params, userId }) => {
+  if (!social.acceptRequest(userId, Number(params.id))) fail(404, "not_found", "no such request for you to accept");
+  return json({ ok: true });
+});
+
+const declineRequest: Handler = ({ params, userId }) => {
+  if (!social.dropRequest(userId, Number(params.id))) fail(404, "not_found", "no such pending request");
+  return json({ ok: true });
+};
+on("POST", "/api/friends/requests/:id/decline", declineRequest);
+on("DELETE", "/api/friends/requests/:id", declineRequest);
+
+on("DELETE", "/api/friends/:userId", ({ params, userId }) => {
+  if (!social.unfriend(userId, params.userId as string)) fail(404, "not_found", "you are not friends");
+  return json({ ok: true });
+});
+
+on("PATCH", "/api/playlists/:id/visibility", async ({ req, params, userId }) => {
+  const body = await readJson(req);
+  if (!social.isVisibility(body.visibility)) fail(400, "invalid_field", "visibility must be private, friends or network");
+  const playlist = social.setVisibility(userId, playlistIdParam(params.id), body.visibility);
+  if (!playlist) fail(404, "not_found", "playlist not found");
+  return json(playlist);
+});
+
+on("GET", "/api/shared/playlists", ({ userId }) => json({ playlists: social.listShared(userId) }));
+
+on("GET", "/api/shared/playlists/:id", ({ params, userId }) => {
+  const shared = social.getVisiblePlaylistWithTracks(userId, playlistIdParam(params.id));
+  if (!shared) fail(404, "not_found", "playlist not found");
+  return json(shared);
+});
+
+on("POST", "/api/shared/playlists/:id/follow", ({ params, userId }) => {
+  if (!social.follow(userId, playlistIdParam(params.id))) fail(404, "not_found", "playlist not found");
+  return json({ following: true });
+});
+
+on("DELETE", "/api/shared/playlists/:id/follow", ({ params, userId }) => {
+  social.unfollow(userId, playlistIdParam(params.id));
+  return json({ following: false });
+});
+
+on("POST", "/api/shared/playlists/:id/copy", async ({ req, params, userId }) => {
+  const body = await readJson(req).catch(() => ({}) as Record<string, unknown>);
+  const copy = social.copyPlaylist(userId, playlistIdParam(params.id), typeof body.name === "string" ? body.name : undefined);
+  if (!copy) fail(404, "not_found", "playlist not found");
+  return json(copy, { status: 201 });
+});
+
+on("GET", "/api/users/:id/playlists", ({ params, userId }) => {
+  const id = params.id as string;
+  const person = social.listPeople(userId).find((p) => p.id === id) ?? null;
+  if (id !== userId && !person) fail(404, "not_found", "no such person");
+  return json({ person, playlists: social.listUserPlaylists(userId, id) });
 });
 
 // ---------------------------------------------------------------- offline sync
