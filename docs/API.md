@@ -347,6 +347,48 @@ playlist that is shared with me. Every edit endpoint (`PATCH`, `DELETE`, tracks,
 visibility) stays owner-only and answers `404` for anyone else. Tracks of a shared playlist
 stream by id as usual (`/api/tracks/{id}/stream`).
 
+## Song gifts
+
+Send a friend a song as a sealed card: they see who it is from at once, but the song stays a
+surprise until they open it (clients blur the cover while `openedAt` is null). The sender
+hears live when it was opened and how they reacted. Only friends (accepted) can send each
+other gifts; unfriending keeps the history. A gift's track streams by id for the recipient
+(`/api/tracks/{id}/stream`) without being in their library; deleting the track deletes its gifts.
+
+`Gift`: `{id, direction:"in"|"out", from:PersonRef, to:PersonRef, track:Track,
+theme:"love"|"friends"|"family", emojis:[string], note, startMs, endMs, createdAt, openedAt,
+reaction, reactedAt}` — `direction` is relative to the caller (`in` = sent to me);
+`startMs`/`endMs` are the part to play (`null` = from the start / to the end); `openedAt`,
+`reaction` and `reactedAt` are `null` until set.
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/gifts?with=` | – | `{"gifts":[Gift],"unopened":n}` my sent and received gifts, newest first (at most 300); `with=<userId>` narrows to the ones between me and that person. `unopened` is always the total still sealed for me, whatever `with` |
+| POST | `/api/gifts` | `NewGift` `{"to","trackId","theme","emojis"?,"note"?,"startMs"?,"endMs"?}` | `201 Gift`; `400 invalid_field` for a bad field or yourself, `403 not_friends`, `404` unknown track |
+| POST | `/api/gifts/{id}/open` | – | `Gift` (recipient only, else 404); opening again is a no-op |
+| PUT | `/api/gifts/{id}/reaction` | `{"emoji":"❤️"}` or `{"emoji":null}` | `Gift` (recipient only, else 404); `null` takes the reaction back. A sealed gift is opened by it too |
+| DELETE | `/api/gifts/{id}` | – | `{"ok":true}` unsend (sender only, else 404); `409 already_opened` once it was opened |
+
+Rules for `POST /api/gifts`:
+- `theme` is `love`, `friends` or `family`.
+- `emojis`: up to 3 distinct strings, each trimmed, 1–16 UTF-16 units and containing a
+  pictographic character (`\p{Extended_Pictographic}`). They become the particles of the
+  opening animation; with none, the clients use the theme's own.
+- `note`: control characters are removed (line breaks stay), then trimmed; at most 280
+  characters. `""` for none.
+- `startMs` / `endMs`: whole milliseconds ≥ 0, or `null`. When the song's duration is known,
+  `startMs` must be inside it and `endMs` is clamped to it. The clip that results must be at
+  least 5 s: `endMs − startMs ≥ 5000` (an `endMs` alone: `≥ 5000`).
+
+Live: `event: gifts` on `/api/player/events` carries a `GiftEvent`
+`{"type","giftId","by":PersonRef}` (`by` = who did it) to the other side:
+- `received` → the recipient, when a gift is sent to them;
+- `opened` → the sender, the first time the recipient opens it (an open by reacting counts);
+- `reacted` → the sender, when the recipient sets or changes a reaction (taking it back is silent);
+- `unsent` → the recipient, when the sender takes a sealed gift back.
+
+Clients reload `GET /api/gifts` on each (and on reconnecting, as they may have missed one).
+
 ## Offline sync
 
 What a device keeps so the account's playlists open without the server. It decides nothing
@@ -652,6 +694,8 @@ Events on `/api/player/events`:
 - `event: friends` with `data: {}` goes to both accounts when a friend request is sent, accepted,
   declined or cancelled, or a friendship ends: reload `GET /api/friends` (the clients badge the
   waiting requests). A client that reconnects should reload it anyway, as it may have missed one.
+- `event: gifts` carries a `GiftEvent` (`{"type":"received|opened|reacted|unsent","giftId","by"}`)
+  when something happens to a gift sent to or by the account; see "Song gifts".
 - `event: ping` with `data: {"t":<server ms>}` every 15s. It is a real event, not an SSE comment,
   because `EventSource` hides comments from JavaScript: a client that has had neither a frame nor
   a ping for a while can tell the stream is dead and reconnect.

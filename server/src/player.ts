@@ -21,7 +21,7 @@ import { getTracksByIds, recordPlay } from "./library.ts";
 import { defaultDesc, sortedIndices, type TrackSortKey } from "./track-sort.ts";
 import { fail, log } from "./util.ts";
 import type { ExportTrack } from "./db.ts";
-import type { ClockFrame, DeviceInfo, PlayerState, QueueItem, RepeatMode } from "./types.ts";
+import type { ClockFrame, DeviceInfo, GiftEvent, PlayerState, QueueItem, RepeatMode } from "./types.ts";
 
 interface PlayerRow {
   user_id: string;
@@ -282,7 +282,9 @@ export type PlayerFrame =
   | { kind: "clock"; clock: ClockFrame }
   | { kind: "devices"; devices: DeviceInfo[] }
   /** the account's friends or friend requests changed: reload GET /api/friends */
-  | { kind: "friends" };
+  | { kind: "friends" }
+  /** something happened to a gift sent to or by the account: reload GET /api/gifts */
+  | { kind: "gifts"; event: GiftEvent };
 type Listener = (frame: PlayerFrame) => void;
 /** One set of subscribers per account. */
 const listeners = new Map<string, Set<Listener>>();
@@ -457,6 +459,18 @@ export function notifyFriends(...userIds: string[]): void {
       } catch {
         /* a broken client must not break the others */
       }
+    }
+  }
+}
+
+/** Tell one account's open clients what happened to a gift involving it (see GiftEvent). */
+export function notifyGifts(userId: string, event: GiftEvent): void {
+  // not fanOut either: nothing to do with playback
+  for (const listener of listeners.get(userId) ?? []) {
+    try {
+      listener({ kind: "gifts", event });
+    } catch {
+      /* a broken client must not break the others */
     }
   }
 }

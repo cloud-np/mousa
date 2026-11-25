@@ -30,6 +30,7 @@ import {
   getPlaylistAddedAt,
   getPlaylistTracks,
   listPlaylists,
+  personRef,
   removeTrackFromPlaylist,
   reorderPlaylist,
   syncManifest,
@@ -94,6 +95,7 @@ import {
 } from "./spotify.ts";
 import { ytDlpVersion } from "./ytdlp.ts";
 import * as social from "./social.ts";
+import * as gifts from "./gifts.ts";
 import { canonicalUrl, readSpotifyRef } from "./spotify.ts";
 import {
   beginSpotifyConnect,
@@ -864,6 +866,52 @@ on("GET", "/api/users/:id/playlists", ({ params, userId }) => {
   return json({ person, playlists: social.listUserPlaylists(userId, id) });
 });
 
+// ---- song gifts ----
+// Documented in docs/API.md ("Song gifts"). Logic and rules live in gifts.ts; the other side
+// hears about each change live (`event: gifts` on /api/player/events).
+
+function giftIdParam(raw: string | undefined): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) fail(404, "not_found", "gift not found");
+  return id;
+}
+
+on("GET", "/api/gifts", ({ url, userId }) => json(gifts.listGifts(userId, url.searchParams.get("with"))));
+
+on("POST", "/api/gifts", async ({ req, userId }) => {
+  const gift = gifts.sendGift(userId, await readJson(req));
+  player.notifyGifts(gift.to.id, { type: "received", giftId: gift.id, by: gift.from });
+  return json(gift, { status: 201 });
+});
+
+on("POST", "/api/gifts/:id/open", ({ params, userId }) => {
+  const opened = gifts.openGift(userId, giftIdParam(params.id));
+  if (!opened) fail(404, "not_found", "gift not found");
+  const { gift, firstOpen } = opened;
+  if (firstOpen) player.notifyGifts(gift.from.id, { type: "opened", giftId: gift.id, by: gift.to });
+  return json(gift);
+});
+
+on("PUT", "/api/gifts/:id/reaction", async ({ req, params, userId }) => {
+  const id = giftIdParam(params.id);
+  const body = await readJson(req);
+  if (!("emoji" in body)) fail(400, "invalid_field", "emoji must be one emoji, or null");
+  const reacted = gifts.reactToGift(userId, id, body.emoji);
+  if (!reacted) fail(404, "not_found", "gift not found");
+  const { gift, firstOpen, changed } = reacted;
+  if (firstOpen) player.notifyGifts(gift.from.id, { type: "opened", giftId: gift.id, by: gift.to });
+  if (changed) player.notifyGifts(gift.from.id, { type: "reacted", giftId: gift.id, by: gift.to });
+  return json(gift);
+});
+
+on("DELETE", "/api/gifts/:id", ({ params, userId }) => {
+  const result = gifts.unsendGift(userId, giftIdParam(params.id));
+  if (result === "not_found") fail(404, "not_found", "gift not found");
+  if (result === "opened") fail(409, "already_opened", "it was already opened");
+  player.notifyGifts(result.recipientId, { type: "unsent", giftId: Number(params.id), by: personRef(userId) });
+  return json({ ok: true });
+});
+
 // ---------------------------------------------------------------- offline sync
 
 /**
@@ -1411,6 +1459,7 @@ on("GET", "/api/player/events", ({ req, url, userId }) => {
         if (frame.kind === "clock") event("clock", frame.clock);
         else if (frame.kind === "devices") event("devices", frame.devices);
         else if (frame.kind === "friends") event("friends", {});
+        else if (frame.kind === "gifts") event("gifts", frame.event);
         else event("state", frame.state);
       };
       // EventSource sends no custom headers: the device names itself in the query
