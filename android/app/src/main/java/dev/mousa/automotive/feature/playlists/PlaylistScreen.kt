@@ -72,7 +72,9 @@ import dev.mousa.automotive.offline.formatBytes
 import dev.mousa.automotive.playback.PlayerHolder
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.state.listStartIndex
-import dev.mousa.automotive.ui.Artwork
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import dev.mousa.automotive.ui.CoverArt
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.EmptyState
 import dev.mousa.automotive.ui.MousaAccent
@@ -201,9 +203,19 @@ fun PlaylistScreen(id: Long) {
         item(key = "head") {
             Column(Modifier.fillMaxWidth().padding(bottom = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
+                    // ---- discover playlists / covers ---- its own picture, then the first song's art, then a generated one
                     val first = data.tracks.firstOrNull()
-                    if (first != null) Artwork(container.api.coverUrl(first), Dims.artLarge)
-                    else LetterCover(playlist.name, Dims.artLarge)
+                    val pickCover = rememberCoverPicker(container, id)
+                    Box {
+                        CoverArt(playlist.coverUrl, playlist.name, Dims.artLarge, fallbackUrl = first?.let { container.api.coverUrl(it) })
+                        IconButton(
+                            onClick = pickCover,
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp).size(36.dp).background(MousaSurface.copy(alpha = 0.8f), CircleShape),
+                        ) {
+                            Icon(Icons.Filled.AddPhotoAlternate, contentDescription = "Change cover", tint = MousaText, modifier = Modifier.size(20.dp))
+                        }
+                    }
+                    // ---- end discover playlists / covers ----
                     Column(Modifier.weight(1f).padding(start = 14.dp)) {
                         Text(
                             if (playlist.source == "spotify") "Imported from Spotify" else "Playlist",

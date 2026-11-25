@@ -4,6 +4,8 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -94,12 +96,25 @@ fun DiscoverScreen() {
     val store = remember { DiscoverStore.of(container) }
     val state by store.state.collectAsState()
     val reachable by Offline.serverReachable.collectAsState()
-    LaunchedEffect(Unit) { store.enter() }
-    LaunchedEffect(reachable) { if (reachable) store.serverBack() }
-    BackHandler(enabled = state.stack.isNotEmpty()) { store.back() }
+    // ---- discover playlists / covers ---- popular playlists: own store, own request
+    val popular = remember { PopularStore.of(container) }
+    val popularState by popular.state.collectAsState()
+    LaunchedEffect(Unit) { store.enter(); popular.enter(); popular.load() }
+    LaunchedEffect(reachable) { if (reachable) { store.serverBack(); popular.serverBack() } }
+    BackHandler(enabled = state.stack.isNotEmpty() || popularState.stack.isNotEmpty()) { if (!popular.back()) store.back() }
+
+    when (val top = popularState.stack.lastOrNull()) {
+        is PopularPage.ShelfPage -> { PopularShelfPage(popular, top.row); return }
+        is PopularPage.PlaylistPage -> {
+            PopularPlaylistPage(popular, top, importing = popularState.importing == importKey(top.card), reachable = reachable, blocked = state.downloadBlocked)
+            return
+        }
+        null -> Unit
+    }
+    // ---- end discover playlists / covers ----
 
     when (val top = state.stack.lastOrNull()) {
-        null -> RootPage(store, state, reachable)
+        null -> RootPage(store, popular, popularState, state, reachable)
         is DiscoverDetail.ListPage -> ListPage(store, state, top, reachable)
         is DiscoverDetail.MoodPage -> MoodPage(store, state, top)
         is DiscoverDetail.ShelfPage -> ShelfPage(store, state, top.shelf)
@@ -109,13 +124,18 @@ fun DiscoverScreen() {
 // ---------------------------------------------------------------- the root page
 
 @Composable
-private fun RootPage(store: DiscoverStore, d: DiscoverState, reachable: Boolean) {
+private fun RootPage(store: DiscoverStore, popular: PopularStore, pop: PopularState, d: DiscoverState, reachable: Boolean) {
     val nav = LocalNavigator.current
-    val showLibrary = d.filter != DiscoverFilter.Youtube
-    val showYoutube = d.filter != DiscoverFilter.Library
+    val showLibrary = d.filter == DiscoverFilter.All || d.filter == DiscoverFilter.Library
+    val showYoutube = d.filter == DiscoverFilter.All || d.filter == DiscoverFilter.Youtube
+    // ---- discover playlists / covers ---- offline, nothing popular can be opened or imported: it waits for the server
+    val showPopular = (d.filter == DiscoverFilter.All || d.filter == DiscoverFilter.Popular) && reachable
+    val popularRows = if (showPopular) pop.rows ?: emptyList() else emptyList()
+    val loadingPopular = showPopular && pop.loading && popularRows.isEmpty()
     // offline, YouTube items could be neither downloaded nor opened: they wait for the server
     val youtube = if (showYoutube && reachable) d.youtube ?: emptyList() else emptyList()
-    val shelves = ((if (showLibrary) d.library ?: emptyList() else emptyList()) + youtube).sortedBy { it.order }
+    val shelves: List<Any> = ((if (showLibrary) d.library ?: emptyList() else emptyList()) + youtube + popularRows)
+        .sortedBy { if (it is Shelf) it.order else (it as PopularRow).order }
 
     val note: String? = when {
         showYoutube && !reachable -> "YouTube Music picks need the server — you're offline. Your library still plays."
@@ -125,7 +145,7 @@ private fun RootPage(store: DiscoverStore, d: DiscoverState, reachable: Boolean)
     }
     val loadingLibrary = showLibrary && d.library == null
     val loadingYoutube = showYoutube && reachable && d.youtubeLoading && d.youtube.isNullOrEmpty()
-    val empty = shelves.isEmpty() && !loadingLibrary && !loadingYoutube
+    val empty = shelves.isEmpty() && !loadingLibrary && !loadingYoutube && !loadingPopular
 
     LazyColumn(Modifier.fillMaxSize().padding(horizontal = Dims.gutter), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
@@ -133,7 +153,7 @@ private fun RootPage(store: DiscoverStore, d: DiscoverState, reachable: Boolean)
                 title = "Discover",
                 subtitle = "Picked from your listening, your library and YouTube Music",
                 actions = {
-                    OutlinedButton(onClick = { store.load(force = true) }) {
+                    OutlinedButton(onClick = { store.load(force = true); popular.load(force = true) }) {
                         Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("Refresh")
@@ -142,8 +162,8 @@ private fun RootPage(store: DiscoverStore, d: DiscoverState, reachable: Boolean)
             )
         }
         item {
-            Row(Modifier.padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(DiscoverFilter.All to "All", DiscoverFilter.Library to "Your library", DiscoverFilter.Youtube to "YouTube Music").forEach { (f, label) ->
+            Row(Modifier.padding(vertical = 8.dp).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf(DiscoverFilter.All to "All", DiscoverFilter.Library to "Your library", DiscoverFilter.Popular to "Popular playlists", DiscoverFilter.Youtube to "YouTube Music").forEach { (f, label) ->
                     FilterChip(
                         selected = d.filter == f,
                         onClick = { store.setFilter(f) },
@@ -159,7 +179,13 @@ private fun RootPage(store: DiscoverStore, d: DiscoverState, reachable: Boolean)
         }
         if (note != null) item { Text(note, style = MaterialTheme.typography.bodySmall, color = MousaTextDim, modifier = Modifier.padding(bottom = 8.dp)) }
         if (loadingLibrary) item { SkeletonShelf() }
-        items(shelves, key = { "${it.source}:${it.id}" }) { shelf -> ShelfSection(store, d, shelf) }
+        items(shelves, key = { if (it is Shelf) "${it.source}:${it.id}" else "popular:${(it as PopularRow).shelf.id}" }) { shelf ->
+            if (shelf is Shelf) ShelfSection(store, d, shelf) else PopularShelfSection(popular, shelf as PopularRow)
+        }
+        if (loadingPopular) {
+            item { SkeletonShelf() }
+            item { SkeletonShelf() }
+        }
         if (loadingYoutube) {
             item { SkeletonShelf() }
             item { SkeletonShelf() }
@@ -183,7 +209,7 @@ private fun RootPage(store: DiscoverStore, d: DiscoverState, reachable: Boolean)
 }
 
 @Composable
-private fun SkeletonShelf() {
+internal fun SkeletonShelf() {
     Column(Modifier.padding(vertical = 14.dp)) {
         Box(Modifier.width(160.dp).height(18.dp).clip(RoundedCornerShape(6.dp)).background(MousaSurfaceHigh))
         Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {

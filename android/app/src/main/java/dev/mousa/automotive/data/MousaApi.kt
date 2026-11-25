@@ -756,6 +756,32 @@ class MousaApi(private val settings: SettingsStore) {
     fun coverUrl(artUrl: String?, thumbnailUrl: String?): String? =
         if (artUrl != null) mediaUrl(artUrl) else thumbnailUrl
 
+    // ---- discover playlists / covers ----
+
+    /** `GET /api/discover/playlists`: the popular Spotify / YouTube Music shelves; always 200, `[]` when nothing is reachable (45 s timeout). */
+    suspend fun discoverPlaylists(): PopularShelvesResponse =
+        decode(execute("GET", "/api/discover/playlists", timeoutMs = 45_000))
+
+    /** `GET /api/discover/playlists/{source}/{id}`: one popular playlist's tracks; 502 `playlist_unavailable` when it cannot be read. */
+    suspend fun discoverPlaylist(source: String, id: String): PopularDetailResponse =
+        decode(execute("GET", "/api/discover/playlists/${encode(source)}/${encode(id)}", timeoutMs = 45_000))
+
+    /** `POST /api/import/jobs` with `{youtubePlaylistId}`: import a YouTube Music playlist (120 s timeout). */
+    suspend fun createYoutubePlaylistImport(youtubePlaylistId: String): CreatedImport {
+        val reply = send(request("/api/import/jobs", "POST", obj { put("youtubePlaylistId", youtubePlaylistId) }), 120_000)
+        val parsed = json.decodeFromString<CreateImportBody>(reply.text)
+        return CreatedImport(parsed.job, existing = reply.code == 200, upgraded = parsed.upgraded, added = parsed.added)
+    }
+
+    /** `POST /api/playlists/{id}/cover`: the picture itself is the body (a JPEG scaled to a square first). Answers the playlist. */
+    suspend fun uploadPlaylistCover(id: Long, image: ByteArray, mime: String = "image/jpeg"): Playlist =
+        decode(send(build("/api/playlists/$id/cover", "POST", image.toRequestBody(mime.toMediaType())), 60_000).text)
+
+    /** `DELETE /api/playlists/{id}/cover`: back to the source's picture (an imported playlist) or none. Answers the playlist. */
+    suspend fun resetPlaylistCover(id: Long): Playlist = mutate("DELETE", "/api/playlists/$id/cover")
+
+    // ---- end discover playlists / covers ----
+
     /** `GET /api/theme/backgrounds/{id}`: an uploaded background image. */
     fun backgroundUrl(id: String): String = url("/api/theme/backgrounds/${encode(id)}" + tokenSuffix("?"))
 

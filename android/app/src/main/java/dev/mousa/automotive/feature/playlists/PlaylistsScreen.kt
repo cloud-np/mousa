@@ -57,7 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.mousa.automotive.data.Playlist
 import dev.mousa.automotive.state.AppData
 import dev.mousa.automotive.state.LibraryEvents
-import dev.mousa.automotive.ui.Artwork
+import dev.mousa.automotive.ui.CoverArt
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaAccent
 import dev.mousa.automotive.ui.MousaAccentBright
@@ -209,8 +209,8 @@ fun PlaylistsScreen() {
                     .heightIn(min = Dims.rowHeight - 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val cover = container.api.mediaUrl(p.coverUrl)
-                if (cover != null) Artwork(cover, Dims.artSmall) else LetterCover(p.name, Dims.artSmall)
+                // ---- discover playlists / covers ---- its picture, else a generated cover
+                CoverArt(p.coverUrl, p.name, Dims.artSmall)
                 Column(Modifier.weight(1f).padding(start = 12.dp)) {
                     Text(
                         p.name,

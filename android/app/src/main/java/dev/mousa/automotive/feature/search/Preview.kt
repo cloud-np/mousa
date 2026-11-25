@@ -92,7 +92,8 @@ object Preview {
         }
         videoId = id
         status = PreviewStatus.Loading
-        exo.setMediaItem(MediaItem.fromUri(container.api.previewUrl(id)))
+        // Discover's Spotify rows pass Spotify's own 30-second clip, a URL, as the id (web preview.ts)
+        exo.setMediaItem(MediaItem.fromUri(if (id.startsWith("https://")) id else container.api.previewUrl(id)))
         exo.prepare()
         exo.play()
     }

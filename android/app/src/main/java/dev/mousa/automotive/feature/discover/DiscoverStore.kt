@@ -51,7 +51,7 @@ sealed interface DiscoverDetail {
     ) : DiscoverDetail
 }
 
-enum class DiscoverFilter { All, Library, Youtube }
+enum class DiscoverFilter { All, Library, Youtube, Popular } // Popular: discover playlists (PopularPlaylists.kt)
 
 data class DiscoverState(
     /** null until the first load */

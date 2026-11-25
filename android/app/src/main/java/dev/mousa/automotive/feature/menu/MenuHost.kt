@@ -50,6 +50,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.Refresh
+import dev.mousa.automotive.feature.playlists.rememberCoverPicker
+import dev.mousa.automotive.feature.playlists.resetPlaylistCover
+import dev.mousa.automotive.ui.CoverArt
+import dev.mousa.automotive.ui.isUploadedCover
 import dev.mousa.automotive.data.Playlist
 import dev.mousa.automotive.data.SearchResult
 import dev.mousa.automotive.feature.search.Preview
@@ -98,6 +104,8 @@ private fun SheetFrame(
     title: String,
     sub: String,
     art: String?,
+    /** a playlist's sheet: draws the generated cover for this title when [art] is null */
+    artTitle: String? = null,
     content: @Composable () -> Unit,
 ) {
     ModalBottomSheet(
@@ -111,7 +119,7 @@ private fun SheetFrame(
                 Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Artwork(art, Dims.artSmall)
+                if (artTitle != null) CoverArt(art, artTitle, Dims.artSmall) else Artwork(art, Dims.artSmall)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f)) {
                     Text(title, color = MousaText, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -260,6 +268,10 @@ private fun PlaylistMenuSheet(playlist: Playlist, actions: MenuActions) {
     var rename by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmRemoveDownloads by remember { mutableStateOf(false) }
+    // ---- discover playlists / covers ----
+    val container = LocalContainer.current
+    val pickCover = rememberCoverPicker(container, playlist.id) { Menus.dismiss() }
+    // ---- end discover playlists / covers ----
 
     // as the playlist page's Download button: stop while downloading, remove when all are here
     val listed = tracks
@@ -285,10 +297,16 @@ private fun PlaylistMenuSheet(playlist: Playlist, actions: MenuActions) {
             }
         }
         add(Entry("Rename", Icons.Filled.Edit, separatorBefore = playlist.trackCount > 0) { rename = true })
+        // ---- discover playlists / covers ----
+        add(Entry("Change cover", Icons.Filled.AddPhotoAlternate) { pickCover() })
+        if (isUploadedCover(playlist.coverUrl)) {
+            add(Entry("Reset cover", Icons.Filled.Refresh) { Menus.dismiss(); resetPlaylistCover(container, playlist.id) })
+        }
+        // ---- end discover playlists / covers ----
         add(Entry("Delete playlist", Icons.Filled.Delete, danger = true) { confirmDelete = true })
     }
     val songs = "${playlist.trackCount} song${if (playlist.trackCount == 1) "" else "s"}"
-    SheetFrame(title = playlist.name, sub = "Playlist · $songs", art = playlist.coverUrl?.let { LocalContainer.current.api.mediaUrl(it) }) {
+    SheetFrame(title = playlist.name, sub = "Playlist · $songs", art = playlist.coverUrl, artTitle = playlist.name) {
         EntryList(entries)
     }
     if (rename) {
