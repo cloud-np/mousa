@@ -6010,6 +6010,9 @@ button.msg-reaction-chip:hover {
 
 /* the composer: a centred card here, the usual bottom sheet on a phone */
 .gift-c-card {
+  /* the card's bottom padding: the sticky footer reaches over it, or the scrolling content
+     (the range picker's handles) shows through underneath the footer */
+  --gift-c-pad-b: 20px;
   position: relative;
   width: min(560px, 94vw);
   max-height: min(88vh, 900px);
@@ -6259,10 +6262,18 @@ button.gift-c-song:hover {
 .gift-c-range:not(:empty) {
   margin-top: 12px;
 }
+@media (max-width: 600px) {
+  /* the phone sheet's own bottom padding (.modal-card) */
+  .gift-c-card {
+    --gift-c-pad-b: calc(18px + var(--safe-bottom));
+  }
+}
 .gift-c-foot {
   position: sticky;
-  bottom: 0;
-  z-index: 1;
+  bottom: calc(-1 * var(--gift-c-pad-b));
+  z-index: 3;
+  margin-bottom: calc(-1 * var(--gift-c-pad-b));
+  padding-bottom: var(--gift-c-pad-b);
   display: flex;
   justify-content: flex-end;
   gap: 10px;
