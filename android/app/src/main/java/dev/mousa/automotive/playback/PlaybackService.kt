@@ -7,31 +7,43 @@ import androidx.annotation.OptIn
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSession.MediaItemsWithStartPosition
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionError
+import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
 import com.google.common.util.concurrent.ListenableFuture
 import dev.mousa.automotive.AppContainer
 import dev.mousa.automotive.MainActivity
 import dev.mousa.automotive.MousaApplication
+import dev.mousa.automotive.R
 import dev.mousa.automotive.data.ApiException
 import dev.mousa.automotive.data.PlayerState
 import dev.mousa.automotive.data.Track
+import dev.mousa.automotive.feature.queue.planQueueJump
+import dev.mousa.automotive.feature.queue.queueInPlayOrder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
 
 /**
  * The media session, and the library Android Auto browses.
  *
  * - On the phone it puts mousa in the notification and on the lock screen; in the car it is
- *   what Android Auto (and Android Automotive OS) lists as a media app: tabs for Recently
- *   played, Playlists and Songs, voice search ("play … on mousa"), and the now-playing
- *   screen with play/pause and next/previous.
+ *   what Android Auto (and Android Automotive OS) lists as a media app: tabs for Up next (the
+ *   queue: pick a song to jump to it), Recently played, Playlists and Songs, voice search
+ *   ("play … on mousa"), and the now-playing screen with previous / play / next, shuffle and
+ *   repeat, and the queue. The car's media app is usable while driving.
  * - Choosing a song starts that list on the server (as the web app does) and moves playback
  *   to this phone. The queue stays the server's: see [PlayerHolder].
  * - It keeps the server's event stream open while it runs, so the car follows changes made
@@ -59,14 +71,54 @@ class PlaybackService : MediaLibraryService() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        session = MediaLibrarySession.Builder(this, PlayerHolder.sessionPlayer(this), LibraryCallback())
+        val built = MediaLibrarySession.Builder(this, PlayerHolder.sessionPlayer(this), LibraryCallback())
             .setSessionActivity(sessionActivity)
+            .setCustomLayout(buttons(container.playerSync.state.value))
             .build()
             // Media3 shows the media notification (and starts the foreground service) for
             // the sessions it knows, and it learns of one when a controller connects. In
             // the car Android Auto connects; on the phone nothing does, so without this
             // the music played with no notification and nothing on the lock screen.
             .also { addSession(it) }
+        session = built
+
+        // the shuffle and repeat buttons show the mode they switch
+        scope.launch(Dispatchers.Main) {
+            container.playerSync.state
+                .map { (it?.shuffle == true) to (it?.repeat ?: "off") }
+                .distinctUntilChanged()
+                .collect { built.setCustomLayout(buttons(container.playerSync.state.value)) }
+        }
+    }
+
+    /** Shuffle and repeat on the car's now-playing screen (Android Auto shows custom actions there). */
+    private fun buttons(state: PlayerState?): List<CommandButton> {
+        val shuffle = state?.shuffle == true
+        val repeat = state?.repeat ?: "off"
+        return listOf(
+            CommandButton.Builder()
+                .setDisplayName(if (shuffle) "Shuffle on" else "Shuffle off")
+                .setIconResId(if (shuffle) R.drawable.ic_shuffle_on else R.drawable.ic_shuffle)
+                .setSessionCommand(SessionCommand(ACTION_SHUFFLE, Bundle.EMPTY))
+                .build(),
+            CommandButton.Builder()
+                .setDisplayName(
+                    when (repeat) {
+                        "all" -> "Repeat all"
+                        "one" -> "Repeat one"
+                        else -> "Repeat off"
+                    },
+                )
+                .setIconResId(
+                    when (repeat) {
+                        "all" -> R.drawable.ic_repeat_on
+                        "one" -> R.drawable.ic_repeat_one
+                        else -> R.drawable.ic_repeat
+                    },
+                )
+                .setSessionCommand(SessionCommand(ACTION_REPEAT, Bundle.EMPTY))
+                .build(),
+        )
     }
 
     override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaLibrarySession? = session
@@ -90,12 +142,62 @@ class PlaybackService : MediaLibraryService() {
 
     private inner class LibraryCallback : MediaLibrarySession.Callback {
 
+        override fun onConnect(session: MediaSession, controller: MediaSession.ControllerInfo): MediaSession.ConnectionResult {
+            // whoever connects (the car, the notification) follows the server from now on
+            container.playerSync.start()
+            val commands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
+                .add(SessionCommand(ACTION_SHUFFLE, Bundle.EMPTY))
+                .add(SessionCommand(ACTION_REPEAT, Bundle.EMPTY))
+                .build()
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+                .setAvailableSessionCommands(commands)
+                .setCustomLayout(buttons(container.playerSync.state.value))
+                .build()
+        }
+
+        override fun onCustomCommand(
+            session: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            customCommand: SessionCommand,
+            args: Bundle,
+        ): ListenableFuture<SessionResult> {
+            val state = container.playerSync.state.value
+            when (customCommand.customAction) {
+                ACTION_SHUFFLE -> container.playerSync.command("Shuffle") { setShuffle(state?.shuffle != true) }
+                ACTION_REPEAT -> {
+                    val next = when (state?.repeat ?: "off") {
+                        "off" -> "all"
+                        "all" -> "one"
+                        else -> "off"
+                    }
+                    container.playerSync.command("Repeat") { setRepeat(next) }
+                }
+                else -> return immediate(SessionResult(SessionError.ERROR_NOT_SUPPORTED))
+            }
+            return immediate(SessionResult(SessionResult.RESULT_SUCCESS))
+        }
+
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?,
-        ): ListenableFuture<LibraryResult<MediaItem>> =
-            immediate(LibraryResult.ofItem(folder(ROOT, "mousa"), params))
+        ): ListenableFuture<LibraryResult<MediaItem>> {
+            container.playerSync.start()
+            // the car (a legacy browser) reads search support and the list style from these
+            val rootParams = LibraryParams.Builder()
+                .setExtras(
+                    Bundle().apply {
+                        putBoolean(SEARCH_SUPPORTED, true)
+                        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+                        putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE, MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM)
+                    },
+                )
+                .setOffline(params?.isOffline == true)
+                .setRecent(params?.isRecent == true)
+                .setSuggested(params?.isSuggested == true)
+                .build()
+            return immediate(LibraryResult.ofItem(folder(ROOT, "mousa"), rootParams))
+        }
 
         override fun onGetChildren(
             session: MediaLibrarySession,
@@ -107,7 +209,7 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> = scope.future {
             try {
                 val children = children(parentId)
-                    ?: return@future LibraryResult.ofError(LibraryResult.RESULT_ERROR_BAD_VALUE)
+                    ?: return@future LibraryResult.ofError(SessionError.ERROR_BAD_VALUE)
                 LibraryResult.ofItemList(page(children, page, pageSize), params)
             } catch (error: Exception) {
                 failure(error)
@@ -121,12 +223,12 @@ class PlaybackService : MediaLibraryService() {
         ): ListenableFuture<LibraryResult<MediaItem>> {
             val item = when (mediaId) {
                 ROOT -> folder(ROOT, "mousa")
-                RECENT, PLAYLISTS, SONGS -> folder(mediaId, title(mediaId))
+                QUEUE, RECENT, PLAYLISTS, SONGS -> folder(mediaId, title(mediaId))
                 else -> null
             }
             return immediate(
                 if (item != null) LibraryResult.ofItem(item, null)
-                else LibraryResult.ofError(LibraryResult.RESULT_ERROR_NOT_SUPPORTED),
+                else LibraryResult.ofError(SessionError.ERROR_NOT_SUPPORTED),
             )
         }
 
@@ -203,11 +305,22 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun children(parentId: String): List<MediaItem>? {
         val api = container.api
         return when {
+            // the car shows these as tabs: four at most
             parentId == ROOT -> listOf(
+                folder(QUEUE, title(QUEUE)),
                 folder(RECENT, title(RECENT)),
                 folder(PLAYLISTS, title(PLAYLISTS)),
                 folder(SONGS, title(SONGS)),
             )
+
+            parentId == QUEUE -> {
+                // the song playing, then what comes next, in play order; picking one jumps to it
+                val state = container.playerSync.state.value ?: api.player().also { container.playerSync.publish(it) }
+                val view = queueInPlayOrder(state)
+                (listOfNotNull(view.current) + view.upcoming).take(QUEUE_LIMIT).map { item ->
+                    playable("$QUEUE_PREFIX${item.index}:${item.track.id}", item.track)
+                }
+            }
 
             parentId == RECENT -> api.recent(RECENT_LIMIT).tracks.map { playable("$RECENT_PREFIX${it.id}", it) }
 
@@ -253,6 +366,22 @@ class PlaybackService : MediaLibraryService() {
         val api = container.api
         val id = item.mediaId
         val state: PlayerState = when {
+            id.startsWith(QUEUE_PREFIX) -> {
+                // a song in the Up next tab: jump to it, as the app's queue screen does
+                val (queueIndex, trackId) = id.removePrefix(QUEUE_PREFIX).split(':').map { it.toLong() }
+                val current = container.playerSync.state.value ?: api.player()
+                if (current.track != null && current.queueIndex.toLong() == queueIndex) {
+                    if (current.isPlaying) current else api.play()
+                } else {
+                    val plan = planQueueJump(current, queueIndex.toInt()).getOrNull()
+                    if (plan == null) {
+                        api.playTrack(trackId)
+                    } else {
+                        api.playQueue(plan.trackIds, plan.context, startIndex = 0, keepOrder = true, queued = plan.queued)
+                    }
+                }
+            }
+
             id.startsWith(PLAYLIST_TRACK_PREFIX) -> {
                 val (playlistId, position, trackId) = id.removePrefix(PLAYLIST_TRACK_PREFIX).split(':')
                 val tracks = api.playlist(playlistId.toLong()).tracks
@@ -296,7 +425,7 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun trackIdOf(mediaId: String): Long? = when {
-        mediaId.startsWith(PLAYLIST_TRACK_PREFIX) || mediaId.startsWith(SONG_PREFIX) ->
+        mediaId.startsWith(PLAYLIST_TRACK_PREFIX) || mediaId.startsWith(SONG_PREFIX) || mediaId.startsWith(QUEUE_PREFIX) ->
             mediaId.substringAfterLast(':').toLongOrNull()
         mediaId.startsWith(RECENT_PREFIX) -> mediaId.removePrefix(RECENT_PREFIX).toLongOrNull()
         mediaId.startsWith(SEARCH_PREFIX) -> mediaId.removePrefix(SEARCH_PREFIX).toLongOrNull()
@@ -324,6 +453,7 @@ class PlaybackService : MediaLibraryService() {
         .build()
 
     private fun title(id: String) = when (id) {
+        QUEUE -> "Up next"
         RECENT -> "Recently played"
         PLAYLISTS -> "Playlists"
         SONGS -> "Songs"
@@ -341,9 +471,9 @@ class PlaybackService : MediaLibraryService() {
         PlayerHolder.log("browse failed: ${error.message}")
         // a missing or revoked device token: the car says "sign in", the phone's Settings fixes it
         val code = if (error is ApiException && error.status == 401) {
-            LibraryResult.RESULT_ERROR_SESSION_AUTHENTICATION_EXPIRED
+            SessionError.ERROR_SESSION_AUTHENTICATION_EXPIRED
         } else {
-            LibraryResult.RESULT_ERROR_IO
+            SessionError.ERROR_IO
         }
         return LibraryResult.ofError<T>(code)
     }
@@ -353,6 +483,7 @@ class PlaybackService : MediaLibraryService() {
 
     private companion object {
         const val ROOT = "root"
+        const val QUEUE = "queue"
         const val RECENT = "recent"
         const val PLAYLISTS = "playlists"
         const val SONGS = "songs"
@@ -362,6 +493,15 @@ class PlaybackService : MediaLibraryService() {
         const val SONG_PREFIX = "song:"
         const val RECENT_PREFIX = "recent:"
         const val SEARCH_PREFIX = "track:"
+        /** `qj:<queueIndex>:<trackId>`: an entry of the Up next tab. */
+        const val QUEUE_PREFIX = "qj:"
+        const val QUEUE_LIMIT = 100
+
+        const val ACTION_SHUFFLE = "dev.mousa.SHUFFLE"
+        const val ACTION_REPEAT = "dev.mousa.REPEAT"
+
+        /** The legacy browser root's "search supported" flag (Android Auto's search button). */
+        const val SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
 
         const val RECENT_LIMIT = 50
         const val SONGS_LIMIT = 500

@@ -528,10 +528,12 @@ phone as well (once). Android Auto then lists **mousa** among the car's media ap
 2. Android Auto hides apps that don't come from the Play Store until you allow them, once:
    Android Auto's settings → tap *Version* about ten times → ⋮ → *Developer settings* →
    **Unknown sources** on.
-3. In the car: Android Auto's media apps → **mousa**: *Recently played*, *Playlists* and
-   *Songs* to browse, the search button (or "Hey Google, play … on mousa"), and the
-   now-playing screen with play/pause and next/previous; the steering-wheel buttons work
-   too.
+3. In the car: Android Auto's media apps → **mousa**: *Up next* (the queue: pick a song to
+   jump to it), *Recently played*, *Playlists* and *Songs* to browse, the search button (or
+   "Hey Google, play … on mousa"), and the now-playing screen with previous / play / next,
+   shuffle and repeat, and the queue (pick a song there to jump to it too); the
+   steering-wheel buttons work too. The media app works while the car moves, so a passenger
+   can choose the music.
 
 The app is a device of your account like a browser tab, named "<phone model> · app" in the
 device picker. Choosing a song in the car, or pressing play there, moves playback to it, so
@@ -951,16 +953,20 @@ How it plays (`android/app/src/main/java/dev/mousa/automotive/playback/`):
 - **What the car presses becomes a server call.** The session wraps ExoPlayer in a
   `ForwardingPlayer`: play → `play` (or `transfer` with `play: true` when another device
   plays: play in the car means "here"), pause → `pause` with the position, next/previous →
-  `next`/`previous`, scrubbing → `seek`. Jumping to another queue entry is not offered.
+  `next`/`previous`, scrubbing → `seek`, a song picked in the car's queue → the same jump as
+  the queue screen (`feature/queue/QueueJump.kt`: the queue rebuilt from that song in play
+  order, the user's queued songs kept next), shuffle and repeat → `shuffle` / `repeat`.
 - **What only the player knows goes back:** a song that ended on its own → `/finished`
   (never `next`), the real position once audio starts → `/sync`, a pause the system imposed
   (headphones out, another app took the audio focus) → `pause`. A song that fails to play is
   skipped, up to three in a row, then playback pauses. Every such event also goes to
   `/api/client-log` (`[playback]` in the server log, see docs/PLAYBACK.md).
 - **The library for the car** (`PlaybackService`, a Media3 `MediaLibraryService`): tabs
-  *Recently played* (`/api/recent`), *Playlists* and *Songs* (the first 500 of
-  `/api/tracks`), and search over the library (`/api/tracks?q=`), which voice search uses
-  too. Choosing a song plays its list from it (`play` with `trackIds`), then moves
+  *Up next* (the queue from the current song, in play order), *Recently played*
+  (`/api/recent`), *Playlists* and *Songs* (the first 500 of `/api/tracks`), and search over
+  the library (`/api/tracks?q=`), which voice search uses too. Shuffle and repeat are custom
+  buttons on the now-playing screen, showing the mode they switch. Covers reach the car
+  through `ArtworkProvider`, because Android Auto only loads `content://` images. Choosing a song plays its list from it (`play` with `trackIds`), then moves
   playback to the phone. A revoked token is reported to the car as "sign in again".
 
 The manifest's `com.google.android.gms.car.application` entry (`res/xml/automotive_app_desc.xml`,
@@ -995,8 +1001,11 @@ Android SDK 35) under `~/.local/share/mousa-android` — no root and no system
 packages required. Override the location with `MOUSA_ANDROID_HOME`.
 
 For Android Automotive OS the same APK declares `android.hardware.type.automotive`
-(not required, so phones install it too) and `android:appCategory="audio"`, and its UI is
-sized for a car screen (large targets, D-pad focusable). `usesCleartextTraffic` stays on for
+(not required, so phones install it too), `android:appCategory="audio"` and the
+`com.android.automotive` media entry, and its UI is sized for a car screen (large targets,
+D-pad focusable). Its screen is marked `distractionOptimized`, so the car does not block it
+while driving — some cars honour that only for apps installed from the Play Store, but the
+car's media app (the `MediaLibraryService` above) works while driving either way. `usesCleartextTraffic` stays on for
 a plain-HTTP server on the LAN; the default server is `https://music.cloud-np.eu`.
 
 The app cannot run a browser sign-in, so it authenticates with a [device token](#small-auth),
