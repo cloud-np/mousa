@@ -54,6 +54,7 @@ import {
 import { db, getSetting, setSetting, tx } from "./db.ts";
 import { log } from "./util.ts";
 import { purgeUserSocial } from "./social.ts";
+import { purgeUserGifts } from "./gifts.ts";
 
 /**
  * Identity used when a request carries no usable account: anonymous callers, plain curl,
@@ -318,6 +319,8 @@ export function transferOwnership(fromUserId: string, toUserId: string): void {
     db.query("UPDATE playlists SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
     // ---- friends & sharing ----
     purgeUserSocial(fromUserId, { hidePlaylists: false });
+    // ---- song gifts ---- (a guest has no friends, so normally none; gone with the friendships)
+    purgeUserGifts(fromUserId);
     db.query("UPDATE play_history SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
     db.query("UPDATE device_tokens SET user_id = ? WHERE user_id = ?").run(toUserId, fromUserId);
     // in-flight imports: the finished track must land in the playlist the new owner now has

@@ -9,6 +9,8 @@ import dev.mousa.automotive.feature.friends.FriendsScreen
 import dev.mousa.automotive.feature.home.HomeScreen
 import dev.mousa.automotive.feature.imports.ImportScreen
 import dev.mousa.automotive.feature.library.LibraryScreen
+import dev.mousa.automotive.feature.messages.MessageThreadScreen
+import dev.mousa.automotive.feature.messages.MessagesScreen
 import dev.mousa.automotive.feature.nowplaying.NowPlayingScreen
 import dev.mousa.automotive.feature.playlists.PlaylistScreen
 import dev.mousa.automotive.feature.playlists.PlaylistsScreen
@@ -30,6 +32,8 @@ fun RouteHost(route: Route) {
         Route.Downloads -> DownloadsScreen()
         Route.Theme -> ThemeScreen()
         Route.Friends -> FriendsScreen() // ---- friends & sharing ----
+        Route.Messages -> MessagesScreen() // ---- song gifts ----
+        is Route.MessageThread -> MessageThreadScreen(route.userId, route.name)
         Route.Queue -> QueueScreen()
         Route.NowPlaying -> NowPlayingScreen()
         Route.Account -> AccountScreen()

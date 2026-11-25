@@ -27,6 +27,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -57,6 +59,9 @@ import dev.mousa.automotive.MousaApplication
 import dev.mousa.automotive.feature.account.SignInScreen
 import dev.mousa.automotive.feature.menu.MenuHost
 import dev.mousa.automotive.feature.nowplaying.MiniPlayer
+import dev.mousa.automotive.state.FriendsData
+import dev.mousa.automotive.state.GiftsData
+import dev.mousa.automotive.feature.gifts.GiftHost
 import dev.mousa.automotive.ui.nav.LocalContainer
 import dev.mousa.automotive.ui.nav.LocalNavigator
 import dev.mousa.automotive.ui.nav.Navigator
@@ -123,6 +128,7 @@ fun AppRoot(car: @Composable () -> Unit) {
                 car()
             }
             MenuHost()
+            GiftHost() // ---- song gifts ---- the composer, the reveal and the "sent you a song" banner
             SnackbarHost(
                 snackbar,
                 snackbar = { data ->
@@ -153,7 +159,8 @@ private val tabs = listOf(
 
 /** The views that sit under Your Library and show a back arrow (SUB_VIEWS in mobile.ts). */
 private fun isSubView(route: Route) = route is Route.Playlist || route == Route.Library ||
-    route == Route.Import || route == Route.Downloads || route == Route.Theme || route == Route.Friends
+    route == Route.Import || route == Route.Downloads || route == Route.Theme || route == Route.Friends ||
+    route == Route.Messages || route is Route.MessageThread
 
 private fun greeting(): String {
     val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
@@ -176,6 +183,8 @@ private fun titleOf(route: Route): String = when (route) {
     Route.Downloads -> "Downloads"
     Route.Theme -> "Theme"
     Route.Friends -> "Friends"
+    Route.Messages -> "Messages" // ---- song gifts ----
+    is Route.MessageThread -> route.name
     else -> ""
 }
 
@@ -189,6 +198,8 @@ private fun PhoneShell(navigator: Navigator) {
     val base = stack.lastOrNull { !it.overlay } ?: Route.Home
     val overlay = stack.last().takeIf { it.overlay }
     val activeTab = Navigator.tabOf(base)
+    val friends by FriendsData.overview.collectAsStateWithLifecycle()
+    val gifts by GiftsData.overview.collectAsStateWithLifecycle() // ---- song gifts ----
 
     Box(Modifier.fillMaxSize()) {
         Column(
@@ -210,7 +221,24 @@ private fun PhoneShell(navigator: Navigator) {
                     NavigationBarItem(
                         selected = activeTab == tab.route,
                         onClick = { navigator.tab(tab.route) },
-                        icon = { Icon(tab.icon, contentDescription = null) },
+                        icon = {
+                            // friend requests waiting and songs not opened yet: a count on Your Library (the
+                            // Friends and Messages rows inside say the rest)
+                            val requests = if (tab.route == Route.Playlists) friends?.incoming?.size ?: 0 else 0
+                            val unopened = if (tab.route == Route.Playlists) gifts?.unopened ?: 0 else 0
+                            val waiting = requests + unopened
+                            if (waiting > 0) {
+                                val said = listOfNotNull(
+                                    "$requests friend request${if (requests == 1) "" else "s"}".takeIf { requests > 0 },
+                                    "$unopened unopened song${if (unopened == 1) "" else "s"}".takeIf { unopened > 0 },
+                                ).joinToString(", ")
+                                BadgedBox(badge = {
+                                    Badge(containerColor = MousaAccentBright) { Text(if (waiting > 9) "9+" else "$waiting") }
+                                }) { Icon(tab.icon, contentDescription = said) }
+                            } else {
+                                Icon(tab.icon, contentDescription = null)
+                            }
+                        },
                         label = { Text(tab.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MousaAccentBright,

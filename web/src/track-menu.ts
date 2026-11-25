@@ -53,6 +53,8 @@ export function trackMenuEntries(track: Track, place: TrackPlace = {}): MenuEntr
     entries.push({ label: "Remove from queue", icon: "close", action: "remove-queue", data: { index: place.queueIndex } });
   }
   if (track.artist) entries.push(SEPARATOR, { label: `Play ${track.artist}`, icon: "person", action: "play-artist", data: { artist: track.artist } });
+  // ---- song gifts ---- always offered: the composer explains when there is nobody to send to yet
+  if (!track.missing) entries.push(SEPARATOR, { label: "Send to a friend…", icon: "heart", action: "msg-compose-track", data: { track: id } });
   // this device only: the song stays in the library. Stored once, so it is downloaded (or not)
   // in every playlist that holds it
   if (place.stored) entries.push(SEPARATOR, { label: "Remove download", icon: "cloudOff", action: "remove-download", data: { id } });

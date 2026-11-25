@@ -58,6 +58,8 @@ import dev.mousa.automotive.ui.CoverArt
 import dev.mousa.automotive.ui.isUploadedCover
 import dev.mousa.automotive.data.Playlist
 import dev.mousa.automotive.feature.friends.FriendsActions
+import dev.mousa.automotive.feature.gifts.GiftUi
+import androidx.compose.material.icons.filled.FavoriteBorder
 import dev.mousa.automotive.feature.friends.ShareDialog
 import dev.mousa.automotive.feature.friends.editable
 import dev.mousa.automotive.feature.friends.editablePlaylists
@@ -177,6 +179,10 @@ private fun TrackMenuSheet(track: Track, context: TrackMenuContext, actions: Men
         add(Entry("Play next", Icons.Filled.QueueMusic) { Menus.dismiss(); actions.queueNext(track.id) })
         add(Entry("Add to queue", Icons.Filled.PlaylistAdd) { Menus.dismiss(); actions.queueAdd(track.id) })
         add(Entry("Add to playlist", Icons.Filled.Add, separatorBefore = true) { Menus.pickPlaylist(listOf(track.id)) })
+        // ---- song gifts ----
+        if (!track.missing) {
+            add(Entry("Send to a friend…", Icons.Filled.FavoriteBorder) { Menus.dismiss(); GiftUi.compose(track = track) })
+        }
         context.playlistId?.let { pid ->
             add(Entry("Remove from this playlist", Icons.Filled.Close) { Menus.dismiss(); actions.removeFromPlaylist(pid, track.id) })
         }

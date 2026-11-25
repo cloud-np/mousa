@@ -13,6 +13,7 @@ import { handleApi } from "../src/api.ts";
 import { createDeviceToken, ensureAuthTables, transferOwnership } from "../src/auth.ts";
 import { createPlaylist, deletePlaylist, getPlaylist, listPlaylists, syncManifest } from "../src/playlists.ts";
 import * as social from "../src/social.ts";
+import { subscribe, type PlayerFrame } from "../src/player.ts";
 import { libraryShelves } from "../src/discover.ts";
 
 await ensureAuthTables();
@@ -141,6 +142,41 @@ describe("friend requests", () => {
     expect((await call(b, "DELETE", `/api/friends/${a.id}`)).status).toBe(200);
     expect(social.areFriends(a.id, b.id)).toBe(false);
     expect((await call(b, "DELETE", `/api/friends/${a.id}`)).status).toBe(404);
+  });
+});
+
+describe("live friends frames", () => {
+  /** Count the `friends` frames each account's open streams receive while `fn` runs. */
+  async function framesDuring(accounts: Account[], fn: () => Promise<void>): Promise<number[]> {
+    const counts = accounts.map(() => 0);
+    const leave = accounts.map((a, i) => subscribe(a.id, (f: PlayerFrame) => void (f.kind === "friends" && counts[i]!++)));
+    try {
+      await fn();
+    } finally {
+      for (const l of leave) l();
+    }
+    return counts;
+  }
+
+  test("request, accept, decline and unfriend tell both sides; a stranger hears nothing", async () => {
+    const alice = addUser("Alice");
+    const bob = addUser("Bob");
+    const carol = addUser("Carol");
+    let requestId = 0;
+    expect(
+      await framesDuring([alice, bob, carol], async () => {
+        const res = await call(alice, "POST", "/api/friends/requests", { userId: bob.id });
+        expect(res.status).toBe(201);
+        requestId = res.body.person.requestId;
+      }),
+    ).toEqual([1, 1, 0]);
+    expect(await framesDuring([alice, bob], async () => void (await call(bob, "POST", `/api/friends/requests/${requestId}/accept`)))).toEqual([1, 1]);
+    expect(await framesDuring([alice, bob], async () => void (await call(alice, "DELETE", `/api/friends/${bob.id}`)))).toEqual([1, 1]);
+
+    const sent = (await call(carol, "POST", "/api/friends/requests", { userId: alice.id })).body.person.requestId;
+    expect(await framesDuring([alice, carol], async () => void (await call(alice, "POST", `/api/friends/requests/${sent}/decline`)))).toEqual([1, 1]);
+    // a refused call (no such request) tells nobody
+    expect(await framesDuring([alice, carol], async () => void (await call(alice, "POST", `/api/friends/requests/${sent}/accept`)))).toEqual([0, 0]);
   });
 });
 

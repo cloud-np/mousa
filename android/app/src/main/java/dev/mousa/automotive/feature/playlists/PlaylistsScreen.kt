@@ -61,6 +61,8 @@ import dev.mousa.automotive.ui.CoverArt
 import dev.mousa.automotive.feature.friends.byOwner
 import dev.mousa.automotive.state.FriendsData
 import androidx.compose.material.icons.filled.Group
+import dev.mousa.automotive.state.GiftsData
+import androidx.compose.material.icons.filled.Favorite
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaAccent
 import dev.mousa.automotive.ui.MousaAccentBright
@@ -161,6 +163,14 @@ fun PlaylistsScreen() {
                     if (waiting > 0) "$waiting request${if (waiting == 1) "" else "s"} waiting" else "Share playlists with people here",
                     badge = waiting,
                 ) { nav.open(Route.Friends) }
+                // ---- song gifts ----
+                val unopened = GiftsData.overview.collectAsStateWithLifecycle().value?.unopened ?: 0
+                ShortcutRow(
+                    Icons.Filled.Favorite,
+                    "Messages",
+                    if (unopened > 0) "$unopened new song${if (unopened == 1) "" else "s"} for you" else "Songs you and your friends sent",
+                    badge = unopened,
+                ) { nav.open(Route.Messages) }
                 ShortcutRow(Icons.Filled.Palette, "Theme", "Colours and background") { nav.open(Route.Theme) }
             }
         }

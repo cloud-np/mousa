@@ -32,6 +32,22 @@ export async function loadFriends(): Promise<void> {
   }
 }
 
+/**
+ * The server said my friends or requests changed (live.ts): reload, and say so when someone
+ * new is asking — the nav badge alone is easy to miss.
+ */
+export async function friendsChanged(): Promise<void> {
+  const before = getState().friends.overview;
+  const known = new Set(before?.incoming.map((p) => p.id) ?? []);
+  await loadFriends();
+  if (!before) return; // nothing to compare with (the first load is still on its way)
+  const fresh = (getState().friends.overview?.incoming ?? []).filter((p) => !known.has(p.id));
+  if (fresh.length === 1) toast(`${fresh[0]!.name} wants to be friends`);
+  else if (fresh.length > 1) toast(`${fresh.length} new friend requests`);
+  // the "Add a friend" results show each person's relationship: keep them true
+  await refreshSearch();
+}
+
 let searchTimer = 0;
 let searchSeq = 0;
 

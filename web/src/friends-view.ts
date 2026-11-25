@@ -23,8 +23,8 @@ export function currentSearch(): string {
   return searchText;
 }
 
-/** A small round picture of someone: their image, or their initial. */
-function avatar(person: { name: string; image: string | null }): string {
+/** A small round picture of someone: their image, or their initial (the Messages view uses it too). */
+export function avatar(person: { name: string; image: string | null }): string {
   return person.image
     ? `<img class="fr-avatar" src="${esc(person.image)}" alt="" loading="lazy" referrerpolicy="no-referrer">`
     : `<span class="fr-avatar fr-avatar-fallback" aria-hidden="true">${esc((person.name.trim()[0] ?? "?").toUpperCase())}</span>`;
@@ -154,7 +154,8 @@ export function renderFriendsView(state: AppState): string {
                 personRow(
                   p,
                   p.email ?? "",
-                  `<button class="btn small danger" data-action="fr-unfriend" data-user="${esc(p.id)}" data-name="${esc(p.name)}">Unfriend</button>`,
+                  `<button class="btn small primary" data-action="msg-compose" data-user="${esc(p.id)}">${icon("heart")}<span>Send a song</span></button>
+                   <button class="btn small danger" data-action="fr-unfriend" data-user="${esc(p.id)}" data-name="${esc(p.name)}">Unfriend</button>`,
                 ),
               )
               .join("")}</ul>`

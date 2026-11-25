@@ -106,6 +106,17 @@ CREATE TABLE IF NOT EXISTS play_history (
   played_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS play_history_idx ON play_history(played_at DESC);
+-- one account's plays over a period (the Rewind page, the per-account trim in recordPlay)
+CREATE INDEX IF NOT EXISTS play_history_user_idx ON play_history(user_id, played_at);
+
+-- An artist's genres (genres.ts): MusicBrainz's tags folded into broad genres, as
+-- {"metal":0.7,"rock":0.3}; '{}' when nothing is known. Keyed by the lower-cased name.
+CREATE TABLE IF NOT EXISTS artist_genres (
+  artist_key  TEXT PRIMARY KEY,
+  genres_json TEXT NOT NULL,
+  source      TEXT NOT NULL DEFAULT 'musicbrainz',
+  fetched_at  INTEGER NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS player_state (
   id            INTEGER PRIMARY KEY CHECK (id = 1),
@@ -340,6 +351,30 @@ CREATE TABLE IF NOT EXISTS playlist_follows (
   PRIMARY KEY (user_id, playlist_id)
 );
 CREATE INDEX IF NOT EXISTS playlist_follows_playlist_idx ON playlist_follows(playlist_id);
+
+-- ---- song gifts ----
+-- A song one account sent another (gifts.ts). Sealed until the recipient opens it
+-- (opened_at); the reaction is one emoji. emojis is a JSON array of up to three; start_ms /
+-- end_ms the part to play (null = from the start / to the end). Unfriending keeps the rows;
+-- deleting the track takes them with it. user ids are better-auth's (TEXT, no FK).
+CREATE TABLE IF NOT EXISTS gifts (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  sender_id    TEXT NOT NULL,
+  recipient_id TEXT NOT NULL,
+  track_id     INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+  theme        TEXT NOT NULL,
+  emojis       TEXT NOT NULL DEFAULT '[]',
+  note         TEXT NOT NULL DEFAULT '',
+  start_ms     INTEGER,
+  end_ms       INTEGER,
+  created_at   INTEGER NOT NULL,
+  opened_at    INTEGER,
+  reaction     TEXT,
+  reacted_at   INTEGER
+);
+CREATE INDEX IF NOT EXISTS gifts_recipient_idx ON gifts(recipient_id, created_at);
+CREATE INDEX IF NOT EXISTS gifts_sender_idx ON gifts(sender_id, created_at);
+CREATE INDEX IF NOT EXISTS gifts_track_idx ON gifts(track_id);
 `;
 
 db.exec(SCHEMA);

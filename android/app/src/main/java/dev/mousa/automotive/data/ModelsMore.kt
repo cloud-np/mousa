@@ -114,6 +114,12 @@ sealed interface PlayerEvent {
 
     /** The web client build the server hands out now, said on every open. */
     data class Hello(val build: String) : PlayerEvent
+
+    /** The account's friends or friend requests changed: reload GET /api/friends. */
+    data object Friends : PlayerEvent
+
+    /** ---- song gifts ---- something happened to a gift involving me: reload GET /api/gifts. */
+    data class Gifts(val event: GiftEvent) : PlayerEvent
 }
 
 @Serializable

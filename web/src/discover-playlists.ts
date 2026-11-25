@@ -57,14 +57,15 @@ export async function loadPopular(gen: number): Promise<void> {
   }
   patch({ popularLoading: true });
   try {
-    const { shelves } = await api.discoverPlaylists<{ id: string; title: string; subtitle: string | null; cards: PopularCard[] }>();
+    const { shelves } = await api.discoverPlaylists<{ id: string; title: string; subtitle: string | null; cards: PopularCard[]; order?: number }>();
     if (gen !== discoverGeneration()) return;
     const popular: DiscoverShelf[] = shelves.map((s, i) => ({
       id: `popular-${s.id}`,
       title: s.title,
       subtitle: s.subtitle,
       source: "popular",
-      order: HEADLINE_ORDER[s.id] ?? ORDER_BASE + i,
+      // the server moves a shelf for the account's taste ("Picked for your taste" up, the charts down)
+      order: s.order ?? HEADLINE_ORDER[s.id] ?? ORDER_BASE + i,
       layout: "popular",
       cards: s.cards,
     }));

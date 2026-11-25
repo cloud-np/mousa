@@ -18,7 +18,9 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import dev.mousa.automotive.feature.gifts.GiftActions
 import dev.mousa.automotive.playback.PlaybackService
+import dev.mousa.automotive.state.GiftNotifications
 import dev.mousa.automotive.ui.AppRoot
 import dev.mousa.automotive.ui.Dims
 import dev.mousa.automotive.ui.MousaBackground
@@ -52,6 +54,7 @@ class MainActivity : ComponentActivity() {
         // make sure the MediaSession exists so the car's media panel can see us
         startService(Intent(this, PlaybackService::class.java))
         playFromVoice(intent)
+        if (savedInstanceState == null) openGift(intent)
 
         setContent {
             MousaTheme {
@@ -65,6 +68,15 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         playFromVoice(intent)
+        openGift(intent)
+    }
+
+    /** ---- song gifts ---- the "sent you a song" notification was tapped: open that gift. */
+    private fun openGift(intent: Intent?) {
+        if (intent?.action != GiftNotifications.ACTION_OPEN) return
+        val id = intent.getLongExtra(GiftNotifications.EXTRA_GIFT, -1L)
+        if (id < 0) return
+        GiftActions((application as MousaApplication).container).openFromNotification(id)
     }
 
     /**

@@ -30,6 +30,7 @@ import {
   getPlaylistAddedAt,
   getPlaylistTracks,
   listPlaylists,
+  personRef,
   removeTrackFromPlaylist,
   reorderPlaylist,
   syncManifest,
@@ -79,7 +80,9 @@ import {
 import { searchYtMusic, suggest } from "./ytmusic.ts";
 import { isTrackSortKey, TRACK_SORT_KEYS } from "./track-sort.ts";
 import { libraryShelves, moodPage, youtubeList, youtubeShelves } from "./discover.ts";
-import { isPlaylistId, playlistDetail, popularPlaylistShelves, resolveYoutubePlaylist, type PlaylistSource } from "./discover-playlists.ts";
+import { isPlaylistId, playlistDetail, popularPlaylistShelves, rankForTaste, resolveYoutubePlaylist, type PlaylistSource } from "./discover-playlists.ts";
+import { tasteOf } from "./genres.ts";
+import { REWIND_RANGES, rewind, type RewindRange } from "./rewind.ts";
 import { MAX_COVER_BYTES, playlistCoverFile, removePlaylistCover, resetPlaylistCover, setPlaylistCover } from "./playlist-covers.ts";
 import {
   hasSpotifyCredentials,
@@ -92,6 +95,7 @@ import {
 } from "./spotify.ts";
 import { ytDlpVersion } from "./ytdlp.ts";
 import * as social from "./social.ts";
+import * as gifts from "./gifts.ts";
 import { canonicalUrl, readSpotifyRef } from "./spotify.ts";
 import {
   beginSpotifyConnect,
@@ -568,7 +572,22 @@ on("GET", "/api/discover/mood", async ({ url, userId }) => {
  * Popular Spotify and YouTube Music playlists, as shelves of cards. Its own request (Discover
  * loads it after the rest), cached for hours; a source that fails just has no shelves.
  */
-on("GET", "/api/discover/playlists", async () => json({ shelves: await popularPlaylistShelves() }));
+on("GET", "/api/discover/playlists", async ({ userId }) =>
+  // the same cached playlists for everyone, put in this account's order
+  json({ shelves: rankForTaste(await popularPlaylistShelves(), tasteOf(userId)) }),
+);
+
+// ---- taste and Rewind (server/src/genres.ts, server/src/rewind.ts): this account's own only ----
+
+/** The genres this account listens to, as Home shows them. */
+on("GET", "/api/taste", ({ userId }) => json(tasteOf(userId)));
+
+/** This account's listening over a period: top songs, artists, genres, when it listens. */
+on("GET", "/api/rewind", ({ url, userId }) => {
+  const raw = url.searchParams.get("range") ?? "year";
+  if (!REWIND_RANGES.includes(raw as RewindRange)) fail(400, "invalid_field", `range must be one of ${REWIND_RANGES.join(", ")}`);
+  return json(rewind(userId, raw as RewindRange, { tzOffsetMin: intParam(url, "tz", 0) }));
+});
 
 /** One of them for a preview: its tracks, marked with what this account already has. */
 on("GET", "/api/discover/playlists/:source/:id", async ({ params, userId }) => {
@@ -779,16 +798,23 @@ on("POST", "/api/friends/requests", async ({ req, userId }) => {
     email: body.email === undefined || body.email === null ? undefined : asString(body.email, "email"),
   };
   if (!target.userId && !target.email) fail(400, "invalid_body", "pass userId or email");
-  return json(social.requestFriend(userId, target), { status: 201 });
+  const result = social.requestFriend(userId, target);
+  // the other side's open apps show the request (or the new friend) without a reload
+  player.notifyFriends(userId, result.person.id);
+  return json(result, { status: 201 });
 });
 
 on("POST", "/api/friends/requests/:id/accept", ({ params, userId }) => {
+  const parties = social.requestParties(Number(params.id));
   if (!social.acceptRequest(userId, Number(params.id))) fail(404, "not_found", "no such request for you to accept");
+  if (parties) player.notifyFriends(...parties);
   return json({ ok: true });
 });
 
 const declineRequest: Handler = ({ params, userId }) => {
+  const parties = social.requestParties(Number(params.id));
   if (!social.dropRequest(userId, Number(params.id))) fail(404, "not_found", "no such pending request");
+  if (parties) player.notifyFriends(...parties);
   return json({ ok: true });
 };
 on("POST", "/api/friends/requests/:id/decline", declineRequest);
@@ -796,6 +822,7 @@ on("DELETE", "/api/friends/requests/:id", declineRequest);
 
 on("DELETE", "/api/friends/:userId", ({ params, userId }) => {
   if (!social.unfriend(userId, params.userId as string)) fail(404, "not_found", "you are not friends");
+  player.notifyFriends(userId, params.userId as string);
   return json({ ok: true });
 });
 
@@ -837,6 +864,52 @@ on("GET", "/api/users/:id/playlists", ({ params, userId }) => {
   const person = social.listPeople(userId).find((p) => p.id === id) ?? null;
   if (id !== userId && !person) fail(404, "not_found", "no such person");
   return json({ person, playlists: social.listUserPlaylists(userId, id) });
+});
+
+// ---- song gifts ----
+// Documented in docs/API.md ("Song gifts"). Logic and rules live in gifts.ts; the other side
+// hears about each change live (`event: gifts` on /api/player/events).
+
+function giftIdParam(raw: string | undefined): number {
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) fail(404, "not_found", "gift not found");
+  return id;
+}
+
+on("GET", "/api/gifts", ({ url, userId }) => json(gifts.listGifts(userId, url.searchParams.get("with"))));
+
+on("POST", "/api/gifts", async ({ req, userId }) => {
+  const gift = gifts.sendGift(userId, await readJson(req));
+  player.notifyGifts(gift.to.id, { type: "received", giftId: gift.id, by: gift.from });
+  return json(gift, { status: 201 });
+});
+
+on("POST", "/api/gifts/:id/open", ({ params, userId }) => {
+  const opened = gifts.openGift(userId, giftIdParam(params.id));
+  if (!opened) fail(404, "not_found", "gift not found");
+  const { gift, firstOpen } = opened;
+  if (firstOpen) player.notifyGifts(gift.from.id, { type: "opened", giftId: gift.id, by: gift.to });
+  return json(gift);
+});
+
+on("PUT", "/api/gifts/:id/reaction", async ({ req, params, userId }) => {
+  const id = giftIdParam(params.id);
+  const body = await readJson(req);
+  if (!("emoji" in body)) fail(400, "invalid_field", "emoji must be one emoji, or null");
+  const reacted = gifts.reactToGift(userId, id, body.emoji);
+  if (!reacted) fail(404, "not_found", "gift not found");
+  const { gift, firstOpen, changed } = reacted;
+  if (firstOpen) player.notifyGifts(gift.from.id, { type: "opened", giftId: gift.id, by: gift.to });
+  if (changed) player.notifyGifts(gift.from.id, { type: "reacted", giftId: gift.id, by: gift.to });
+  return json(gift);
+});
+
+on("DELETE", "/api/gifts/:id", ({ params, userId }) => {
+  const result = gifts.unsendGift(userId, giftIdParam(params.id));
+  if (result === "not_found") fail(404, "not_found", "gift not found");
+  if (result === "opened") fail(409, "already_opened", "it was already opened");
+  player.notifyGifts(result.recipientId, { type: "unsent", giftId: Number(params.id), by: personRef(userId) });
+  return json({ ok: true });
 });
 
 // ---------------------------------------------------------------- offline sync
@@ -1385,6 +1458,8 @@ on("GET", "/api/player/events", ({ req, url, userId }) => {
       const send = (frame: player.PlayerFrame) => {
         if (frame.kind === "clock") event("clock", frame.clock);
         else if (frame.kind === "devices") event("devices", frame.devices);
+        else if (frame.kind === "friends") event("friends", {});
+        else if (frame.kind === "gifts") event("gifts", frame.event);
         else event("state", frame.state);
       };
       // EventSource sends no custom headers: the device names itself in the query

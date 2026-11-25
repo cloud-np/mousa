@@ -28,6 +28,8 @@ import androidx.compose.runtime.getValue
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.shape.CircleShape
 import dev.mousa.automotive.state.FriendsData
+import dev.mousa.automotive.state.GiftsData
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,6 +67,14 @@ fun NavRail(current: Route, onSelect: (Route) -> Unit) {
         // ---- friends & sharing ---- (the badge counts requests waiting for an answer)
         val friends by FriendsData.overview.collectAsState()
         NavItem("Friends", Icons.Filled.Group, current == Route.Friends, badge = friends?.incoming?.size ?: 0) { onSelect(Route.Friends) }
+        // ---- song gifts ---- (the badge counts songs not opened yet)
+        val gifts by GiftsData.overview.collectAsState()
+        NavItem(
+            "Messages",
+            Icons.Filled.Favorite,
+            current == Route.Messages || current is Route.MessageThread,
+            badge = gifts?.unopened ?: 0,
+        ) { onSelect(Route.Messages) }
         NavItem("Queue", Icons.AutoMirrored.Filled.QueueMusic, current == Route.Queue) { onSelect(Route.Queue) }
         NavItem("Account", Icons.Filled.Person, current == Route.Account) { onSelect(Route.Account) }
     }

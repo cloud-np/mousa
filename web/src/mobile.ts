@@ -22,6 +22,7 @@
  * The actions on the sheet are the ordinary data-action buttons, handled by main.ts. Wider
  * screens never see any of this: the CSS keeps it hidden and the handlers check isPhone().
  */
+import { greeting } from "./home-view.ts";
 import { coverUrl, type Track } from "./api.ts";
 import { GUARD, planPop, planSync, readEntry, rootBackStep, type BackEntry } from "./back-history.ts";
 import { handheld, isThisDevice } from "./device.ts";
@@ -30,13 +31,16 @@ import { MENU_TARGETS, openMenuFor } from "./menu.ts";
 import { pickAdjacent } from "./play-order.ts";
 import { getState, setState, subscribe, toast, type AppState, type StateKey } from "./store.ts";
 import { closeModal, esc, icon, setHtml } from "./ui.ts";
+import { countUnopened } from "./gift-threads.ts";
+import { messagesTitle } from "./messages-view.ts";
+import { closeGiftReveal, GIFT_REVEAL_EVENT, giftRevealOpen } from "./gift-reveal.ts";
 
 const phoneQuery = window.matchMedia("(max-width: 767px)");
 export const isPhone = (): boolean => phoneQuery.matches;
 
 /** The views under the Your Library tab (with a back arrow to it, except the tab's own). */
-const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme", "friends"]);
-const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme", "friends"]);
+const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme", "friends", "rewind", "messages"]);
+const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme", "friends", "rewind", "messages"]);
 
 const TABS: { view: string; label: string; icon: string }[] = [
   { view: "home", label: "Home", icon: "home" },
@@ -44,14 +48,6 @@ const TABS: { view: string; label: string; icon: string }[] = [
   { view: "search", label: "Search", icon: "search" },
   { view: "playlists", label: "Your Library", icon: "library" },
 ];
-
-function greeting(): string {
-  const hour = new Date().getHours();
-  if (hour < 5) return "Good night";
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
-}
 
 const TITLES: Record<string, () => string> = {
   home: greeting,
@@ -63,6 +59,9 @@ const TITLES: Record<string, () => string> = {
   downloads: () => "Downloads",
   theme: () => "Theme",
   friends: () => "Friends",
+  // the open conversation's person, else "Messages"
+  messages: () => messagesTitle(getState()),
+  rewind: () => "Your Rewind",
   // the playlist's own header says its name
   playlist: () => "",
 };
@@ -74,17 +73,37 @@ function renderTabBar(state: AppState): void {
   if (!bar) return;
   const active = LIBRARY_VIEWS.has(state.view) ? "playlists" : state.view;
   const busy = state.importJobs.filter(jobWorking).length + state.downloadsActive > 0;
+  // friend requests and unopened songs waiting: a count on Your Library (the rows inside say the rest)
+  const requests = state.friends.overview?.incoming.length ?? 0;
+  const unopened = countUnopened(state.gifts.overview?.gifts ?? []);
+  const waiting = requests + unopened;
   setHtml(
     bar,
     TABS.map(
       (tab) => `
       <button class="tab ${active === tab.view ? "active" : ""}" data-action="set-view" data-view="${tab.view}"
               ${active === tab.view ? 'aria-current="page"' : ""}>
-        <span class="tab-icon">${icon(tab.icon)}${tab.view === "playlists" && busy ? `<span class="tab-dot" aria-label="working"></span>` : ""}</span>
+        <span class="tab-icon">${icon(tab.icon)}${
+          tab.view !== "playlists"
+            ? ""
+            : waiting > 0
+              ? `<span class="tab-badge" aria-label="${waitingLabel(requests, unopened)}">${waiting > 9 ? "9+" : waiting}</span>`
+              : busy
+                ? `<span class="tab-dot" aria-label="working"></span>`
+                : ""
+        }</span>
         <span class="tab-label">${esc(tab.label)}</span>
       </button>`,
     ).join(""),
   );
+}
+
+/** "2 friend requests, 1 unopened song": what the Your Library tab's count stands for. */
+function waitingLabel(requests: number, unopened: number): string {
+  const parts: string[] = [];
+  if (requests) parts.push(`${requests} friend request${requests === 1 ? "" : "s"}`);
+  if (unopened) parts.push(`${unopened} unopened song${unopened === 1 ? "" : "s"}`);
+  return parts.join(", ");
 }
 
 function renderTopBar(state: AppState): void {
@@ -92,9 +111,13 @@ function renderTopBar(state: AppState): void {
   if (!bar) return;
   const view = state.view as string;
   const title = (TITLES[view] ?? (() => view.charAt(0).toUpperCase() + view.slice(1)))();
-  const back = SUB_VIEWS.has(view)
-    ? `<button class="icon-btn topbar-back" data-action="set-view" data-view="playlists" aria-label="Back to Your Library">${icon("back")}</button>`
-    : "";
+  const back =
+    view === "messages" && state.messagesWith
+      ? // a conversation is open: back is the list of them
+        `<button class="icon-btn topbar-back" data-action="msg-back" aria-label="Back to Messages">${icon("back")}</button>`
+      : SUB_VIEWS.has(view)
+        ? `<button class="icon-btn topbar-back" data-action="set-view" data-view="playlists" aria-label="Back to Your Library">${icon("back")}</button>`
+        : "";
   const actions =
     view === "playlists"
       ? `<button class="icon-btn" data-action="create-playlist-prompt" title="New playlist" aria-label="New playlist">${icon("plus")}</button>`
@@ -488,7 +511,8 @@ function modalOpen(): boolean {
 /** How many layers are open. Wider screens have no back gesture to catch: none there. */
 function openLayers(): number {
   if (!isPhone()) return 0;
-  return Number(npOpen) + Number(getState().queueOpen) + Number(modalOpen());
+  // a gift's reveal sits above everything, the composer's dialog included (its Preview)
+  return Number(npOpen) + Number(getState().queueOpen) + Number(modalOpen()) + Number(giftRevealOpen());
 }
 
 /**
@@ -567,6 +591,11 @@ function notePlaying(): void {
 /** A back at the root, caught by the guard: step out of where the app is, or say how to leave. */
 function backAtRoot(): void {
   const state = getState();
+  // an open conversation steps back to the list of them first (as its top bar arrow does)
+  if (state.view === "messages" && state.messagesWith && !modalOpen() && !state.queueOpen) {
+    setState({ messagesWith: null });
+    return;
+  }
   const step = rootBackStep({
     dialog: modalOpen(),
     queue: state.queueOpen,
@@ -605,7 +634,8 @@ function followBackButton(): void {
     try {
       // back: close from the top until what is open matches the entry we are on
       while (openLayers() > landed.layers) {
-        if (modalOpen()) closeModal();
+        if (giftRevealOpen()) closeGiftReveal();
+        else if (modalOpen()) closeModal();
         else if (getState().queueOpen) setState({ queueOpen: false });
         else if (npOpen) closeNowPlaying();
         else break;
@@ -647,6 +677,7 @@ function followBackButton(): void {
 
   const modal = document.getElementById("modal");
   if (modal) new MutationObserver(() => syncHistory()).observe(modal, { attributes: true, attributeFilter: ["class"] });
+  window.addEventListener(GIFT_REVEAL_EVENT, () => syncHistory());
 }
 
 // ---------------------------------------------------------------- dialogs: swipe down to close
@@ -840,8 +871,8 @@ export function installMobile(): void {
   const draw = (state: AppState, changed?: ReadonlySet<StateKey>) => {
     const has = (...keys: StateKey[]) => !changed || keys.some((key) => changed.has(key));
     if (has("view")) document.body.dataset.view = state.view;
-    if (has("view", "importJobs", "downloadsActive")) renderTabBar(state);
-    if (has("view", "currentPlaylist")) renderTopBar(state);
+    if (has("view", "importJobs", "downloadsActive", "friends", "gifts")) renderTabBar(state);
+    if (has("view", "currentPlaylist", "messagesWith", "gifts", "friends")) renderTopBar(state);
     if (has("player") && npOpen) paintArtBackground();
     if (changed?.has("player")) settleTrackSwipe();
     // a new view under the sheet: the sheet steps aside (a tab was tapped through it)

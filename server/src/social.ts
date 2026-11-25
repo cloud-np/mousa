@@ -143,6 +143,14 @@ export function requestFriend(me: string, target: { userId?: string; email?: str
   return { status: "pending", person: { ...personRef(otherId), relationship: "outgoing", requestId: id } };
 }
 
+/** The two accounts a friendship row (pending or not) joins, or null for no such row. */
+export function requestParties(requestId: number): [string, string] | null {
+  const row = db.query("SELECT requester_id, addressee_id FROM friendships WHERE id = ?").get(requestId) as
+    | { requester_id: string; addressee_id: string }
+    | null;
+  return row ? [row.requester_id, row.addressee_id] : null;
+}
+
 /** Accept a request addressed to me. False when there is no such pending request. */
 export function acceptRequest(me: string, requestId: number): boolean {
   const res = db

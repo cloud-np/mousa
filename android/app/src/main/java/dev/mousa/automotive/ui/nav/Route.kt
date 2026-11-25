@@ -18,6 +18,10 @@ sealed interface Route {
     data object Downloads : Route
     data object Theme : Route
     data object Friends : Route // ---- friends & sharing ----
+
+    // ---- song gifts ---- the Messages list, and one person's thread ([name] titles it)
+    data object Messages : Route
+    data class MessageThread(val userId: String, val name: String) : Route
     data class Playlist(val id: Long) : Route
 
     data object Queue : Route { override val overlay get() = true }

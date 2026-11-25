@@ -210,8 +210,10 @@ half are separate requests, so the first never waits on the second.
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
-| GET | `/api/discover` | – | `{"shelves":[Shelf]}` — from this server's own data, per account: *Jump back in* (recent plays), *Your top artists* (by this account's plays; *Artists in your library* by track count before there are any), *Your playlists* (non-empty, newest first, with up to 4 covers each), *Forgotten favourites* (played 2+ times, not in 30 days), *Rediscover your library* (never played or not in 60 days; a different handful each day, stable through the day). No network: works with YouTube unreachable. A shelf with too little in it is left out |
-| GET | `/api/discover/youtube` | – | `{"shelves":[Shelf],"error":"string \| null"}` — *Because you listened to …* (a YouTube Music radio, `next` with `RDAMVM<videoId>`, for up to two recently played artists; a track without a `videoId` is looked up by artist + title first), the YouTube Music home feed's first shelves, *New releases* (albums & singles), charts and *Moods & genres*. **Always `200`**: when YouTube Music cannot be reached the shelves are `[]` and `error` says why |
+| GET | `/api/discover` | – | `{"shelves":[Shelf]}` — from this server's own data, per account: *Jump back in* (recent plays), *Your top artists* (by this account's plays; *Artists in your library* by track count of the songs it added, before there are any), *Recently added* (songs this account added itself, never the shared folder's or another account's), *Your playlists* (non-empty, newest first, with up to 4 covers each), *Forgotten favourites* (played 2+ times, not in 30 days), *Rediscover your library* (never played or not in 60 days; a different handful each day, stable through the day). No network: works with YouTube unreachable. A shelf with too little in it is left out |
+| GET | `/api/discover/youtube` | – | `{"shelves":[Shelf],"error":"string \| null"}` — *Because you listened to …* (a YouTube Music radio, `next` with `RDAMVM<videoId>`, for up to two recently played artists; a track without a `videoId` is looked up by artist + title first), *<Genre> for you* (the playlists of YouTube Music's page for each of the account's top genres, `/api/taste`), the YouTube Music home feed's first shelves, *New releases* (albums & singles), charts and *Moods & genres*. Once the account's taste is known, the shared shelves come after its own and the ones naming a genre it never plays come last (`order`). **Always `200`**: when YouTube Music cannot be reached the shelves are `[]` and `error` says why |
+| GET | `/api/taste` | – | `{"genres":[{"id":"metal","label":"Metal","share":0.62}],"coverage":0.8,"confident":true}` — the genres this account listens to (its plays, and a little its library), from its artists' MusicBrainz tags. `coverage`: how much of the listening the genres are known for; `confident`: enough to reorder by. Unknown artists are looked up in the background, so a later call knows more |
+| GET | `/api/rewind` | `?range=4w\|6m\|year\|all` (default `year`) `&tz=<Date#getTimezoneOffset()>` | `Rewind` — this account's own listening over the period: `totals` (`plays`, `minutes` — each play at the song's full length —, `tracks`, `artists`, `days`), `topTracks` (`[{track, plays, minutes}]`, up to 50), `topArtists` (up to 20), `topGenres` (shares), `byHour` (24, in the viewer's time zone), `byWeekday` (7, Monday first), `timeline` (per day for `4w`, per month otherwise), `topDay`, `longestStreak`, `firstPlay`. `400 invalid_field` for another range |
 | GET | `/api/discover/list` | `?playlistId=OLAK5uy_…` (an album, playlist or `RDAMVM…` radio; with `&videoId=` for a radio) | `{"playlistId":"…","items":[YtItem]}` — its tracks. `400 invalid_field` for a malformed id, `502 youtube_unavailable` when YouTube Music cannot be reached |
 | GET | `/api/discover/mood` | `?params=…` (a `MoodChip.params`) | `{"title":"Chill","shelves":[Shelf]}` — a moods & genres page: shelves of YouTube Music playlists. `400` / `502` as above |
 
@@ -261,7 +263,7 @@ good copy served when a refresh fails; a source that fails only thins the shelve
 
 | Method | Path | Body / query | Returns |
 | --- | --- | --- | --- |
-| GET | `/api/discover/playlists` | – | `{"shelves":[{"id":"spotify-charts","title":"Popular on Spotify","subtitle":"string \| null","cards":[PlaylistCard]}]}` — **always `200`**, `[]` when nothing is reachable. A playlist appears on one shelf only |
+| GET | `/api/discover/playlists` | – | `{"shelves":[{"id":"spotify-charts","title":"Popular on Spotify","subtitle":"string \| null","cards":[PlaylistCard]}]}` — **always `200`**, `[]` when nothing is reachable. A playlist appears on one shelf only. In the account's order once its taste is known: a *Picked for your taste* shelf (`for-your-taste`) of the playlists naming its genres first, the fitting cards first in every shelf, and an `order` on a shelf that moved (the charts, for an account that does not play pop) |
 | GET | `/api/discover/playlists/{source}/{id}` | `source` = `spotify` \| `youtube`; `id`: a 22-character Spotify id / a YouTube playlist id (`RDCLAK…`, `PL…`) | `{"playlist":PlaylistCard,"tracks":[PreviewTrack],"truncated":false}` — `400 invalid_field` for a bad `source` / `id`, `502 playlist_unavailable` when it cannot be read |
 | POST | `/api/import/jobs` | Spotify: `{"url": card.url}`. YouTube: `{"youtubePlaylistId": card.id}` | the usual import job (`201` / `200` as above); a YouTube one is `source: "pasted"`, `via: "pasted"`, and its playlist takes the source's name, cover and `sourceUrl`; `502 playlist_unavailable` when YouTube cannot be reached |
 
@@ -344,6 +346,48 @@ offline) with `readOnly: true` and its `owner`. `GET /api/playlists/{id}` also o
 playlist that is shared with me. Every edit endpoint (`PATCH`, `DELETE`, tracks, order,
 visibility) stays owner-only and answers `404` for anyone else. Tracks of a shared playlist
 stream by id as usual (`/api/tracks/{id}/stream`).
+
+## Song gifts
+
+Send a friend a song as a sealed card: they see who it is from at once, but the song stays a
+surprise until they open it (clients blur the cover while `openedAt` is null). The sender
+hears live when it was opened and how they reacted. Only friends (accepted) can send each
+other gifts; unfriending keeps the history. A gift's track streams by id for the recipient
+(`/api/tracks/{id}/stream`) without being in their library; deleting the track deletes its gifts.
+
+`Gift`: `{id, direction:"in"|"out", from:PersonRef, to:PersonRef, track:Track,
+theme:"love"|"friends"|"family", emojis:[string], note, startMs, endMs, createdAt, openedAt,
+reaction, reactedAt}` — `direction` is relative to the caller (`in` = sent to me);
+`startMs`/`endMs` are the part to play (`null` = from the start / to the end); `openedAt`,
+`reaction` and `reactedAt` are `null` until set.
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/gifts?with=` | – | `{"gifts":[Gift],"unopened":n}` my sent and received gifts, newest first (at most 300); `with=<userId>` narrows to the ones between me and that person. `unopened` is always the total still sealed for me, whatever `with` |
+| POST | `/api/gifts` | `NewGift` `{"to","trackId","theme","emojis"?,"note"?,"startMs"?,"endMs"?}` | `201 Gift`; `400 invalid_field` for a bad field or yourself, `403 not_friends`, `404` unknown track |
+| POST | `/api/gifts/{id}/open` | – | `Gift` (recipient only, else 404); opening again is a no-op |
+| PUT | `/api/gifts/{id}/reaction` | `{"emoji":"❤️"}` or `{"emoji":null}` | `Gift` (recipient only, else 404); `null` takes the reaction back. A sealed gift is opened by it too |
+| DELETE | `/api/gifts/{id}` | – | `{"ok":true}` unsend (sender only, else 404); `409 already_opened` once it was opened |
+
+Rules for `POST /api/gifts`:
+- `theme` is `love`, `friends` or `family`.
+- `emojis`: up to 3 distinct strings, each trimmed, 1–16 UTF-16 units and containing a
+  pictographic character (`\p{Extended_Pictographic}`). They become the particles of the
+  opening animation; with none, the clients use the theme's own.
+- `note`: control characters are removed (line breaks stay), then trimmed; at most 280
+  characters. `""` for none.
+- `startMs` / `endMs`: whole milliseconds ≥ 0, or `null`. When the song's duration is known,
+  `startMs` must be inside it and `endMs` is clamped to it. The clip that results must be at
+  least 5 s: `endMs − startMs ≥ 5000` (an `endMs` alone: `≥ 5000`).
+
+Live: `event: gifts` on `/api/player/events` carries a `GiftEvent`
+`{"type","giftId","by":PersonRef}` (`by` = who did it) to the other side:
+- `received` → the recipient, when a gift is sent to them;
+- `opened` → the sender, the first time the recipient opens it (an open by reacting counts);
+- `reacted` → the sender, when the recipient sets or changes a reaction (taking it back is silent);
+- `unsent` → the recipient, when the sender takes a sealed gift back.
+
+Clients reload `GET /api/gifts` on each (and on reconnecting, as they may have missed one).
 
 ## Offline sync
 
@@ -576,7 +620,7 @@ volume, shuffle order and repeat mode, so two people do not fight over one trans
 | Method | Path | Body | Returns |
 | --- | --- | --- | --- |
 | GET | `/api/player` | – | `PlayerState` |
-| GET | `/api/player/events` | – (`?device=<id>&deviceName=<name>`: the device that opens it; see [Devices](#devices-one-plays)) | `text/event-stream`: `hello` (`{"build":"…"}`) and `state` (a `PlayerState`) on open, `state` on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, `devices` when a device opens or closes the player, and `ping` every 15s (see below) |
+| GET | `/api/player/events` | – (`?device=<id>&deviceName=<name>`: the device that opens it; see [Devices](#devices-one-plays)) | `text/event-stream`: `hello` (`{"build":"…"}`) and `state` (a `PlayerState`) on open, `state` on every change, `clock` (a `ClockFrame`) after 5s without a frame while playing, `devices` when a device opens or closes the player, `friends` when the account's friends or friend requests change, and `ping` every 15s (see below) |
 | PUT | `/api/player/play` | `{"trackId":12}` or `{"trackIds":[1,2],"context":"playlist:3\|library\|search","startIndex":0}` or `{}` (resume); optional `"shuffle":true\|false` sets the shuffle mode in the same change, optional `"keepOrder":true` says `trackIds` are already in play order (shuffle keeps them so), optional `"queued":2` says that many `trackIds` right after the start are songs the user queued (they stay queued; the queue drawer's jump). Without `queued`, the songs already queued stay queued, right after the start | `PlayerState`; `400 invalid_field` for a `queued` that is not an integer ≥ 0 |
 | PUT | `/api/player/pause` | – or `{"positionMs":41250}`: where the caller's audio stopped, taken only from the device that plays | `PlayerState` |
 | PUT | `/api/player/toggle` | – or `{"positionMs":41250}` (as `pause`, when it pauses) | `PlayerState` |
@@ -647,6 +691,11 @@ Events on `/api/player/events`:
 - `event: devices` carries the account's connected devices (`[{id, name}]`, as
   `PlayerState.devices`) whenever one opens or closes the player. It is not a state change:
   `updatedAt` does not move.
+- `event: friends` with `data: {}` goes to both accounts when a friend request is sent, accepted,
+  declined or cancelled, or a friendship ends: reload `GET /api/friends` (the clients badge the
+  waiting requests). A client that reconnects should reload it anyway, as it may have missed one.
+- `event: gifts` carries a `GiftEvent` (`{"type":"received|opened|reacted|unsent","giftId","by"}`)
+  when something happens to a gift sent to or by the account; see "Song gifts".
 - `event: ping` with `data: {"t":<server ms>}` every 15s. It is a real event, not an SSE comment,
   because `EventSource` hides comments from JavaScript: a client that has had neither a frame nor
   a ping for a while can tell the stream is dead and reconnect.

@@ -208,7 +208,7 @@ function shelfSize(shelf: DiscoverShelf): number {
   }
 }
 
-function shelfSection(shelf: DiscoverShelf, state: AppState): string {
+export function shelfSection(shelf: DiscoverShelf, state: AppState): string {
   const canShowAll = shelf.layout !== "moods" && (shelfSize(shelf) > 6 || !!shelf.playlistId);
   const playAll =
     shelf.layout === "tracks"
@@ -234,7 +234,7 @@ function shelfSection(shelf: DiscoverShelf, state: AppState): string {
     </section>`;
 }
 
-function skeletonShelf(): string {
+export function skeletonShelf(): string {
   const cards = Array.from({ length: 6 }, () => `<div class="dsc-card dsc-skeleton"><div class="dsc-art"></div><div class="dsc-card-title"></div><div class="dsc-card-sub"></div></div>`).join("");
   return `
     <section class="dsc-shelf" aria-hidden="true">

@@ -353,3 +353,65 @@ export interface ThemeBackground {
   bytes: number;
   createdAt: number;
 }
+
+// ---- song gifts ("send with love") ----
+// Documented in docs/API.md ("Song gifts"). Logic and rules live in server/src/gifts.ts.
+
+/** The look and animation a gift opens with. */
+export type GiftTheme = "love" | "friends" | "family";
+
+/** A song one person sent another, as either side sees it. */
+export interface Gift {
+  id: number;
+  /** relative to the caller: "in" = sent to me, "out" = I sent it */
+  direction: "in" | "out";
+  from: PersonRef;
+  to: PersonRef;
+  track: import("./db.ts").ExportTrack;
+  theme: GiftTheme;
+  /** 0–3 emoji the sender picked; they become part of the opening animation */
+  emojis: string[];
+  /** the sender's short message ("" for none, at most 280 characters) */
+  note: string;
+  /** the part of the song to play: null start = from the beginning, null end = to the end */
+  startMs: number | null;
+  endMs: number | null;
+  createdAt: number;
+  /** when the recipient opened it; null while it is still sealed */
+  openedAt: number | null;
+  /** the recipient's emoji reaction, null for none */
+  reaction: string | null;
+  reactedAt: number | null;
+}
+
+/** GET /api/gifts */
+export interface GiftsOverview {
+  /** sent and received, newest first */
+  gifts: Gift[];
+  /** how many gifts sent to me are still sealed */
+  unopened: number;
+}
+
+/** POST /api/gifts */
+export interface NewGift {
+  /** the recipient's user id: must be a friend */
+  to: string;
+  trackId: number;
+  theme: GiftTheme;
+  emojis?: string[];
+  note?: string;
+  startMs?: number | null;
+  endMs?: number | null;
+}
+
+/**
+ * The live `gifts` event (/api/player/events): something happened to a gift involving me.
+ * received: someone sent me one; opened / reacted: the recipient of one I sent did that;
+ * unsent: the sender took back one sent to me before I opened it.
+ */
+export interface GiftEvent {
+  type: "received" | "opened" | "reacted" | "unsent";
+  giftId: number;
+  /** who did it */
+  by: PersonRef;
+}

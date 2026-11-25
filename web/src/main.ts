@@ -70,7 +70,8 @@ import {
   startImportPolling,
 } from "./imports.ts";
 import { tickCountdowns } from "./import-view.ts";
-import { discoverTrack, enterDiscover, handleDiscoverAction, initDiscover } from "./discover.ts";
+import { discoverTrack, enterDiscover, handleDiscoverAction, initDiscover, loadDiscover, openFromHome } from "./discover.ts";
+import { handleRewindAction, initRewind, loadRewind } from "./rewind.ts";
 import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "./connectivity.ts";
 import { reconnectLive, startLive, wakeLive } from "./live.ts";
 import { localDb } from "./local-db.ts";
@@ -100,7 +101,9 @@ import { chooseCover, resetCover } from "./covers.ts";
 import { installQueueDrag } from "./queue-drag.ts";
 import { applyStoredTheme, flushTheme, forgetTheme, loadTheme } from "./theme.ts";
 import { handleThemeAction, handleThemeChange, handleThemeInput } from "./theme-view.ts";
-import { handleFriendsAction, handleFriendsInput, loadFriends, watchFriendsAccount } from "./friends.ts";
+import { friendsChanged, handleFriendsAction, handleFriendsInput, loadFriends, watchFriendsAccount } from "./friends.ts";
+import { catchUpGifts, giftsEvent, handleGiftsAction, installGifts, loadGifts } from "./gifts.ts";
+import { installGiftAudio } from "./gift-audio.ts";
 import {
   bootstrap,
   compareAlbumOrder,
@@ -113,6 +116,7 @@ import {
   refreshPlaylistData,
   refreshPlaylists,
   refreshRecent,
+  refreshTaste,
   rememberPlayer,
   setPlaylistSort,
   setSnapshotAccount,
@@ -158,6 +162,8 @@ installMobile();
 installMenus();
 // a search result listened to before downloading it: the player pauses for it, and playing again stops it
 installPreview({ playerElement: audio.el, pausePlayer: () => mediaCommands.pause() });
+// a song gift's clip (the reveal, the composer's range picker) plays apart from the player in the same way
+installGiftAudio({ playerElement: audio.el, pausePlayer: () => mediaCommands.pause() });
 // a swipe across the playing song: the next / previous buttons' path, inside the touch (iOS);
 // back is always the previous song, never a restart — that song is what slid into view
 onTrackSwipe((step) => {
@@ -528,7 +534,19 @@ async function switchAccount(): Promise<void> {
   useDeviceAccount(accountId ?? null);
   const state = getState();
   const playlistId = state.view === "playlist" ? (state.currentPlaylist?.playlist.id ?? null) : null;
-  setState({ player: null, recent: [], downloads: [], downloadsActive: 0, autoplayBlocked: false });
+  // Home and the Library are per account too: nothing of the account being left may stay on
+  // screen until the next visit re-reads them (it used to — the last account's songs on Home)
+  setState({
+    player: null,
+    recent: [],
+    downloads: [],
+    downloadsActive: 0,
+    autoplayBlocked: false,
+    home: { tracks: [], total: 0, artists: [] },
+    library: [],
+    libraryTotal: 0,
+    taste: null,
+  });
   // imports, the Spotify link and the look are per account too
   resetImports();
   forgetTheme();
@@ -536,7 +554,15 @@ async function switchAccount(): Promise<void> {
   updateMediaSession(null, 0);
   reconnectLive();
   await guard("account", async () => {
-    const [player] = await Promise.all([api.player(), refreshPlaylists(), refreshRecent(), refreshDownloads()]);
+    const [player] = await Promise.all([
+      api.player(),
+      refreshPlaylists(),
+      refreshRecent(),
+      refreshDownloads(),
+      refreshHome(),
+      refreshLibrary(),
+      refreshTaste(),
+    ]);
     applyPlayer(player);
   });
   void pollJobs();
@@ -917,13 +943,30 @@ const mediaCommands = {
 };
 installMediaSession(mediaCommands);
 
+/** Play a list of library tracks as the queue, from `startId` (null: the first). Offline-aware. */
+async function playTrackList(tracks: Track[], startId: number | null, context: string): Promise<void> {
+  const playable = playableTracks(tracks);
+  const startIndex = startId === null ? null : Math.max(0, playable.findIndex((track) => track.id === startId));
+  await startPlayback({ tracks: playable, startIndex, context, offline: () => localPlayer.playTracks(tracks, startId, context) });
+}
+
+/**
+ * Home was opened (or is showing and the data may be stale): its parts load side by side —
+ * the library list, Discover's shelves (shared with that page), the account's genres and the
+ * Rewind card's last four weeks. Each is quiet when fresh.
+ */
+function enterHome({ library = true }: { library?: boolean } = {}): void {
+  if (library) void guard("home", refreshHome);
+  void guard("discover", () => loadDiscover());
+  void guard("taste", refreshTaste);
+  void guard("rewind", () => loadRewind("4w"));
+}
+
+initRewind({ playTracks: playTrackList });
+
 // The Discover page plays and searches through the same paths as every other view.
 initDiscover({
-  playTracks: async (tracks, startId, context) => {
-    const playable = playableTracks(tracks);
-    const startIndex = startId === null ? null : Math.max(0, playable.findIndex((track) => track.id === startId));
-    await startPlayback({ tracks: playable, startIndex, context, offline: () => localPlayer.playTracks(tracks, startId, context) });
-  },
+  playTracks: playTrackList,
   playIds: async (ids, context) => {
     // a YouTube list's songs that are in the library: as a list when this device knows them all
     const tracks = ids.map((id) => findTrack(id));
@@ -994,7 +1037,14 @@ document.addEventListener("click", (event) => {
 
   // the Discover page's own actions (discover.ts)
   if (action.startsWith("dsc-")) {
+    // a card on Home that opens a page opens it in Discover (back returns to Home)
+    openFromHome(action);
     stopAnd(() => handleDiscoverAction(action, target));
+    return;
+  }
+  // the Rewind page's (rewind.ts)
+  if (action.startsWith("rw-")) {
+    stopAnd(() => handleRewindAction(action, target));
     return;
   }
   // the Theme page's (theme-view.ts)
@@ -1007,19 +1057,27 @@ document.addEventListener("click", (event) => {
     stopAnd(() => handleFriendsAction(action, target));
     return;
   }
+  // ---- song gifts ---- the Messages view, the banner, "Send a song" (gifts.ts)
+  if (action.startsWith("msg-")) {
+    stopAnd(() => handleGiftsAction(action, target));
+    return;
+  }
 
   switch (action) {
     case "set-view":
-      setState({ view: (target.dataset.view ?? "home") as never });
+      // Messages opens on the list of people (a phone shows one thread only once one is picked)
+      setState({ view: (target.dataset.view ?? "home") as never, ...(target.dataset.view === "messages" ? { messagesWith: null } : {}) });
       void guard("library", async () => {
         if (target.dataset.view === "discover") await enterDiscover();
         if (target.dataset.view === "library") await refreshLibrary();
-        if (target.dataset.view === "home") await refreshHome();
+        if (target.dataset.view === "home") enterHome();
+        if (target.dataset.view === "rewind") await loadRewind();
         // another tab or the car may have changed a playlist since the last look
         if (target.dataset.view === "playlists") await refreshPlaylists();
         if (target.dataset.view === "downloads") await refreshDownloads();
         if (target.dataset.view === "theme") await loadTheme();
         if (target.dataset.view === "friends") await loadFriends();
+        if (target.dataset.view === "messages") await Promise.all([loadGifts(), loadFriends()]);
       });
       break;
 
@@ -2451,7 +2509,8 @@ function followConnectivity(): void {
     // theme edits made without the server go now; then the account's own, in case it changed
     flushTheme();
     void guard("theme", loadTheme);
-    void guard("home", refreshHome);
+    if (getState().view === "home") enterHome();
+    else void guard("home", refreshHome);
     void guard("recent", refreshRecent);
     void guard("playlists", refreshPlaylistData);
     // the stream reopening right after needs no second look (checkForChangesElsewhere)
@@ -2524,6 +2583,21 @@ void (async () => {
   // ---- friends & sharing ---- (the nav badge counts waiting requests)
   watchFriendsAccount();
   void guard("friends", loadFriends);
+  // ---- song gifts ---- (the badges and the title count unopened ones; one that came while
+  // the app was closed is announced once)
+  installGifts({
+    playTrack: (track) => {
+      if (track.missing) {
+        toast(MISSING_MESSAGE, "error");
+        return;
+      }
+      audio.prime();
+      void guard("play", () =>
+        startPlayback({ tracks: [track], startIndex: 0, context: null, offline: () => localPlayer.playTracks([track], track.id, null) }),
+      );
+    },
+  });
+  void guard("messages", catchUpGifts);
   // the server's late answer to /api/me named another account than the cached one we started as
   // (signed out altogether: returnToSignIn() is already on it)
   if (accountId !== deviceAccount) {
@@ -2532,6 +2606,8 @@ void (async () => {
     applyPlayer(player);
   }
   showConfigHint();
+  // the app opens on Home: its shelves, genres and Rewind card (bootstrap read the rest)
+  if (getState().view === "home") enterHome({ library: false });
   startLive({
     state: applyPlayer,
     clock: applyClock,
@@ -2539,11 +2615,17 @@ void (async () => {
     // a phone that is not playing lets its stream go in the background (see live.ts)
     idle: () => handheld && audio.el.paused,
     hello: noteServerBuild,
+    // a friend request came in (or was answered): the nav badge and the Friends page follow
+    friends: () => void guard("friends", friendsChanged),
+    // a song came in, or one I sent was opened or reacted to: the banner / a toast says so
+    gifts: (event) => void guard("messages", () => giftsEvent(event)),
     // frames were missed while the stream was down: the whole state, once — and whatever
     // other devices changed meanwhile
     reopened: () => {
       void catchUpPlayer();
       checkForChangesElsewhere();
+      void guard("friends", loadFriends);
+      void guard("messages", catchUpGifts);
     },
   });
   followChangesElsewhere();

@@ -5,10 +5,16 @@ import type {
   DeviceInfo,
   DownloadJob,
   FriendsOverview,
+  Gift,
+  GiftEvent,
+  GiftsOverview,
+  GiftTheme,
   ImportJob,
   ImportJobTrack,
   PlayerState as WirePlayerState,
+  NewGift,
   Person,
+  PersonRef,
   Playlist,
   SearchResult,
   ThemeBackground,
@@ -17,7 +23,7 @@ import type {
 } from "../../server/src/types.ts";
 import type { TrackSortKey } from "../../server/src/track-sort.ts";
 
-export type { DeviceInfo, FriendsOverview, ImportJob, ImportJobTrack, Person, Visibility };
+export type { DeviceInfo, FriendsOverview, Gift, GiftEvent, GiftsOverview, GiftTheme, ImportJob, ImportJobTrack, NewGift, Person, PersonRef, Visibility };
 
 /** Every /api/theme answer: the account's look (null: the default) and its background images. */
 export interface ThemeAnswer {
@@ -283,6 +289,8 @@ const CODE_MESSAGES: Record<string, string> = {
   read_only: "that track belongs to the external library and cannot be deleted here",
   ytdlp_unavailable: "yt-dlp is not available on the server, so nothing can be downloaded",
   unauthorized: "this server needs its access token",
+  not_friends: "you can only send songs to your friends",
+  already_opened: "they have already opened it",
 };
 
 async function request<T>(path: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<T> {
@@ -414,6 +422,10 @@ export const api = {
   uploadPlaylistCover: (id: number, image: Blob) =>
     request<Playlist>(`/api/playlists/${id}/cover`, { method: "POST", body: image, headers: { "Content-Type": image.type || "image/jpeg" } }, 60_000),
   resetPlaylistCover: (id: number) => request<Playlist>(`/api/playlists/${id}/cover`, { method: "DELETE" }),
+  // ---- taste and Rewind (server/src/genres.ts, server/src/rewind.ts): this account's own
+  taste: () => request<Taste>("/api/taste"),
+  rewind: (range: RewindRange) =>
+    request<Rewind>(`/api/rewind?range=${encodeURIComponent(range)}&tz=${new Date().getTimezoneOffset()}`, {}, 30_000),
   // ---- discover playlists (discover-playlists.ts): popular Spotify / YouTube playlists, own request
   discoverPlaylists: <T>() => request<{ shelves: T[] }>("/api/discover/playlists", {}, 60_000),
   discoverPlaylist: <T>(source: string, id: string) =>
@@ -601,6 +613,18 @@ export const api = {
   followPlaylist: (id: number) => request<{ following: boolean }>(`/api/shared/playlists/${id}/follow`, { method: "POST" }),
   unfollowPlaylist: (id: number) => request<{ following: boolean }>(`/api/shared/playlists/${id}/follow`, { method: "DELETE" }),
   copyPlaylist: (id: number) => request<Playlist>(`/api/shared/playlists/${id}/copy`, { method: "POST", body: "{}" }),
+
+  // ---- song gifts
+  /** My sent and received gifts, newest first; `withUser` narrows them to one person. */
+  gifts: (withUser?: string) => request<GiftsOverview>(`/api/gifts${withUser ? `?with=${encodeURIComponent(withUser)}` : ""}`),
+  sendGift: (gift: NewGift) => request<Gift>("/api/gifts", { method: "POST", body: JSON.stringify(gift) }),
+  /** Mark a gift sent to me opened (idempotent: the first open is what tells the sender). */
+  openGift: (id: number) => request<Gift>(`/api/gifts/${id}/open`, { method: "POST" }),
+  /** React to a gift sent to me; null takes the reaction back. */
+  reactGift: (id: number, emoji: string | null) =>
+    request<Gift>(`/api/gifts/${id}/reaction`, { method: "PUT", body: JSON.stringify({ emoji }) }),
+  /** Take back a gift I sent, while it is still sealed. */
+  unsendGift: (id: number) => request<{ ok: boolean }>(`/api/gifts/${id}`, { method: "DELETE" }),
 };
 
 /** Audio stream URL for the <audio> element (token in the query, no headers there). */
@@ -650,4 +674,32 @@ export function playerEventsUrl(): string {
   const query = new URLSearchParams({ device: thisDevice.id, deviceName: thisDevice.name });
   if (current) query.set("token", current);
   return `/api/player/events?${query}`;
+}
+
+// ---------------------------------------------------------------- taste and Rewind (wire types)
+
+export interface Taste {
+  genres: { id: string; label: string; share: number }[];
+  coverage: number;
+  confident: boolean;
+}
+
+export type RewindRange = "4w" | "6m" | "year" | "all";
+
+export interface Rewind {
+  range: RewindRange;
+  from: number;
+  to: number;
+  totals: { plays: number; minutes: number; tracks: number; artists: number; days: number };
+  topTracks: { track: Track; plays: number; minutes: number }[];
+  topArtists: { name: string; plays: number; minutes: number; tracks: number; artUrl: string | null; thumbnailUrl: string | null }[];
+  topGenres: { id: string; label: string; share: number }[];
+  genreCoverage: number;
+  byHour: number[];
+  byWeekday: number[];
+  timeline: { label: string; plays: number }[];
+  timelineUnit: "day" | "month";
+  topDay: { date: string; plays: number } | null;
+  longestStreak: number;
+  firstPlay: { track: Track; at: number } | null;
 }

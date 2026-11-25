@@ -109,6 +109,8 @@ export interface DiscoverState {
   popularLoading: boolean;
   filter: DiscoverFilter;
   stack: DiscoverDetail[];
+  /** The view a detail page was opened from (Home's shelves open into Discover): back returns there. */
+  origin: "home" | null;
 }
 
 export const EMPTY_DISCOVER: DiscoverState = {
@@ -121,6 +123,7 @@ export const EMPTY_DISCOVER: DiscoverState = {
   popularLoading: false,
   filter: "all",
   stack: [],
+  origin: null,
 };
 
 // ---------------------------------------------------------------- what main.ts lends us
@@ -306,8 +309,21 @@ export function loadDiscover(force = false): Promise<void> {
 
 /** The Discover tab was chosen: back to its top page, fresh if it has gone stale. */
 export function enterDiscover(): Promise<void> {
-  if (current().stack.length > 0) patch({ stack: [] });
+  if (current().stack.length > 0 || current().origin) patch({ stack: [], origin: null });
   return loadDiscover();
+}
+
+/** `dsc-*` actions that open a page of their own (only Discover draws those). */
+const OPENS_PAGE = new Set(["dsc-show-all", "dsc-open-list", "dsc-open-mood", "dsc-pl-open"]);
+
+/**
+ * Home shows Discover's shelves too. A card there that opens a page (an album, a playlist, a
+ * whole shelf) opens it in Discover, remembering that back goes to Home.
+ */
+export function openFromHome(action: string): void {
+  if (getState().view !== "home" || !OPENS_PAGE.has(action)) return;
+  patch({ stack: [], origin: "home" });
+  setState({ view: "discover" });
 }
 
 // ---------------------------------------------------------------- downloads
@@ -364,7 +380,7 @@ subscribe((state, changed) => {
       if (job.status === "error") toast(`“${title}” could not be downloaded${job.error ? `: ${job.error}` : ""}`, "error");
     }
   }
-  if (getState().view === "discover") markDownloaded(done);
+  if (getState().view === "discover" || getState().view === "home") markDownloaded(done);
 });
 
 async function download(items: YtItem[], options: { playlistId?: number } = {}): Promise<{ queued: number; ready: Map<string, number> }> {
@@ -489,11 +505,19 @@ export async function handleDiscoverAction(action: string, target: HTMLElement):
     case "dsc-scroll":
       scrollRow(target);
       break;
-    case "dsc-back":
+    case "dsc-back": {
       // a popular playlist's preview ends with its page
       if (current().stack.at(-1)?.kind === "popular") stopPreview();
-      patch({ stack: current().stack.slice(0, -1) });
+      const stack = current().stack.slice(0, -1);
+      // the last page opened from Home goes back to Home, not to Discover's own top page
+      if (stack.length === 0 && current().origin === "home") {
+        patch({ stack, origin: null });
+        setState({ view: "home" });
+        break;
+      }
+      patch({ stack });
       break;
+    }
     case "dsc-show-all": {
       const shelf = findShelf(data.shelf ?? "");
       if (!shelf) return;
@@ -580,7 +604,8 @@ export function initDiscover(lent: DiscoverDeps): void {
   deps = lent;
   // the server is back: the device-built shelves give way to the real ones, YouTube included
   onReachabilityChange((reachable) => {
-    if (reachable && getState().view === "discover" && (current().libraryLocal || current().youtube === null)) void loadDiscover(true);
+    const shown = getState().view === "discover" || getState().view === "home";
+    if (reachable && shown && (current().libraryLocal || current().youtube === null)) void loadDiscover(true);
   });
   // another account: nothing of the last one's history may stay on the page
   onAccountChange(() => {
@@ -588,6 +613,6 @@ export function initDiscover(lent: DiscoverDeps): void {
     loadedAt = 0;
     playWhenReady.clear();
     setState({ discover: { ...EMPTY_DISCOVER } });
-    if (getState().view === "discover") void loadDiscover(true);
+    if (getState().view === "discover" || getState().view === "home") void loadDiscover(true);
   });
 }
