@@ -27,6 +27,40 @@ export interface Playlist {
   totalDurationMs: number;
   createdAt: number;
   updatedAt: number;
+  // ---- friends & sharing ----
+  /** who may see it: the owner's choice, private until they share it */
+  visibility: Visibility;
+  /** set on someone else's playlist (followed or browsed): it cannot be edited */
+  readOnly?: boolean;
+  /** the owner, on a playlist that is not mine */
+  owner?: PersonRef;
+  /** whether I follow it (shared playlist views) */
+  following?: boolean;
+}
+
+export type Visibility = "private" | "friends" | "network";
+
+/** A person as other accounts see them: never an email. */
+export interface PersonRef {
+  id: string;
+  name: string;
+  image: string | null;
+}
+
+export type Relationship = "none" | "friend" | "incoming" | "outgoing";
+
+/** Another account and how it relates to me (GET /api/people, /api/friends). */
+export interface Person extends PersonRef {
+  relationship: Relationship;
+  /** the friendship / pending request between us: accept, decline or cancel it by this id */
+  requestId: number | null;
+}
+
+/** GET /api/friends */
+export interface FriendsOverview {
+  friends: (Person & { email: string | null; since: number })[];
+  incoming: (Person & { createdAt: number })[];
+  outgoing: (Person & { createdAt: number })[];
 }
 
 export type DownloadStatus = "queued" | "running" | "done" | "error" | "canceled";

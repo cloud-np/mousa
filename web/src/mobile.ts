@@ -35,8 +35,8 @@ const phoneQuery = window.matchMedia("(max-width: 767px)");
 export const isPhone = (): boolean => phoneQuery.matches;
 
 /** The views under the Your Library tab (with a back arrow to it, except the tab's own). */
-const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme"]);
-const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme"]);
+const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme", "friends"]);
+const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme", "friends"]);
 
 const TABS: { view: string; label: string; icon: string }[] = [
   { view: "home", label: "Home", icon: "home" },
@@ -62,6 +62,7 @@ const TITLES: Record<string, () => string> = {
   import: () => "Import",
   downloads: () => "Downloads",
   theme: () => "Theme",
+  friends: () => "Friends",
   // the playlist's own header says its name
   playlist: () => "",
 };

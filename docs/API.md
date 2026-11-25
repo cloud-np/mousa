@@ -63,8 +63,14 @@ Playlist {
   "id": "int", "name": "string", "description": "string | null",
   "coverUrl": "string | null", "source": "user | spotify | youtube",
   "sourceUrl": "string | null", "trackCount": 12, "totalDurationMs": 2531000,
-  "createdAt": 1758000000000, "updatedAt": 1758000000000
+  "createdAt": 1758000000000, "updatedAt": 1758000000000,
+  "visibility": "private | friends | network",  // who may see it; private until shared
+  "readOnly": true,       // only on someone else's playlist (followed / shared): no edits
+  "owner": { "id": "string", "name": "string", "image": "string | null" }, // same: its owner
+  "following": false      // only in shared views: whether I follow it
 }
+Person { "id": "string", "name": "string", "image": "string | null",
+         "relationship": "none | friend | incoming | outgoing", "requestId": "int | null" }
 QueueItem { "index": "int", "track": Track }
 SearchResult {                // a YouTube result that is NOT a library track yet
   "videoId": "string", "title": "string", "rawTitle": "string", "artist": "string",
@@ -310,6 +316,34 @@ before the first track, anything past the end appends, negative counts as `0`. T
 already in the playlist (or repeated in `trackIds`) and unknown ids are skipped and
 counted in `skipped`; only the tracks actually added move the rest along. So with
 `[1,2,3]`, re-adding `1` at `0` changes nothing, and adding `4` at `1` gives `[1,4,2,3]`.
+
+## Friends & sharing
+
+Sign-up is closed, so everyone on a server is a known person; sharing is opt-in per
+playlist. `visibility` is `private` (the default), `friends` (accepted friends) or
+`network` (every account on this server). Emails are private: only a friend's email is
+returned (`/api/friends`), and a request by email needs the exact address.
+
+| Method | Path | Body | Returns |
+| --- | --- | --- | --- |
+| GET | `/api/people?q=` | – | `{"people":[Person]}` the other accounts (never guests), filtered by name or exact email; no emails |
+| GET | `/api/friends` | – | `{"friends":[Person+{email,since}],"incoming":[Person+{createdAt}],"outgoing":[...]}` |
+| POST | `/api/friends/requests` | `{"userId":"..."}` or `{"email":"..."}` | `201 {"status":"pending\|accepted","person":Person}`; `400` for yourself, `404` unknown, `409 already_requested\|already_friends`. Asking someone who already asked you accepts. |
+| POST | `/api/friends/requests/{id}/accept` | – | `{"ok":true}` (addressee only) |
+| POST | `/api/friends/requests/{id}/decline` | – | `{"ok":true}` decline, or cancel one you sent (also `DELETE` the same path) |
+| DELETE | `/api/friends/{userId}` | – | `{"ok":true}` unfriend; follows that lose access end with it |
+| PATCH | `/api/playlists/{id}/visibility` | `{"visibility":"friends"}` | `Playlist` (owner only, else 404); narrowing drops followers who lose access |
+| GET | `/api/shared/playlists` | – | `{"playlists":[Playlist]}` shared with me by others, newest update first (with `owner`, `following`) |
+| GET | `/api/shared/playlists/{id}` | – | `{"playlist","tracks","addedAt"}`; `404` when I may not see it |
+| POST / DELETE | `/api/shared/playlists/{id}/follow` | – | `{"following":true\|false}` keep it in my own list, live and read-only |
+| POST | `/api/shared/playlists/{id}/copy` | `{"name"?}` | `201 Playlist` a new playlist of mine with the same songs; they join my library |
+| GET | `/api/users/{id}/playlists` | – | `{"person":Person\|null,"playlists":[Playlist]}` one person's playlists visible to me |
+
+A followed playlist is in `GET /api/playlists` (and in `/api/sync/manifest`, so it plays
+offline) with `readOnly: true` and its `owner`. `GET /api/playlists/{id}` also opens a
+playlist that is shared with me. Every edit endpoint (`PATCH`, `DELETE`, tracks, order,
+visibility) stays owner-only and answers `404` for anyone else. Tracks of a shared playlist
+stream by id as usual (`/api/tracks/{id}/stream`).
 
 ## Offline sync
 

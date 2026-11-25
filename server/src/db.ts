@@ -314,6 +314,32 @@ CREATE TABLE IF NOT EXISTS spotify_auth_states (
   return_origin TEXT,
   created_at    INTEGER NOT NULL
 );
+
+-- ---- friends & sharing ----
+-- A friend request and, once accepted, the friendship. One row per pair whatever the
+-- direction (the unique index below), so "A asks B" and "B asks A" cannot both exist.
+-- Declining or cancelling deletes the row. user ids are better-auth's (TEXT, no FK).
+CREATE TABLE IF NOT EXISTS friendships (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  requester_id TEXT NOT NULL,
+  addressee_id TEXT NOT NULL,
+  status       TEXT NOT NULL DEFAULT 'pending',
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS friendships_pair_unique
+  ON friendships(MIN(requester_id, addressee_id), MAX(requester_id, addressee_id));
+CREATE INDEX IF NOT EXISTS friendships_addressee_idx ON friendships(addressee_id);
+
+-- Someone else's shared playlist that an account keeps in its own list (live, read-only).
+-- Rows are removed as soon as the follower loses access (social.ts pruneFollows).
+CREATE TABLE IF NOT EXISTS playlist_follows (
+  user_id     TEXT NOT NULL,
+  playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (user_id, playlist_id)
+);
+CREATE INDEX IF NOT EXISTS playlist_follows_playlist_idx ON playlist_follows(playlist_id);
 `;
 
 db.exec(SCHEMA);
@@ -564,3 +590,6 @@ migrate();
 migrateTracks();
 migrateDownloads();
 migratePlayer();
+// ---- friends & sharing ----
+// who may see a playlist: 'private' (default, opt-in sharing), 'friends' or 'network' (everyone here)
+addColumnIfMissing("playlists", "visibility", "TEXT NOT NULL DEFAULT 'private'");

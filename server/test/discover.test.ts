@@ -157,9 +157,10 @@ describe("InnerTube parsers", () => {
 describe("library shelves", () => {
   test("an account with no history and no playlists gets none of the shelves built from them", () => {
     // the test files share one database, so the library itself may hold other files' tracks:
-    // only "Rediscover" (never played by this account) can show for a brand-new account
+    // only "Rediscover" (never played by this account) and other files' playlists shared with
+    // everyone ("from-your-friends") can show for a brand-new account
     const ids = discover.libraryShelves(`empty-${crypto.randomUUID()}`).map((shelf) => shelf.id);
-    expect(ids.filter((id) => id !== "rediscover")).toEqual([]);
+    expect(ids.filter((id) => id !== "rediscover" && id !== "from-your-friends")).toEqual([]);
   });
 
   test("history, top artists, playlists, forgotten favourites and rediscover", async () => {

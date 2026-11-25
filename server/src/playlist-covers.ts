@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { DATA_DIR } from "./config.ts";
 import { db, tx } from "./db.ts";
 import { getPlaylist } from "./playlists.ts";
+import { getVisiblePlaylist } from "./social.ts";
 import { sniffImage } from "./themes.ts";
 import type { Playlist } from "./types.ts";
 import { fail } from "./util.ts";
@@ -94,7 +95,8 @@ export function removePlaylistCover(playlistId: number): void {
 
 /** The file of the account's own playlist cover; null for anyone else's, or none uploaded. */
 export async function playlistCoverFile(userId: string, playlistId: number): Promise<{ path: string; mime: string } | null> {
-  if (!getPlaylist(userId, playlistId)) return null;
+  // the owner, or anyone the playlist is shared with (friends see a shared playlist's cover)
+  if (!getPlaylist(userId, playlistId) && !getVisiblePlaylist(userId, playlistId)) return null;
   const path = filePath(playlistId);
   if (!existsSync(path)) return null;
   // never trust a stored type: what is served is what the bytes are

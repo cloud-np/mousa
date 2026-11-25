@@ -4,17 +4,20 @@ import { thisDevice } from "./device.ts";
 import type {
   DeviceInfo,
   DownloadJob,
+  FriendsOverview,
   ImportJob,
   ImportJobTrack,
   PlayerState as WirePlayerState,
+  Person,
   Playlist,
   SearchResult,
   ThemeBackground,
   ThemeSettings,
+  Visibility,
 } from "../../server/src/types.ts";
 import type { TrackSortKey } from "../../server/src/track-sort.ts";
 
-export type { DeviceInfo, ImportJob, ImportJobTrack };
+export type { DeviceInfo, FriendsOverview, ImportJob, ImportJobTrack, Person, Visibility };
 
 /** Every /api/theme answer: the account's look (null: the default) and its background images. */
 export interface ThemeAnswer {
@@ -577,6 +580,21 @@ export const api = {
       `/api/device-tokens/${id}`,
       { method: "DELETE" },
     ),
+
+  // ---- friends & sharing
+  people: (q = "") => request<{ people: Person[] }>(`/api/people?q=${encodeURIComponent(q)}`),
+  friends: () => request<FriendsOverview>("/api/friends"),
+  requestFriend: (userId: string) =>
+    request<{ status: "pending" | "accepted"; person: Person }>("/api/friends/requests", { method: "POST", body: JSON.stringify({ userId }) }),
+  acceptFriend: (requestId: number) => request<{ ok: boolean }>(`/api/friends/requests/${requestId}/accept`, { method: "POST" }),
+  declineFriend: (requestId: number) => request<{ ok: boolean }>(`/api/friends/requests/${requestId}/decline`, { method: "POST" }),
+  unfriend: (userId: string) => request<{ ok: boolean }>(`/api/friends/${encodeURIComponent(userId)}`, { method: "DELETE" }),
+  setVisibility: (id: number, visibility: Visibility) =>
+    request<Playlist>(`/api/playlists/${id}/visibility`, { method: "PATCH", body: JSON.stringify({ visibility }) }),
+  sharedPlaylists: () => request<{ playlists: Playlist[] }>("/api/shared/playlists"),
+  followPlaylist: (id: number) => request<{ following: boolean }>(`/api/shared/playlists/${id}/follow`, { method: "POST" }),
+  unfollowPlaylist: (id: number) => request<{ following: boolean }>(`/api/shared/playlists/${id}/follow`, { method: "DELETE" }),
+  copyPlaylist: (id: number) => request<Playlist>(`/api/shared/playlists/${id}/copy`, { method: "POST", body: "{}" }),
 };
 
 /** Audio stream URL for the <audio> element (token in the query, no headers there). */

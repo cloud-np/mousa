@@ -81,16 +81,28 @@ function playlistMenu(playlist: Playlist): Menu {
       SEPARATOR,
     );
   }
-  entries.push(
-    { label: "Rename", icon: "edit", action: "rename-playlist", data: { id } },
-    { label: "Change cover", icon: "addImage", action: "change-playlist-cover", data: { id } },
-    ...(isUploadedCover(playlist.coverUrl)
-      ? [{ label: "Reset cover", icon: "refresh", action: "reset-playlist-cover", data: { id } }]
-      : []),
-    { label: "Delete playlist", icon: "trash", action: "delete-playlist", data: { id }, danger: true },
-  );
+  // ---- friends & sharing ----
+  if (playlist.readOnly) {
+    // someone else's: follow or leave it, or keep a copy of your own
+    entries.push(
+      playlist.following
+        ? { label: "Unfollow", icon: "close", action: "fr-unfollow", data: { id } }
+        : { label: "Follow", icon: "plus", action: "fr-follow", data: { id } },
+      { label: "Save a copy", icon: "download", action: "fr-copy", data: { id } },
+    );
+  } else {
+    entries.push(
+      { label: "Share…", icon: "person", action: "fr-share", data: { id }, hint: playlist.visibility === "private" ? undefined : playlist.visibility === "friends" ? "Friends" : "Everyone" },
+      { label: "Rename", icon: "edit", action: "rename-playlist", data: { id } },
+      { label: "Change cover", icon: "addImage", action: "change-playlist-cover", data: { id } },
+      ...(isUploadedCover(playlist.coverUrl)
+        ? [{ label: "Reset cover", icon: "refresh", action: "reset-playlist-cover", data: { id } }]
+        : []),
+      { label: "Delete playlist", icon: "trash", action: "delete-playlist", data: { id }, danger: true },
+    );
+  }
   const songs = `${playlist.trackCount} song${playlist.trackCount === 1 ? "" : "s"}`;
-  return { head: { art: coverArt(playlist.coverUrl, playlist.name, "art art-sm"), title: playlist.name, sub: `Playlist · ${songs}` }, entries };
+  return { head: { art: coverArt(playlist.coverUrl, playlist.name, "art art-sm"), title: playlist.name, sub: `${playlist.owner ? `By ${playlist.owner.name}` : "Playlist"} · ${songs}` }, entries };
 }
 
 /**
@@ -232,7 +244,8 @@ function menuFor(target: Element): Menu | null {
     const track = findTrack(Number(row.dataset.id));
     if (!track) return null;
     const page = row.closest<HTMLElement>("[data-playlist-id]");
-    const playlist = page?.dataset.playlistId ?? row.dataset.playlist;
+    // a playlist that is someone else's has no "Remove from playlist"
+    const playlist = page?.dataset.readonly ? undefined : (page?.dataset.playlistId ?? row.dataset.playlist);
     return trackMenu(track, { playlistId: playlist ? Number(playlist) : undefined });
   }
   return null;
