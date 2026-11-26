@@ -44,7 +44,7 @@ The web app is the only client: install it as a PWA on a phone (see
 | Accounts | One email + password account per person (Google optional), made by the owner — sign-up is closed, emails are allowlisted — plus an optional server-wide token and revocable device tokens. Each account sees only the songs it added (downloaded, imported or put in a playlist) plus the Lidarr library; a song another account already has is added instantly, never downloaded twice. |
 | Theme | A Theme page (sidebar, or Your Library on a phone) changes the whole colour scheme — nine presets, dark and light, or every colour by hand (pick a background, a text colour and an accent and the shades between follow) — and adds background images, faded into the colours (strength, blur, and a fade towards the bottom, at the edges, or even). Stored per account, so it follows you to every device; up to 12 images per account, scaled down in the browser before upload. |
 | Phone and car | Installable PWA over HTTPS with a Spotify-style phone layout: swipe across the song (mini player or the Now Playing cover) to change track, and back closes Now Playing (it is `#now-playing` in the URL), the queue or a dialog instead of leaving the app; while music plays on the phone, back at the root goes to Home and stays there rather than closing the app (which would stop the music). The Media Session API feeds the lock screen, the notification and Bluetooth/steering-wheel buttons. |
-| Offline | Nothing is downloaded to a device unless you ask: *Download all* on a playlist's page downloads every song in it, and *Download* in a song's menu (right-click, or long press on a phone) downloads just that one. Each song is stored once, so a song downloaded from one playlist is downloaded in all of them. Downloads stay until you remove them. Downloaded songs play from the device; with the server unreachable the app still opens and plays them, skipping the rest. While a song plays, the next one is fetched ahead into memory (not saved), so the change of song needs no network — with the phone locked too. |
+| Offline | Nothing is downloaded to a device unless you ask: *Download all* on a playlist's page downloads every song in it, and *Download* in a song's menu (right-click, or long press on a phone) downloads just that one. Each song is stored once, so a song downloaded from one playlist is downloaded in all of them. Downloads stay until you remove them. Downloaded songs play from the device; with the server unreachable the app still opens and plays them, skipping the rest. While a song plays, the next two are fetched ahead into memory (not saved), so the change of song needs no network — with the phone locked too. If the server cannot be reached when a song that is not on the device should start, the player waits and goes on by itself once the server is back. |
 
 ## Requirements
 
@@ -944,7 +944,7 @@ web/src/          vanilla-TS client: store, audio engine, views, keyboard
 Dockerfile        the server image (Bun, ffmpeg, yt-dlp, production node_modules)
 deploy/           compose.yaml for the homeserver, container entrypoint + yt-dlp wrapper
 docs/API.md       the HTTP API contract
-docs/PLAYBACK.md  why the next song can fail to start on a phone, the rules against it, the playback log
+docs/PLAYBACK.md  why the music can stop on a phone, the rules against it, the playback log
 ```
 
 ## Notes and limitations

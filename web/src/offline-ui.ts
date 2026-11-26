@@ -28,17 +28,18 @@ import { esc, fmtBytes, icon, setHtml } from "./ui.ts";
 
 // ---------------------------------------------------------------- network strip
 
-/** Show or hide the strip above the app that says the server is out of reach. */
-export function renderNetBar(reachable: boolean): void {
+/**
+ * Show or hide the strip above the app that says the server is out of reach. `waiting`: the
+ * song that should play is not on this device, and starts by itself once the server is back.
+ */
+export function renderNetBar(reachable: boolean, waiting = false): void {
   const bar = document.getElementById("netbar");
   if (!bar) return;
+  const text = waiting
+    ? "<strong>Offline</strong> — this song isn't on this device. The music goes on by itself when the server is back."
+    : "<strong>Offline</strong> — playing what's downloaded on this device. Changes sync when the server is back.";
   // filled only while shown, so the live region announces it when it appears
-  setHtml(
-    bar,
-    reachable
-      ? ""
-      : `${icon("cloudOff")}<span><strong>Offline</strong> — playing what's downloaded on this device. Changes sync when the server is back.</span>`,
-  );
+  setHtml(bar, reachable ? "" : `${icon("cloudOff")}<span>${text}</span>`);
   bar.classList.toggle("hidden", reachable);
   measureNetBar();
 }

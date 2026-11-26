@@ -122,6 +122,11 @@ export interface AppState {
    * (autoplay policy). The UI then offers "Tap to listen here" instead of pretending.
    */
   autoplayBlocked: boolean;
+  /**
+   * The song that should play here waits for the server (out of reach, and the device holds no
+   * copy of it): it starts by itself once the server answers (audio.ts waitForServer).
+   */
+  waitingForServer: boolean;
   /** The account's devices with the player open (the server's list; for "Connect to a device"). */
   devices: DeviceInfo[];
   loading: boolean;
@@ -237,6 +242,7 @@ const state: AppState = {
   spotifyError: null,
   spotifyPlaylists: null,
   autoplayBlocked: false,
+  waitingForServer: false,
   devices: [],
   loading: false,
   reachable: true,

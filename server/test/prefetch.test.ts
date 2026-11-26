@@ -1,8 +1,8 @@
 /**
- * The next song, fetched ahead (web/src/prefetch.ts): while a song plays on this device, the
- * one after it is fetched into memory, so the change of song needs no network — with the
- * screen off too. Which song that is first, then the module itself against a fake server (no
- * browser).
+ * The next songs, fetched ahead (web/src/prefetch.ts): while a song plays on this device, the
+ * two after it are fetched into memory, so the change of song needs no network — with the
+ * screen off too, and through a minute without the server. Which songs those are first, then
+ * the module itself against a fake server (no browser).
  *
  *   bun test server/test/prefetch.test.ts
  */
@@ -79,7 +79,18 @@ const held = new Set<number>();
 const releases: (() => void)[] = [];
 /** Answers with this status (once, unless `always`). */
 const failing = new Map<number, { status: number; always: boolean }>();
+/** The body breaks off after this many bytes (once): the connection dropped part-way. */
+const cutAfter = new Map<number, number>();
+/** The Range header each request for a track carried (null: none). */
+const ranges = new Map<number, (string | null)[]>();
 const realFetch = globalThis.fetch;
+
+/** The file's bytes: each one its offset, so a copy pieced together from two answers can be checked. */
+function fileBytes(size: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(new ArrayBuffer(size));
+  for (let i = 0; i < size; i++) bytes[i] = i % 251;
+  return bytes;
+}
 
 async function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
   const url = new URL(String(input), "http://mousa.test");
@@ -99,11 +110,41 @@ async function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Prom
     return Response.json({ error: "nope" }, { status: failure.status });
   }
   const size = 1000 + id;
-  return new Response(new Uint8Array(size), { headers: { "Content-Type": "audio/flac", "Content-Length": String(size) } });
+  const etag = `"${id}-${size}"`;
+  const headers = new Headers(init.headers);
+  const range = headers.get("Range");
+  ranges.set(id, [...(ranges.get(id) ?? []), range]);
+  const from = range && headers.get("If-Range") === etag ? Number(/^bytes=(\d+)-$/.exec(range)?.[1] ?? 0) : 0;
+  const bytes = fileBytes(size).slice(from);
+  const answer = {
+    status: from > 0 ? 206 : 200,
+    headers: {
+      "Content-Type": "audio/flac",
+      "Content-Length": String(bytes.byteLength),
+      ETag: etag,
+      ...(from > 0 ? { "Content-Range": `bytes ${from}-${size - 1}/${size}` } : {}),
+    },
+  };
+  const cut = cutAfter.get(id);
+  if (cut === undefined) return new Response(bytes, answer);
+  cutAfter.delete(id);
+  // the first `cut` bytes arrive, then the connection goes
+  let sent = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (sent) {
+        controller.error(new TypeError("the connection dropped"));
+        return;
+      }
+      sent = true;
+      controller.enqueue(bytes.slice(0, cut));
+    },
+  });
+  return new Response(body, answer);
 }
 
 const prefetch = await import("../../web/src/prefetch.ts");
-const { MAX_PREFETCH_BYTES, prefetchFor, prefetchTarget, prefetchedUrl } = prefetch;
+const { MAX_AHEAD_BYTES, MAX_PREFETCH_BYTES, prefetchFor, prefetchTargets, prefetchedUrl } = prefetch;
 const connectivity = await import("../../web/src/connectivity.ts");
 const { isPlayable, readyCopy, sourceName } = await import("../../web/src/sources.ts");
 const { advanceTarget } = await import("../../web/src/audio-policy.ts");
@@ -122,38 +163,47 @@ const settle = () => Bun.sleep(80);
 
 // ---------------------------------------------------------------- which song
 
-describe("prefetchTarget (the song to fetch ahead)", () => {
+describe("prefetchTargets (the songs to fetch ahead)", () => {
   const none = () => false;
+  const ids = (state: PlayerState | null, isStored: (id: number) => boolean = none) => prefetchTargets(state, isStored).map((t) => t.id);
 
-  test("the song that plays when this one ends: the next in play order", () => {
-    expect(prefetchTarget(player([1, 2, 3], 0), none)?.id).toBe(2);
-    // shuffled: the next in the order dealt, not in the list
-    expect(prefetchTarget(player([1, 2, 3], 0, { shuffle: true, playOrder: [0, 2, 1] }), none)?.id).toBe(3);
+  test("the two songs that play after this one, soonest first, in play order", () => {
+    expect(ids(player([1, 2, 3, 4], 0))).toEqual([2, 3]);
+    // shuffled: the order they will play in, not the queue's
+    expect(ids(player([1, 2, 3, 4], 0, { shuffle: true, playOrder: [0, 3, 1, 2] }))).toEqual([4, 2]);
   });
 
   test("a song whose file is missing is passed over, as the engine passes it over", () => {
-    expect(prefetchTarget(player([track(1), track(2, { missing: true }), track(3)], 0), none)?.id).toBe(3);
+    expect(ids(player([track(1), track(2, { missing: true }), track(3), track(4)], 0))).toEqual([3, 4]);
   });
 
   test("after the last song nothing — unless repeat all goes round to the first", () => {
-    expect(prefetchTarget(player([1, 2, 3], 2), none)).toBeNull();
-    expect(prefetchTarget(player([1, 2, 3], 2, { repeat: "all" }), none)?.id).toBe(1);
+    expect(ids(player([1, 2, 3], 2))).toEqual([]);
+    expect(ids(player([1, 2, 3], 1))).toEqual([3]);
+    expect(ids(player([1, 2, 3], 2, { repeat: "all" }))).toEqual([1, 2]);
   });
 
-  test("nothing when repeat one plays this song again, or the same file comes next (the engine seeks back)", () => {
-    expect(prefetchTarget(player([1, 2], 0, { repeat: "one" }), none)).toBeNull();
-    expect(prefetchTarget(player([1, 1, 2], 0), none)).toBeNull();
-    expect(prefetchTarget(player([1], 0, { repeat: "all" }), none)).toBeNull();
+  test("nothing when repeat one plays this song again; the same file coming next is not fetched (the engine seeks back)", () => {
+    expect(ids(player([1, 2], 0, { repeat: "one" }))).toEqual([]);
+    expect(ids(player([1, 1, 2], 0))).toEqual([2]);
+    expect(ids(player([1], 0, { repeat: "all" }))).toEqual([]);
   });
 
-  test("nothing for a downloaded song (its copy is ready) or a file too big to hold in memory", () => {
-    expect(prefetchTarget(player([1, 2], 0), (id) => id === 2)).toBeNull();
-    expect(prefetchTarget(player([track(1), track(2, { fileSize: MAX_PREFETCH_BYTES + 1 })], 0), none)).toBeNull();
+  test("not a downloaded song (its copy is ready), nor a file too big to hold in memory — the other one still is", () => {
+    expect(ids(player([1, 2, 3], 0), (id) => id === 2)).toEqual([3]);
+    expect(ids(player([track(1), track(2, { fileSize: MAX_PREFETCH_BYTES + 1 }), track(3)], 0))).toEqual([3]);
+    expect(ids(player([track(1), track(2, { fileSize: MAX_PREFETCH_BYTES }), track(3)], 0))).toEqual([2]);
+  });
+
+  test("the second song comes along only while the two fit in memory together", () => {
+    const half = Math.floor(MAX_AHEAD_BYTES / 2);
+    expect(ids(player([track(1), track(2, { fileSize: half }), track(3, { fileSize: half })], 0))).toEqual([2, 3]);
+    expect(ids(player([track(1), track(2, { fileSize: half + 1 }), track(3, { fileSize: half })], 0))).toEqual([2]);
   });
 
   test("nothing with nothing loaded", () => {
-    expect(prefetchTarget(player([1, 2], 0, { track: null }), none)).toBeNull();
-    expect(prefetchTarget(null, none)).toBeNull();
+    expect(ids(null)).toEqual([]);
+    expect(ids(player([], 0))).toEqual([]);
   });
 });
 
@@ -162,7 +212,7 @@ describe("prefetchTarget (the song to fetch ahead)", () => {
 describe("fetching ahead", () => {
   beforeAll(() => {
     globalThis.fetch = fakeFetch as typeof fetch;
-    prefetch.setPrefetchDelays({ startMs: 20, retryMs: [20, 20] });
+    prefetch.setPrefetchDelays({ startMs: 20, retryMs: [20] });
   });
 
   afterAll(() => {
@@ -172,33 +222,39 @@ describe("fetching ahead", () => {
     globals.localStorage = realLocalStorage;
   });
 
-  test("a song playing here gets the next one fetched into memory, once, typed for Safari", async () => {
-    const state = player([501, 502, 503], 0);
+  test("a song playing here gets the two after it fetched into memory, the next one first, once each, typed for Safari", async () => {
+    const state = player([501, 502, 503, 504], 0);
     prefetchFor(state, true);
     // the song that just started has the connection to itself first
     expect(streamed.get(502)).toBeUndefined();
     await ready(502);
+    // one at a time: the song after it follows
+    await ready(503);
     prefetchFor(state, true);
     prefetchFor({ ...state, positionMs: 30_000 }, true);
     await settle();
     expect(streamed.get(502)).toBe(1);
+    expect(streamed.get(503)).toBe(1);
     expect(streamed.get(501)).toBeUndefined();
-    expect(streamed.get(503)).toBeUndefined();
+    expect(streamed.get(504)).toBeUndefined();
     const blob = await (await realFetch(prefetchedUrl(502) as string)).blob();
     expect(blob.size).toBe(1502);
     expect(blob.type).toBe("audio/flac");
   });
 
-  test("moving on: the song fetched ahead is kept while it plays, the one after it is fetched, and it goes after", async () => {
-    prefetchFor(player([501, 502, 503], 1), true);
+  test("moving on: a song fetched ahead is kept while it plays, the next ones are fetched, and it goes after", async () => {
+    prefetchFor(player([501, 502, 503, 504], 1), true);
     expect(prefetchedUrl(502)).not.toBeNull();
-    await ready(503);
-    prefetchFor(player([501, 502, 503], 2), true);
+    expect(prefetchedUrl(503)).not.toBeNull();
+    await ready(504);
+    prefetchFor(player([501, 502, 503, 504], 2), true);
     expect(prefetchedUrl(502)).toBeNull();
     expect(prefetchedUrl(503)).not.toBeNull();
-    // the last song: nothing after it
+    expect(prefetchedUrl(504)).not.toBeNull();
+    // the song before the last: only the last one follows, and it is here already
     await settle();
     expect(streamed.get(501)).toBeUndefined();
+    expect(streamed.get(504)).toBe(1);
   });
 
   test("a remote control, a paused player or a server out of reach fetches nothing", async () => {
@@ -224,23 +280,24 @@ describe("fetching ahead", () => {
   });
 
   test("a run of skips fetches nothing for the songs skipped past", async () => {
-    const queue = [551, 552, 553, 554];
+    const queue = [551, 552, 553, 554, 555];
     prefetchFor(player(queue, 0), true);
     prefetchFor(player(queue, 1), true);
     prefetchFor(player(queue, 2), true);
     await ready(554);
+    await ready(555);
     expect(streamed.get(552)).toBeUndefined();
     expect(streamed.get(553)).toBeUndefined();
   });
 
   test("the queue moving on mid-fetch drops that fetch for the new next song", async () => {
     held.add(562);
-    const queue = [561, 562, 563, 564];
+    const queue = [561, 562, 563, 564, 565];
     prefetchFor(player(queue, 0), true);
     await until(() => streamed.get(562) === 1, "the fetch of 562 to start");
-    // a song chosen elsewhere: 563 plays, 564 is next
-    prefetchFor(player(queue, 2), true);
-    await ready(564);
+    // a song chosen elsewhere: 564 plays, 565 is next
+    prefetchFor(player(queue, 3), true);
+    await ready(565);
     for (const release of releases.splice(0)) release();
     held.clear();
     await settle();
@@ -253,32 +310,68 @@ describe("fetching ahead", () => {
   // reach a song that is not downloaded is not playable — so at the end of a song the engine
   // found nothing to move on to, and stopped. A song fetched ahead plays all the same.
   test("the end of a song with the server wrongly taken for out of reach: the song fetched ahead plays (sources.ts)", async () => {
-    const state = player([591, 592, 593], 0);
+    const state = player([591, 592, 593, 594], 0);
     prefetchFor(state, true);
     await ready(592);
+    await ready(593);
     connectivity.reportServerDown();
     try {
       expect(readyCopy(592)).toEqual({ url: prefetchedUrl(592) as string, from: "prefetch" });
       expect(sourceName(592)).toBe("prefetch");
       // what the engine moves on to when 591 ends (audio.ts advanceLocally)
       expect(advanceTarget(state, "ended", isPlayable)?.item.track.id).toBe(592);
+      // and the one after it is in memory too: two songs' worth of time without the server
+      expect(advanceTarget({ ...state, track: state.queue[1]!.track, queueIndex: 1, playOrderIndex: 1 }, "ended", isPlayable)?.item.track.id).toBe(593);
       // one not fetched ahead (nor downloaded) has no source with the server out of reach
-      expect(isPlayable(state.queue[2]!)).toBe(false);
-      expect(sourceName(593)).toBe("none");
+      expect(isPlayable(state.queue[3]!)).toBe(false);
+      expect(sourceName(594)).toBe("none");
     } finally {
       connectivity.reportServerOk();
     }
     // reachable, it streams
-    expect(isPlayable(state.queue[2]!)).toBe(true);
-    expect(sourceName(593)).toBe("stream");
+    expect(isPlayable(state.queue[3]!)).toBe(true);
+    expect(sourceName(594)).toBe("stream");
     prefetchFor(null, false);
   });
 
-  test("a failed fetch is tried again; a file gone from the server is not (it streams, and is skipped, as before)", async () => {
+  test("the server going out of reach does not throw away a fetch that is still coming in", async () => {
+    held.add(602);
+    prefetchFor(player([601, 602], 0), true);
+    await until(() => streamed.get(602) === 1, "the fetch of 602 to start");
+    connectivity.reportServerDown();
+    try {
+      for (const release of releases.splice(0)) release();
+      held.clear();
+      await ready(602);
+      expect(streamed.get(602)).toBe(1);
+    } finally {
+      connectivity.reportServerOk();
+    }
+    prefetchFor(null, false);
+  });
+
+  test("a failed fetch is tried again — for as long as the song is coming up; a file gone from the server is not (it streams, and is skipped, as before)", async () => {
     failing.set(572, { status: 500, always: false });
     prefetchFor(player([571, 572], 0), true);
     await ready(572);
     expect(streamed.get(572)).toBe(2);
+
+    // a burst of failures (a phone between two networks) used to end in "gave up": it streamed
+    // at the end of the song after all. Now it is still asked for when the burst is over.
+    failing.set(576, { status: 500, always: true });
+    prefetchFor(player([575, 576], 0), true);
+    await until(() => (streamed.get(576) ?? 0) >= 8, "eight attempts at 576");
+    expect(prefetchedUrl(576)).toBeNull();
+    failing.delete(576);
+    await ready(576);
+
+    // while the next song sits out a wait, the one after it is fetched
+    failing.set(578, { status: 500, always: true });
+    prefetchFor(player([577, 578, 579], 0), true);
+    await ready(579);
+    expect(prefetchedUrl(578)).toBeNull();
+    failing.delete(578);
+    await ready(578);
 
     failing.set(582, { status: 404, always: true });
     prefetchFor(player([581, 582], 0), true);
@@ -286,5 +379,16 @@ describe("fetching ahead", () => {
     await settle();
     expect(streamed.get(582)).toBe(1);
     expect(prefetchedUrl(582)).toBeNull();
+  });
+
+  test("a fetch that breaks off part-way goes on from where it stopped (a Range request), and the copy is whole", async () => {
+    cutAfter.set(612, 700);
+    prefetchFor(player([611, 612], 0), true);
+    await ready(612);
+    expect(ranges.get(612)).toEqual([null, "bytes=700-"]);
+    const copy = new Uint8Array(await (await realFetch(prefetchedUrl(612) as string)).arrayBuffer());
+    expect(copy.byteLength).toBe(1612);
+    expect(copy).toEqual(fileBytes(1612));
+    prefetchFor(null, false);
   });
 });

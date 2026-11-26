@@ -10,12 +10,21 @@
  * device", and the music stopped until someone opened the app. A downloaded song never had
  * that problem: its file is open already, and the change of song needs nothing but memory.
  *
- * So while a song plays on this device, the one after it (in play order) is fetched whole and
- * kept as an object URL. The audio engine (audio.ts) plays it from there the moment this one
- * ends — in the same task, no network — and counts it as playable with the server out of reach.
- * This is not a download: nothing is stored, nothing shows as downloaded, and the copy goes once
- * the song has played (or the queue went elsewhere). At most two are held: the song playing
- * (when it came from here) and the next one.
+ * So while a song plays on this device, the songs after it (in play order: the next one, then
+ * the one after that) are fetched whole and kept as object URLs. The audio engine (audio.ts)
+ * plays the next one from there the moment this one ends — in the same task, no network — and
+ * counts it as playable with the server out of reach. The second one is the slack: a phone
+ * between two networks, in a lift or a tunnel is without the server for longer than the rest of
+ * one song, and with one song held the music stopped at the end of it. This is not a download:
+ * nothing is stored, nothing shows as downloaded, and a copy goes once its song has played (or
+ * the queue went elsewhere). At most three are held: the song playing (when it came from here)
+ * and the two after it.
+ *
+ * A fetch that fails is tried again for as long as its song is still coming up: on a phone the
+ * failures come in bursts (the screen locking, a network handover), and a song given up on had
+ * to stream at the worst moment after all. What had arrived is kept, and the next attempt asks
+ * for the rest only (a Range request) — a big file on a poor connection would otherwise start
+ * over each time, and never arrive.
  *
  * Nothing is fetched on a device that is not the one playing (a remote control), while paused,
  * with the server out of reach, for a song downloaded already (offline.ts has its copy ready),
@@ -24,21 +33,29 @@
 import { authHeaders, fetchWithTimeout, type PlayerState, type Track } from "./api.ts";
 import { isReachable, onReachabilityChange } from "./connectivity.ts";
 import { answeredSize, bodyComplete, isCached, mimeOf } from "./offline.ts";
-import { pickAdjacent } from "./play-order.ts";
+import { upcomingTracks } from "./play-order.ts";
 import { logPlayback } from "./playback-log.ts";
 
-/** Files bigger than this are not held in memory (two may be at a time): they stream. */
+/** Files bigger than this are not held in memory: they stream. */
 export const MAX_PREFETCH_BYTES = 100 * 1024 * 1024;
+/** How many songs after the one playing are fetched ahead. */
+export const PREFETCH_AHEAD = 2;
+/**
+ * What the songs fetched ahead may weigh together. The next one always fits (it is at most
+ * MAX_PREFETCH_BYTES); the one after it only comes along while both stay under this.
+ */
+export const MAX_AHEAD_BYTES = MAX_PREFETCH_BYTES;
 /**
  * How long a song plays before the next one is fetched: the song that just started has the
  * connection to itself first, and a run of skips fetches nothing for the songs skipped past.
  */
 let startDelayMs = 2_000;
 /**
- * Waits before another attempt after a failure, one per attempt; then the song streams. Enough
- * of them to outlast a burst: iOS fails whatever is in flight when the screen locks.
+ * Waits before another attempt after a failure, one per attempt; from then on the last one,
+ * for as long as the song is still coming up. iOS fails whatever is in flight when the screen
+ * locks, and a phone changing networks fails a few in a row.
  */
-let retryDelaysMs = [5_000, 15_000, 30_000, 30_000, 30_000];
+let retryDelaysMs = [5_000, 15_000, 30_000];
 /** A fetch that receives nothing for this long is dropped and tried again. */
 const STALL_TIMEOUT_MS = 30_000;
 /** A copy let go lives this long more: the <audio> element may still be reading it. */
@@ -47,16 +64,24 @@ const REVOKE_DELAY_MS = 60_000;
 // ---------------------------------------------------------------- pure parts
 
 /**
- * The song to fetch ahead: the one that plays when the current one ends — the next in play
- * order whose file exists, round again with repeat all. None when nothing follows, when repeat
- * one plays this one again, when it is this very file again (the engine just seeks back), when
- * it is downloaded (`isStored`), or when it is too big to hold.
+ * The songs to fetch ahead, soonest first: of the PREFETCH_AHEAD songs that play after the
+ * current one (in play order, files that exist, round again with repeat all), those the device
+ * has no copy of yet. None when nothing follows or when repeat one plays this one again. Left
+ * out: this very file coming up again (the engine just seeks back), a downloaded song
+ * (`isStored`: its copy is ready), a file too big to hold, and a second song that would take
+ * the two over MAX_AHEAD_BYTES.
  */
-export function prefetchTarget(state: PlayerState | null, isStored: (id: number) => boolean): Track | null {
-  if (!state?.track || state.repeat === "one") return null;
-  const next = pickAdjacent(state, (item) => !item.track.missing)?.item.track;
-  if (!next || next.id === state.track.id || isStored(next.id)) return null;
-  return next.fileSize > MAX_PREFETCH_BYTES ? null : next;
+export function prefetchTargets(state: PlayerState | null, isStored: (id: number) => boolean): Track[] {
+  if (!state?.track || state.repeat === "one") return [];
+  const targets: Track[] = [];
+  let bytes = 0;
+  for (const next of upcomingTracks(state, PREFETCH_AHEAD)) {
+    if (next.id === state.track.id || isStored(next.id)) continue;
+    if (next.fileSize > MAX_PREFETCH_BYTES || bytes + next.fileSize > MAX_AHEAD_BYTES) continue;
+    bytes += next.fileSize;
+    targets.push(next);
+  }
+  return targets;
 }
 
 // ---------------------------------------------------------------- state
@@ -65,14 +90,18 @@ export function prefetchTarget(state: PlayerState | null, isStored: (id: number)
 const ready = new Map<number, string>();
 /** The one fetch under way. */
 let inflight: { trackId: number; controller: AbortController } | null = null;
-/** The song to fetch now, and since when (for startDelayMs). */
-let target: Track | null = null;
-let targetSince = 0;
-/** Failed attempts at `target`, and when the next one may go. */
-let failures = 0;
-let retryAt = 0;
-/** A failure that another attempt cannot mend (the file is gone, too big): the song streams. */
-let givenUp = false;
+/** The songs to fetch now, soonest first. */
+let targets: Track[] = [];
+/** The song playing when they were last worked out, and since when (for startDelayMs). */
+let currentId: number | null = null;
+let currentSince = 0;
+/** Per song still coming up: failed attempts, when the next one may go, and whether another can help at all. */
+const attempts = new Map<number, { failures: number; retryAt: number; givenUp: boolean }>();
+/**
+ * The part of a song that arrived before its fetch failed, to go on from (a Range request).
+ * `etag` is the file it is a part of: the server sends the whole file again if that changed.
+ */
+let partial: { trackId: number; etag: string; chunks: BlobPart[]; bytes: number } | null = null;
 /** What prefetchFor() last heard: the state, and whether this device makes the sound. */
 let held: PlayerState | null = null;
 let playingHere = false;
@@ -92,55 +121,61 @@ export function dropPrefetched(trackId: number): void {
   if (!url) return;
   ready.delete(trackId);
   URL.revokeObjectURL(url);
-  if (target?.id === trackId) givenUp = true;
+  attemptsOf(trackId).givenUp = true;
 }
 
 /**
- * The player moved (main.ts applyPlayer, after every state applied): fetch the song after the
+ * The player moved (main.ts applyPlayer, after every state applied): fetch the songs after the
  * current one when this device is the one that plays (`here`), and let go of every copy that
- * is neither playing nor next.
+ * is neither playing nor coming up.
  */
 export function prefetchFor(state: PlayerState | null, here: boolean): void {
   start();
   held = state;
   playingHere = here;
-  const next = here ? prefetchTarget(state, isCached) : null;
-  if (next?.id !== target?.id) {
-    target = next;
-    targetSince = Date.now();
-    failures = 0;
-    retryAt = 0;
-    givenUp = false;
-  } else if (next) {
-    target = next;
+  targets = here ? prefetchTargets(state, isCached) : [];
+  const playing = here ? (state?.track?.id ?? null) : null;
+  if (playing !== currentId) {
+    currentId = playing;
+    currentSince = Date.now();
   }
-  const keep = new Set<number>();
-  if (here && state?.track) keep.add(state.track.id);
-  if (target) keep.add(target.id);
+  const keep = new Set<number>(targets.map((track) => track.id));
+  if (playing !== null) keep.add(playing);
   for (const id of [...ready.keys()]) if (!keep.has(id)) release(id);
-  if (inflight && inflight.trackId !== target?.id) abort();
+  // what is no longer coming up starts from nothing if it ever does again
+  for (const id of [...attempts.keys()]) if (!keep.has(id)) attempts.delete(id);
+  if (partial && !keep.has(partial.trackId)) partial = null;
+  if (inflight && !targets.some((track) => track.id === inflight?.trackId)) abort();
   pump();
 }
 
 /** Test hook: shorter waits. */
 export function setPrefetchDelays(delays: { startMs?: number; retryMs?: number[] }): void {
   if (delays.startMs !== undefined) startDelayMs = delays.startMs;
-  if (delays.retryMs !== undefined) retryDelaysMs = delays.retryMs;
+  if (delays.retryMs !== undefined && delays.retryMs.length > 0) retryDelaysMs = delays.retryMs;
 }
 
 // ---------------------------------------------------------------- internals
+
+function attemptsOf(trackId: number): { failures: number; retryAt: number; givenUp: boolean } {
+  let entry = attempts.get(trackId);
+  if (!entry) {
+    entry = { failures: 0, retryAt: 0, givenUp: false };
+    attempts.set(trackId, entry);
+  }
+  return entry;
+}
 
 function start(): void {
   if (started) return;
   started = true;
   onReachabilityChange((reachable) => {
-    if (reachable) {
-      // the network is back: no need to sit out a wait it caused
-      retryAt = 0;
-      pump();
-    } else {
-      abort();
-    }
+    if (!reachable) return;
+    // The network is back: no need to sit out a wait it caused. (Going out of reach stops
+    // nothing: the flag is a hint, and a fetch that still receives is worth more than it — one
+    // that does not is dropped by its own stall timer.)
+    for (const entry of attempts.values()) entry.retryAt = 0;
+    pump();
   });
 }
 
@@ -164,65 +199,102 @@ function abort(): void {
   job.controller.abort();
 }
 
-/** Start the fetch now if it is due, or look again once it is. */
+/** Start the next fetch that is due, or look again once one is. */
 function pump(): void {
   if (timer) clearTimeout(timer);
   timer = null;
-  const track = target;
-  if (!track || givenUp || inflight || ready.has(track.id)) return;
+  if (inflight || targets.length === 0) return;
   if (!playingHere || !held?.isPlaying || !isReachable()) return;
-  const wait = Math.max(targetSince + startDelayMs, retryAt) - Date.now();
-  if (wait > 0) {
-    timer = setTimeout(pump, wait);
-    return;
+  const now = Date.now();
+  let wakeAt = Infinity;
+  // the soonest song first; while that one sits out a wait after a failure, the one after it goes
+  for (const track of targets) {
+    if (ready.has(track.id)) continue;
+    const entry = attemptsOf(track.id);
+    if (entry.givenUp) continue;
+    const dueAt = Math.max(currentSince + startDelayMs, entry.retryAt);
+    if (dueAt <= now) {
+      void fetchAhead(track);
+      return;
+    }
+    wakeAt = Math.min(wakeAt, dueAt);
   }
-  void fetchAhead(track);
+  if (wakeAt !== Infinity) timer = setTimeout(pump, wakeAt - now);
+}
+
+/** Where a 206's bytes start in the file, or null. */
+function rangeStart(res: Response): number | null {
+  const from = /^bytes\s+(\d+)-/.exec(res.headers.get("content-range") ?? "")?.[1];
+  return from === undefined ? null : Number(from);
 }
 
 async function fetchAhead(track: Track): Promise<void> {
   const controller = new AbortController();
   const job = { trackId: track.id, controller };
   inflight = job;
+  const entry = attemptsOf(track.id);
+  const resume = partial?.trackId === track.id ? partial : null;
+  partial = null;
+  let chunks: BlobPart[] = [];
+  let received = 0;
+  let etag: string | null = null;
   let stallTimer: ReturnType<typeof setTimeout> | null = null;
   const armStallTimer = (): void => {
     if (stallTimer) clearTimeout(stallTimer);
     stallTimer = setTimeout(() => controller.abort(), STALL_TIMEOUT_MS);
   };
-  /** Another attempt later — or none, when it cannot help. */
+  /** Keep what arrived for the next attempt (a weak validator cannot vouch for byte ranges). */
+  const keepPart = (): void => {
+    if (received > 0 && etag && !etag.startsWith("W/")) partial = { trackId: track.id, etag, chunks, bytes: received };
+    else if (received === 0 && resume) partial = resume;
+  };
+  /** Another attempt later — or none, when it cannot help (`final`: the file is gone, or too big). */
   const failed = (why: string, final = false): void => {
-    failures++;
-    const delay = retryDelaysMs[failures - 1];
-    if (final || delay === undefined) {
-      givenUp = true;
+    entry.failures++;
+    if (final) {
+      entry.givenUp = true;
       console.warn(`[mousa] could not fetch track ${track.id} ahead (${why}): it streams when it comes`);
-      logPlayback("prefetch-gave-up", { track: track.id, why, attempts: failures });
+      logPlayback("prefetch-gave-up", { track: track.id, why, attempts: entry.failures });
       return;
     }
-    logPlayback("prefetch-failed", { track: track.id, why, retryInMs: delay });
-    retryAt = Date.now() + delay;
+    const delay = retryDelaysMs[Math.min(entry.failures, retryDelaysMs.length) - 1] as number;
+    logPlayback("prefetch-failed", { track: track.id, why, attempt: entry.failures, keptBytes: partial?.bytes ?? 0, retryInMs: delay });
+    entry.retryAt = Date.now() + delay;
   };
   const startedAt = Date.now();
   try {
     armStallTimer();
+    const headers = authHeaders();
+    if (resume) {
+      headers.set("Range", `bytes=${resume.bytes}-`);
+      headers.set("If-Range", resume.etag);
+    }
     const res = await fetchWithTimeout(
       `/api/tracks/${track.id}/stream`,
-      { headers: authHeaders(), credentials: "same-origin", cache: "no-store", signal: controller.signal },
+      { headers, credentials: "same-origin", cache: "no-store", signal: controller.signal },
       0,
     );
     if (inflight !== job) {
       void res.body?.cancel().catch(() => undefined);
       return;
     }
+    // 206: the rest of a fetch that failed part-way; 200: the whole file (nothing to go on
+    // from, or the file changed since — If-Range)
+    const resumed = res.status === 206 && resume !== null && rangeStart(res) === resume.bytes;
     const expected = answeredSize(res);
-    if (res.status !== 200 || (expected !== null && expected > MAX_PREFETCH_BYTES)) {
+    if ((res.status !== 200 && !resumed) || (expected !== null && expected > MAX_PREFETCH_BYTES)) {
       void res.body?.cancel().catch(() => undefined);
       // gone from the server: the engine finds that out (and skips it) when it comes up
       const gone = res.status === 404 || res.status === 410;
-      failed(res.status === 200 ? "too big to hold" : `HTTP ${res.status}`, gone || res.status === 200);
+      const tooBig = res.status === 200 || resumed;
+      failed(tooBig ? "too big to hold" : `HTTP ${res.status}`, gone || tooBig);
       return;
     }
-    const chunks: BlobPart[] = [];
-    let received = 0;
+    etag = res.headers.get("etag");
+    if (resumed && resume) {
+      chunks = resume.chunks;
+      received = resume.bytes;
+    }
     const reader = res.body?.getReader();
     if (reader) {
       for (;;) {
@@ -240,18 +312,26 @@ async function fetchAhead(track: Track): Promise<void> {
     } else {
       const blob = await res.blob();
       chunks.push(blob);
-      received = blob.size;
+      received += blob.size;
     }
     if (inflight !== job) return;
     if (!bodyComplete(received, expected)) {
+      keepPart();
       failed(`received ${received} of ${expected ?? "?"} bytes`);
       return;
     }
     ready.set(track.id, URL.createObjectURL(new Blob(chunks, { type: mimeOf(track) })));
-    logPlayback("prefetch-ready", { track: track.id, bytes: received, ms: Date.now() - startedAt });
+    attempts.delete(track.id);
+    logPlayback("prefetch-ready", {
+      track: track.id,
+      bytes: received,
+      ms: Date.now() - startedAt,
+      ...(resumed && resume ? { resumedAt: resume.bytes } : {}),
+    });
   } catch (err) {
-    // let go meanwhile (the queue moved on, the server went out of reach): not its fault
+    // let go meanwhile (the queue moved on): not its fault, and nothing of it is wanted
     if (inflight !== job) return;
+    keepPart();
     failed((err as Error).message || String(err));
   } finally {
     if (stallTimer) clearTimeout(stallTimer);

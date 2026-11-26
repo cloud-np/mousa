@@ -1356,7 +1356,7 @@ export function render(state: AppState, changed?: ReadonlySet<StateKey>): void {
   const selectionStart = isText ? active.selectionStart : null;
   const selectionEnd = isText ? active.selectionEnd : null;
 
-  if (has("reachable")) renderNetBar(state.reachable);
+  if (has("reachable", "waitingForServer")) renderNetBar(state.reachable, state.waitingForServer);
   if (has("view", "playlists", "currentPlaylist", "downloadsActive", "home", "health", "importJobs", "friends", "gifts")) renderSidebar(state);
   if (all) renderAccount();
   const drawn = has("view", ...VIEW_DEPS[state.view]) ? renderView(state) : false;

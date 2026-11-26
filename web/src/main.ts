@@ -183,6 +183,7 @@ subscribe((state, changed) => {
 });
 audio.setApply((state, origin) => applyPlayer(state, origin));
 audio.setBlockedListener((blocked) => setState({ autoplayBlocked: blocked }));
+audio.setWaitingListener((waiting) => setState({ waitingForServer: waiting }));
 audio.setPlaybackListener(() => {
   updateMediaSession(getState().player, audio.position());
   // started in the background (the lock screen's play): it has to hear "pause" from elsewhere

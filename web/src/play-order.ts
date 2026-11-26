@@ -3,7 +3,7 @@
  * (offline) transport and the queue view. Pure functions over a PlayerState: no DOM, no
  * network, no imports beyond types — so any module can use them without a cycle.
  */
-import type { PlayerState, QueueItem } from "./api.ts";
+import type { PlayerState, QueueItem, Track } from "./api.ts";
 
 /** Queue indices in the order they will actually play (shuffle included). */
 export function playOrderOf(state: PlayerState): number[] | null {
@@ -54,17 +54,20 @@ export function pickAdjacent(
 }
 
 /**
- * Track ids that will play after the current one, in play order, at most `limit` of them
- * (wrapping only with repeat all). Used to decide which downloaded copies to have ready.
+ * The tracks that will play after the current one, in play order, at most `limit` of them
+ * (wrapping only with repeat all): each file once, and none whose file is missing. Used to
+ * decide which copies to have ready — downloaded ones (offline.ts) and the songs fetched ahead
+ * (prefetch.ts).
  */
-export function upcomingTrackIds(state: PlayerState, limit: number): number[] {
+export function upcomingTracks(state: PlayerState, limit: number): Track[] {
   const order = playOrderOf(state);
   if (!order || order.length === 0 || limit <= 0) return [];
   const at = playOrderIndexOf(state, order);
   const byIndex = new Map(state.queue.map((item) => [item.index, item]));
-  const ids: number[] = [];
+  const tracks: Track[] = [];
+  const seen = new Set<number>();
   const n = order.length;
-  for (let k = 1; k < n + 1 && ids.length < limit; k++) {
+  for (let k = 1; k < n + 1 && tracks.length < limit; k++) {
     let position = at + k;
     if (position >= n) {
       if (state.repeat !== "all") break;
@@ -72,7 +75,15 @@ export function upcomingTrackIds(state: PlayerState, limit: number): number[] {
     }
     if (position === at) break;
     const item = byIndex.get(order[position] as number);
-    if (item && !item.track.missing && !ids.includes(item.track.id)) ids.push(item.track.id);
+    if (item && !item.track.missing && !seen.has(item.track.id)) {
+      seen.add(item.track.id);
+      tracks.push(item.track);
+    }
   }
-  return ids;
+  return tracks;
+}
+
+/** The ids of upcomingTracks(). */
+export function upcomingTrackIds(state: PlayerState, limit: number): number[] {
+  return upcomingTracks(state, limit).map((track) => track.id);
 }

@@ -8,7 +8,9 @@
  * 2. Else the server's stream, while the server is taken for reachable (connectivity.ts).
  * 3. Else a download whose copy is not open yet. Opening it is async, so the engine does that
  *    only where it can wait; offline it is the only way.
- * 4. Else nothing: the server is out of reach and the song is not on the device. It is skipped.
+ * 4. Else nothing: the server is out of reach and the song is not on the device. It is skipped
+ *    for one that is — and when none is, the engine waits on it for the server rather than
+ *    stop (audio.ts waitForServer).
  *
  * The end of a song is where this matters most, and where it kept going wrong on phones. With
  * the screen off the system gives the app the least room at exactly that moment: iOS may
