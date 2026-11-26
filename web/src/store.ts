@@ -23,7 +23,7 @@ export interface ImportFile {
   text: string;
 }
 
-export type ViewName = "home" | "discover" | "search" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme" | "friends" | "rewind" | "messages";
+export type ViewName = "discover" | "library" | "playlists" | "playlist" | "import" | "downloads" | "theme" | "friends" | "rewind" | "messages";
 export type LibrarySort = "added" | "title" | "artist" | "plays" | "album";
 
 export interface AppState {
@@ -196,7 +196,7 @@ export function shownPlaylistTracks(s: AppState = state): Track[] {
 }
 
 const state: AppState = {
-  view: "home",
+  view: "discover",
   library: [],
   libraryTotal: 0,
   librarySort: "added",
@@ -243,7 +243,7 @@ const state: AppState = {
   localMode: false,
   offlineRev: 0,
   // the same as discover.ts's EMPTY_DISCOVER (not imported: discover.ts imports this module)
-  discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, popular: null, popularLoading: false, filter: "all", stack: [], origin: null },
+  discover: { library: null, libraryLocal: false, youtube: null, youtubeError: null, youtubeLoading: false, popular: null, popularLoading: false, filter: "all", stack: [] },
   themeRev: 0,
   // the same as friends.ts's EMPTY_FRIENDS (not imported: friends.ts imports this module)
   friends: { loaded: false, overview: null, shared: [] },

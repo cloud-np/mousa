@@ -122,7 +122,7 @@ export function installPreview(options: { playerElement: HTMLMediaElement; pause
   pausePlayer = options.pausePlayer;
   playerElement.addEventListener("playing", () => stopPreview());
   subscribe((state, changed) => {
-    // its controls are on the search page: leaving it stops the preview
-    if (changed.has("view") && state.view !== "search") stopPreview();
+    // its controls are on the search results (Discover): leaving it stops the preview
+    if (changed.has("view") && state.view !== "discover") stopPreview();
   });
 }

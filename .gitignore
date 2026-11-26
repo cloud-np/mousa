@@ -14,24 +14,11 @@ web/public/app.js
 .env.*
 !.env.example
 
-# android
-android/.gradle/
-android/build/
-android/app/build/
-android/local.properties
-android/.idea/
-android/captures/
-*.apk
-*.aab
-*.keystore
-keystore.properties
-
 # os / editor noise
 .DS_Store
 *.swp
 .venv/
 __pycache__/
-android/.kotlin/
 
 # build output / logs
 dist/

@@ -1,5 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- Tells Android Auto that mousa is a media app: it lists it among the car's audio sources. -->
-<automotiveApp>
-    <uses name="media" />
-</automotiveApp>

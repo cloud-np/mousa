@@ -1,7 +1,7 @@
 # Mousa HTTP API contract (v1)
 
 Local, single-user music server. One server owns playback state and the library;
-every client (web UI, Android Automotive OS app) is a thin view over it.
+every client (the web UI, scripts) is a thin view over it.
 
 - Base URL: `http://<host>:8787`
 - All request/response bodies are JSON (`Content-Type: application/json`) unless noted.
@@ -799,7 +799,7 @@ Behaviour the implementation must follow:
 - Missing local audio file → skip to the next queue item in play order (wrapping only under
   `repeat=all`) and record an error in the log.
 - The `volume` field is ADVISORY: the server does not attenuate audio. Clients apply it
-  (`HTMLAudioElement.volume` on web, `ExoPlayer.volume` on Android) and report changes back so
+  (`HTMLAudioElement.volume` on web) and report changes back so
   the phone and the car stay in sync.
 - `muted` is independent of `volume`: setting `volume` to `0` also sets `muted`, but muting
   via `/api/player/mute` leaves `volume` alone so unmuting restores the listener's level.
@@ -909,11 +909,11 @@ password now requires a verified email.
 | --- | --- | --- | --- |
 | GET | `/api/me` | – | `{ user, tokenAccess, tokenAccepted, signedIn, googleEnabled, signUpEnabled, requireLogin }`; open, so a client can learn its state before it holds any credential. `user` is `null` when the request carried only the server token (`tokenAccess: true`). `tokenAccepted`: the `MOUSA_TOKEN` gate would let this request through (always `true` without a server token) — the web app asks for the token before showing sign-in when it is `false`. `googleEnabled`: Google sign-in is configured; clients show "Continue with Google" only then. `signUpEnabled`: people may create their own account — always `false` (closed sign-up), so clients show no "Create account". `requireLogin`: show sign-in before anything else |
 | GET | `/api/device-tokens` | – | `{ tokens: [{ id, label, createdAt, lastUsedAt }] }` — `id` is a display handle, never the secret |
-| POST | `/api/device-tokens` | `{ "label": "Car" }` | `{ token, label, tokens }` — the token value is returned **once** |
+| POST | `/api/device-tokens` | `{ "label": "lidarr" }` | `{ token, label, tokens }` — the token value is returned **once** |
 | DELETE | `/api/device-tokens/{id}` | – | `{ deleted, tokens }` |
 | POST | `/api/account/password` | `{ "newPassword": "…" }` | `{ changed: true }` — sets a new password for the signed-in account. No email and no current password: being signed in is the verification. 4–128 characters (`400 password_too_short` / `password_too_long`); a Google-only account has no password (`400 no_password_account`). A session cookie or a device token both work |
 
-Creating and listing device tokens requires a real (non-anonymous) account, so the car is
+Creating and listing device tokens requires a real (non-anonymous) account, so a token is
 always tied to something the user can see and revoke.
 
 With `MOUSA_TOKEN` set, the token is the gate and accounts say who you are:
@@ -949,27 +949,3 @@ uses it.
 and the Connect Spotify link (`spotify_links`, plus sign-ins in flight in
 `spotify_auth_states`). The music library (`tracks`) is shared: the audio files belong to the
 machine.
-
-## Android app notes (Android Auto / Android Automotive OS)
-
-- Talks to the same base URL (user-configurable in a settings screen, persisted).
-- Uses a Media3 `MediaLibraryService`, so Android Auto lists it as a media app (browse tree,
-  search) and the system media controls work; the session's queue mirrors `/api/player`'s
-  queue in play order.
-- Is a device like a browser tab: `X-Mousa-Device` / `X-Mousa-Device-Name` on every call and
-  `?device=&deviceName=` on the event stream. It plays only while it is `activeDevice`; play
-  pressed in the car while another device plays is a `transfer` with `play: true`.
-- Reports a natural end with `/finished`, the audible position with `/sync` once audio starts,
-  and a system-imposed pause (headphones out, audio focus lost) with `pause` + `positionMs`.
-- Player state must be driven by `PUT /api/player/*` (never a private local queue), and the
-  `GET /api/player/events` SSE stream keeps the car UI in sync with the phone/browser.
-- `GET /api/player/events` is a long-lived connection: the server sends `event: ping` every 15s,
-  so a stream that has been silent for much longer than that is dead and should be reopened.
-- Authenticates with a **device token** (`Authorization: Bearer mousa_…`) created from the
-  web UI's *Car access* screen — the car cannot run a browser sign-in flow. A revoked or
-  mistyped token gets `401 invalid_token`, which the app should surface as "sign in again"
-  rather than showing an empty library.
-- Only `/api/auth/*` enforces the `Origin` check; the `/api/*` data and player routes do
-  not, so the token alone is enough for everything the car needs.
-- Player state is per-account, so the car and the browser only see the same queue when they
-  authenticate as the same account.

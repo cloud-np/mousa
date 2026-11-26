@@ -20,10 +20,8 @@ the same account — a poor man's Spotify Connect. Exactly one device plays the 
 *active device*); the others are remote controls showing "Playing on <device>", and **Listen
 here** or the device picker moves playback between them. No client keeps its own queue.
 
-The web app is the main client. For the car there is an Android app in `android/`: it
-makes mousa an [Android Auto](#android-app-android-auto) media app — the library on the
-car screen, voice search, steering-wheel controls — and is one more device of the account
-(see [Install on your phone / in the car](#install-on-your-phone--in-the-car)).
+The web app is the only client: install it as a PWA on a phone (see
+[Install on your phone](#install-on-your-phone)).
 
 ## Features
 
@@ -78,7 +76,6 @@ sudo pacman -S bun yt-dlp ffmpeg deno
 ```bash
 bun install                     # required: installs better-auth + @cloud-np/auth (see Requirements)
 bun run start                   # seeds a demo account, then serves on 0.0.0.0:8787
-bun run start:car               # the same, plus the Android Automotive emulator and the Android app
 
 # then open http://localhost:8787
 # from another device on your LAN: http://<your-ip>:8787
@@ -337,7 +334,7 @@ Lidarr: **Settings → Connect → + → Webhook**:
 | Triggers | On Release Import, On Upgrade, On Rename, On Track Retag, On Album Delete, On Artist Delete |
 | URL | `http://mousa:8787/api/library/scan?async=1` — container to container over `servarrnetwork`, which both join |
 | Method | `POST` |
-| Headers | `Authorization` = `Bearer <device token>` — required, since sign-in is required by default (create the token while signed in: account panel → *Car access*, label it `lidarr`). `MOUSA_TOKEN` alone is refused; it works only with `MOUSA_REQUIRE_LOGIN=0`, and then only if `MOUSA_TOKEN` is set at all |
+| Headers | `Authorization` = `Bearer <device token>` — required, since sign-in is required by default (create the token while signed in: account panel → *Device tokens*, label it `lidarr`). `MOUSA_TOKEN` alone is refused; it works only with `MOUSA_REQUIRE_LOGIN=0`, and then only if `MOUSA_TOKEN` is set at all |
 
 Press **Test**, then **Save**. mousa answers `202` and scans in the background; it logs a
 `scan: +… ~… -…` line only when the scan found something new, changed or gone, and
@@ -387,8 +384,8 @@ created. The layers:
    (`--remove <email>` deletes one and everything it owns; never run the script *without*
    flags on the real instance — that creates the demo account with password `1234`).
 2. **Device tokens** — long-lived tokens for things that can't do a browser sign-in
-   (scripts, the Lidarr webhook, the car). Sign in, open the account panel's device-token
-   screen (*Car access*), create one and copy it — it is shown once. A device token acts as
+   (scripts, the Lidarr webhook). Sign in, open the account panel's device-token
+   screen (*Device tokens*), create one and copy it — it is shown once. A device token acts as
    the account that created it, and it also passes the `MOUSA_TOKEN` gate (header or
    `?token=`), so a script needs only that one token. Tokens are stored hashed, listed with a
    last-used date and revocable at any time. A revoked or mistyped token is refused with
@@ -521,7 +518,7 @@ own addresses, so a forged `Host` header cannot redirect the callback to another
 that case also list the public origin (`https://music.cloud-np.eu`) in `MOUSA_EXTRA_ORIGINS`
 so Google redirects to it are allowed.
 
-## Install on your phone / in the car
+## Install on your phone
 
 **Android phone:**
 
@@ -539,31 +536,8 @@ If playback is running but this device's browser blocked autoplay (common on a f
 tab or phone), mousa shows **Tap to listen here**. Tapping it starts the audio on this device
 only. It doesn't touch the shared player, so nothing pauses anywhere else.
 
-**In the car (Android Auto):** install the [Android app](#android-app-android-auto) on the
-phone as well (once). Android Auto then lists **mousa** among the car's media apps:
-
-1. Install the APK on the phone, open **mousa** and sign in with your email and password (the
-   server is `https://music.cloud-np.eu` by default). The app makes its own device token;
-   *Use a device token instead* takes one from the web app's **Car access**. Keep Tailscale on.
-2. Android Auto hides apps that don't come from the Play Store until you allow them, once:
-   Android Auto's settings → tap *Version* about ten times → ⋮ → *Developer settings* →
-   **Unknown sources** on.
-3. In the car: Android Auto's media apps → **mousa**: *Up next* (the queue: pick a song to
-   jump to it), *Recently played*, *Playlists* and *Songs* to browse, the search button (or
-   "Hey Google, play … on mousa"), and the now-playing screen with previous / play / next,
-   shuffle and repeat, and the queue (pick a song there to jump to it too); the
-   steering-wheel buttons work too. The media app works while the car moves, so a passenger
-   can choose the music.
-
-The app is a device of your account like a browser tab, named "<phone model> · app" in the
-device picker. Choosing a song in the car, or pressing play there, moves playback to it, so
-the music comes out of the car; a song started in the web app plays where the web app
-says, and the car shows it. Songs downloaded in the app (*Download all* on a playlist, or
-*Download* in a song's menu) play without a connection; the rest stream.
-
-Without the app, the web app on the phone still works in the car: the audio goes to the
-car, and the phone's notification and lock screen control it, but mousa does not appear on
-Android Auto's screen.
+In the car, the web app on the phone still works: the audio goes to the car, and the
+phone's notification and lock screen control it.
 
 ### Offline: downloads on each device
 
@@ -607,9 +581,6 @@ Nothing is downloaded to a device on its own — songs you have not downloaded s
 
 Songs the earlier automatic downloads left on a device are removed the first time the new
 version opens; only what you download stays.
-
-Downloads belong to each app: the Android app keeps its own (in its private storage), so a
-song downloaded in the web app is not offline in the Android app, and the other way round.
 
 ## Configuration
 
@@ -953,124 +924,6 @@ the user actually reached, that a forged `Host` header cannot redirect the callb
 another domain, and that email + password still works with Google enabled alongside it
 (sign-up closed, the account seeded with `seed:user`).
 
-## Android app (Android Auto)
-
-One APK, two uses: on an Android **phone** it is mousa's Android Auto media app (see
-[Install on your phone / in the car](#install-on-your-phone--in-the-car)), and on a car that
-runs **Android Automotive OS** itself it is a full-screen car app. On the phone it is also a
-full native port of the web client (`feature/`): Home, Discover, Search with previews, Your
-Library, playlists, the queue, Now Playing and the device picker, song and playlist menus,
-Spotify import, Theme, account and device tokens, and offline downloads. It translates the web
-client's phone layout and behaviour one to one, so a change to a web feature has a native
-counterpart to keep in step.
-
-How it plays (`android/app/src/main/java/dev/mousa/automotive/playback/`):
-
-- **The server owns the queue**, as for the web app. `PlayerSync` keeps the account's event
-  stream (`/api/player/events?device=…`) open while the playback service runs — Android Auto
-  never opens the app's screen — and `PlayerHolder.applyState` mirrors every state onto
-  ExoPlayer: the queue in play order (`playOrder`), the current item, play/pause, repeat,
-  volume. A new list around the same song (autoplay appending, a song queued) replaces the
-  items before and after it without interrupting it.
-- **One device plays.** The app names itself with `X-Mousa-Device` (a random id kept in its
-  settings) and makes sound only while the server names it `activeDevice`; otherwise it
-  holds the queue paused so the car shows what plays elsewhere.
-- **What the car presses becomes a server call.** The session wraps ExoPlayer in a
-  `ForwardingPlayer`: play → `play` (or `transfer` with `play: true` when another device
-  plays: play in the car means "here"), pause → `pause` with the position, next/previous →
-  `next`/`previous`, scrubbing → `seek`, a song picked in the car's queue → the same jump as
-  the queue screen (`feature/queue/QueueJump.kt`: the queue rebuilt from that song in play
-  order, the user's queued songs kept next), shuffle and repeat → `shuffle` / `repeat`.
-- **What only the player knows goes back:** a song that ended on its own → `/finished`
-  (never `next`), the real position once audio starts → `/sync`, a pause the system imposed
-  (headphones out, another app took the audio focus) → `pause`. A song that fails to play is
-  skipped, up to three in a row, then playback pauses. Every such event also goes to
-  `/api/client-log` (`[playback]` in the server log, see docs/PLAYBACK.md).
-- **The library for the car** (`PlaybackService`, a Media3 `MediaLibraryService`): tabs
-  *Up next* (the queue from the current song, in play order), *Recently played*
-  (`/api/recent`), *Playlists* and *Songs* (the first 500 of `/api/tracks`), and search over
-  the library (`/api/tracks?q=`), which voice search uses too. Shuffle and repeat are custom
-  buttons on the now-playing screen, showing the mode they switch. Covers reach the car
-  through `ArtworkProvider`, because Android Auto only loads `content://` images. Choosing a song plays its list from it (`play` with `trackIds`), then moves
-  playback to the phone. A revoked token is reported to the car as "sign in again".
-
-The manifest's `com.google.android.gms.car.application` entry (`res/xml/automotive_app_desc.xml`,
-`<uses name="media"/>`) and the service's `android.media.browse.MediaBrowserService` action are
-what Android Auto looks for.
-
-```bash
-./android/scripts/build.sh            # debug APK (~66MB)
-./android/scripts/build.sh release    # R8-minified APK (~4MB)
-```
-
-The debug APK lands in `android/app/build/outputs/apk/debug/app-debug.apk`, the release
-one in `.../apk/release/app-release.apk`. Install either with `adb install -r <apk>`,
-then set the server address in the app's **Settings** screen.
-
-Release builds are signed with the debug keystore by default so the APK is actually
-installable (an unsigned release APK cannot be sideloaded). To use your own key, create
-`android/keystore.properties`:
-
-```properties
-storeFile=../mousa-release.jks
-storePassword=…
-keyAlias=mousa
-keyPassword=…
-```
-
-Note that release builds are not debuggable, so the automation below cannot seed the
-server address into them — set it on the Settings screen instead.
-
-The build script provisions a **self-contained** toolchain (JDK 21, Gradle 8.13,
-Android SDK 35) under `~/.local/share/mousa-android` — no root and no system
-packages required. Override the location with `MOUSA_ANDROID_HOME`.
-
-For Android Automotive OS the same APK declares `android.hardware.type.automotive`
-(not required, so phones install it too), `android:appCategory="audio"` and the
-`com.android.automotive` media entry, and its UI is sized for a car screen (large targets,
-D-pad focusable). Its screen is marked `distractionOptimized`, so the car does not block it
-while driving — some cars honour that only for apps installed from the Play Store, but the
-car's media app (the `MediaLibraryService` above) works while driving either way. `usesCleartextTraffic` stays on for
-a plain-HTTP server on the LAN; the default server is `https://music.cloud-np.eu`.
-
-The app cannot run a browser sign-in, so it authenticates with a [device token](#small-auth),
-pasted into its Settings screen.
-
-### Verifying it on a real automotive image
-
-Compiling an APK does not prove it runs. `android/scripts/emulator.sh` boots a headless
-Android Automotive OS emulator, installs the app, points it at your server and reports
-what the system sees:
-
-```bash
-./android/scripts/emulator.sh create    # downloads the automotive system image (~1.5GB)
-./android/scripts/emulator.sh start     # boots it headless
-./android/scripts/emulator.sh install   # installs the APK, points it at http://10.0.2.2:8787
-./android/scripts/emulator.sh launch    # starts the app and prints a verification report
-./android/scripts/emulator.sh stop
-```
-
-Prefix any of these with `VARIANT=release` to exercise the R8-minified build instead of
-the debug one — worth doing, because R8 can break reflection-based JSON parsing in ways
-that only appear at runtime.
-
-Requires `/dev/kvm` (no root needed when the device is world-readable). The report
-prints crashes, a screenshot path, the visible UI text, and the `MediaSession` state —
-which is what the car's media panel uses:
-
-```
-metadata: size=11, description=Instant Crush (feat. Julian Casablancas),
-          Daft Punk, Julian Casablancas, Random Access Memories
-```
-
-An emulator is not a head unit, so treat it as the floor rather than the ceiling: it
-proves the app launches, renders real library data, streams audio and publishes a media
-session.
-
-A debug APK is ~66 MB because it ships unminified Compose/Media3/Coil. `build.sh release`
-runs R8 (minify + resource shrinking) and yields **~4 MB** — verified running on an
-automotive emulator, not just built.
-
 ## Project layout
 
 ```
@@ -1090,7 +943,6 @@ server/src/
 web/src/          vanilla-TS client: store, audio engine, views, keyboard
 Dockerfile        the server image (Bun, ffmpeg, yt-dlp, production node_modules)
 deploy/           compose.yaml for the homeserver, container entrypoint + yt-dlp wrapper
-android/          Kotlin + Compose + Media3 app: Android Auto on a phone, Android Automotive OS
 docs/API.md       the HTTP API contract
 docs/PLAYBACK.md  why the next song can fail to start on a phone, the rules against it, the playback log
 ```
@@ -1100,8 +952,6 @@ docs/PLAYBACK.md  why the next song can fail to start on a phone, the rules agai
 - Built for a small, trusted group on a private network (here: a tailnet). Use
   [small auth](#small-auth) to separate people and to gate the API; don't expose it to the
   internet.
-- In the car, the [Android app](#android-app-android-auto) streams: it has no offline
-  downloads, and it is sideloaded, so Android Auto needs *Unknown sources* on.
 - Downloaded audio is AAC (`.m4a`) at 256 kbit/s by default — a good size/quality
   trade-off and universally playable. Change it with the env vars above. Library files
   (Lidarr's FLAC) are streamed as they are, without transcoding.

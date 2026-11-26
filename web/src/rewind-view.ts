@@ -307,7 +307,7 @@ export function renderRewind(state: AppState): string {
     ${timeline(r)}`;
 }
 
-/** Home's card: the last 4 weeks in a line, opening the page. Null while nothing is known. */
+/** Discover's card: the last 4 weeks in a line, opening the page. Null while nothing is known. */
 export function rewindTeaser(state: AppState): string {
   const r = state.rewind.data["4w"];
   if (!r || r.totals.plays === 0) return "";

@@ -80,6 +80,8 @@ export function initRewind(lent: RewindDeps): void {
     generation++;
     loadedAt.clear();
     setState({ rewind: { range: getState().rewind.range, data: {}, loading: false, error: null } });
-    if (getState().view === "rewind" || getState().view === "home") void loadRewind();
+    if (getState().view === "rewind") void loadRewind();
+    // Discover's Rewind card is the last four weeks
+    else if (getState().view === "discover") void loadRewind("4w");
   });
 }

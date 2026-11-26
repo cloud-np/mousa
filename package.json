@@ -3,10 +3,9 @@
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Local Spotify-style music player: search YouTube Music, download with yt-dlp, play anywhere (web, plus an Android app for Android Auto).",
+  "description": "Local Spotify-style music player: search YouTube Music, download with yt-dlp, play anywhere (web, installable as a PWA).",
   "scripts": {
     "start": "./scripts/start.sh",
-    "start:car": "./scripts/start.sh --car",
     "start:server": "bun run server/src/index.ts",
     "dev": "bun --watch run server/src/index.ts",
     "build:web": "bun run web/build.ts",

@@ -580,7 +580,7 @@ async function resetPlayer(page: Page): Promise<void> {
 
 async function openLibrary(page: Page): Promise<void> {
   await page.click('[data-action="set-view"][data-view="library"]');
-  // (Home lists track rows too: wait for the Library's own, titles drawn)
+  // (wait for the Library's own rows, titles drawn)
   await page.waitFor(
     "document.getElementById('library-filter') && document.querySelector('#view .track-row .t-title')?.innerText.trim().length > 0",
     8_000,
@@ -772,25 +772,22 @@ async function boot({ browser, app, health }: Ctx): Promise<void> {
   section("boot");
   const shell = await app.eval<any>(`return {
     title: document.title,
-    nav: document.querySelectorAll('#nav .nav-item').length,
+    nav: document.querySelectorAll('#nav .nav-group .nav-item').length,
     account: document.querySelector('#account').innerText,
     stats: document.querySelector('#sidebar-stats')?.innerText ?? '',
     view: document.querySelector('#view').innerText,
   };`);
-  check("the app shell draws: the title, all eleven views in the nav", shell.title.includes("mousa") && shell.nav === 11, `${shell.title}, ${shell.nav} nav items`);
+  check("the app shell draws: the title, all eight views in the nav", shell.title.includes("mousa") && shell.nav === 8, `${shell.title}, ${shell.nav} nav items`);
   check(
     LOGIN_REQUIRED ? "the sidebar shows the signed-in account" : "the sidebar shows the guest account",
     LOGIN_REQUIRED ? shell.account.toLowerCase().includes(E2E_EMAIL.toLowerCase()) : shell.account.includes("Guest"),
     shell.account.replace(/\s+/g, " "),
   );
   eq("the sidebar's track count is the server's", Number(/(\d+) tracks/.exec(shell.stats)?.[1]), await libraryTotal(app));
-  check("Home shows the server's version", shell.view.includes(`v${health.version}`));
   eq("nothing failed to load on the first render", browser.errors.length + browser.networkErrors.length - errorsBeforeApp, 0);
 
   const views: [string, string][] = [
-    ["home", "Home"],
     ["discover", "Discover"],
-    ["search", "Search"],
     ["library", "Library"],
     ["playlists", "Playlists"],
     ["import", "Copy a Spotify playlist"],
@@ -1084,7 +1081,7 @@ async function keyboard({ app }: Ctx): Promise<void> {
   await app.key("Escape");
   check("q opens the queue and Escape closes it", opened && (await app.is("!document.querySelector('#queue').classList.contains('open')", 3_000)));
   await app.key("/");
-  check("/ jumps to search, in the search box", await app.is("document.querySelector('#view .view-head h1')?.innerText === 'Search' && document.activeElement?.id === 'search-input'", 3_000));
+  check("/ jumps to search, in the search box", await app.is("document.querySelector('#view .view-head h1')?.innerText === 'Discover' && document.activeElement?.id === 'search-input'", 3_000));
   await app.eval("document.activeElement?.blur?.()");
   await app.api("/api/player/pause", PUT());
 }
@@ -1197,7 +1194,7 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
   const phone = new Page(browser, await browser.newPage(`${BASE}/`, { width: 390, height: 844, mobile: true, userAgent: ANDROID_UA }));
   await phone.ready();
   const layout = await measure(phone);
-  eqJson("phone: the bottom tabs are on screen", layout.tabs, ["home", "discover", "search", "playlists"]);
+  eqJson("phone: the bottom tabs are on screen", layout.tabs, ["discover", "playlists", "friends", "messages"]);
   check(
     "phone: a mini player with the song, play and devices; nothing scrolls sideways or hides under it",
     layout.title && layout.play && layout.devices && !layout.overflow && !layout.overlap,
@@ -1218,7 +1215,7 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
   await Bun.sleep(300); // it slides up
   await phone.swipeDown("#modal .action-sheet", 220);
   check("phone: a swipe down closes a song's sheet", await phone.is("!document.querySelector('#modal').classList.contains('open')", 3_000));
-  await phone.click('#tabbar [data-view="home"]');
+  await phone.click('#tabbar [data-view="discover"]');
 
   await phone.click("#playerbar .pb-left");
   const sheet = await phone.is(SHEET, 5_000);
@@ -1276,7 +1273,7 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
   check("phone: at the end of the queue a swipe springs back", (await settled()) && (await phone.playerIs(`s.track?.id === ${ids[2]}`, 1_000)));
 
   // back at the root while it plays here: an installed app would close (and the music stop),
-  // so the guard entry catches it — Search steps out to Home, and Home stays put. The page
+  // so the guard entry catches it — Friends steps out to Discover, and Discover stays put. The page
   // opened on about:blank: a back that got through would leave this document (and its mark).
   // (The list above was started by a script, on no device: "Tap to listen here" brings it here,
   // under the open sheet — the back that closes the sheet leaves the guard in its place.)
@@ -1284,13 +1281,13 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
   await phone.audioIs("!a.paused", 5_000);
   await phone.eval("history.back(); window.__stayed = true;");
   await phone.is(`!(${SHEET})`, 3_000);
-  await phone.click('#tabbar [data-view="search"]');
+  await phone.click('#tabbar [data-view="friends"]');
   const playing = "!document.querySelector('audio').paused && window.__stayed === true";
   await phone.eval("history.back()");
-  check("phone: while it plays, back at the root goes to Home instead of leaving, the music playing on", await phone.is(`document.body.dataset.view === 'home' && ${playing}`, 3_000));
+  check("phone: while it plays, back at the root goes to Discover instead of leaving, the music playing on", await phone.is(`document.body.dataset.view === 'discover' && ${playing}`, 3_000));
   await phone.eval("history.back()");
   check(
-    "phone: …and on Home it stays in the app, saying how to leave",
+    "phone: …and on Discover it stays in the app, saying how to leave",
     (await phone.waitForToast("go to your home screen", 3_000)) && (await phone.is(`history.state?.mousaGuard === true && ${playing}`, 3_000)),
   );
   await phone.api("/api/player/pause", PUT());

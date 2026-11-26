@@ -88,18 +88,18 @@ describe("a caught back at the root (rootBackStep)", () => {
     rootBackStep({ dialog: false, queue: false, view, parent: null, ...extra });
 
   test("closes what is open first (wider screens keep no entries for those)", () => {
-    expect(at("search", { dialog: true, queue: true })).toEqual({ kind: "close-dialog" });
-    expect(at("search", { queue: true })).toEqual({ kind: "close-queue" });
+    expect(at("messages", { dialog: true, queue: true })).toEqual({ kind: "close-dialog" });
+    expect(at("messages", { queue: true })).toEqual({ kind: "close-queue" });
   });
 
-  test("steps out: a Library page to Your Library, any other tab to Home", () => {
+  test("steps out: a Library page to the Library tab, any other tab to Discover", () => {
     expect(at("playlist", { parent: "playlists" })).toEqual({ kind: "view", view: "playlists" });
-    expect(at("playlists")).toEqual({ kind: "view", view: "home" });
-    expect(at("search")).toEqual({ kind: "view", view: "home" });
+    expect(at("playlists")).toEqual({ kind: "view", view: "discover" });
+    expect(at("friends")).toEqual({ kind: "view", view: "discover" });
   });
 
-  test("on Home it stays and says how to leave", () => {
-    expect(at("home")).toEqual({ kind: "hint" });
+  test("on Discover it stays and says how to leave", () => {
+    expect(at("discover")).toEqual({ kind: "hint" });
   });
 });
 

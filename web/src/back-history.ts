@@ -102,8 +102,8 @@ export type RootBackStep =
 
 /**
  * What a caught back at the root does, Spotify's way: close what is open (wider screens keep
- * no entries for dialogs or the queue), else step out — a playlist or a Library page to Your
- * Library (`parent`, the top bar's back arrow), any other tab to Home — and on Home, where
+ * no entries for dialogs or the queue), else step out — a playlist or a Library page to the
+ * Library tab (`parent`, the top bar's back arrow), any other tab to Discover — and on Discover, where
  * Spotify would leave the app, stay and say why (the page cannot send itself to the
  * background, and closing it would stop the music).
  */
@@ -111,6 +111,6 @@ export function rootBackStep(open: { dialog: boolean; queue: boolean; view: stri
   if (open.dialog) return { kind: "close-dialog" };
   if (open.queue) return { kind: "close-queue" };
   if (open.parent) return { kind: "view", view: open.parent };
-  if (open.view !== "home") return { kind: "view", view: "home" };
+  if (open.view !== "discover") return { kind: "view", view: "discover" };
   return { kind: "hint" };
 }

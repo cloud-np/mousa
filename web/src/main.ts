@@ -70,7 +70,7 @@ import {
   startImportPolling,
 } from "./imports.ts";
 import { tickCountdowns } from "./import-view.ts";
-import { discoverTrack, enterDiscover, handleDiscoverAction, initDiscover, loadDiscover, openFromHome } from "./discover.ts";
+import { discoverTrack, enterDiscover, handleDiscoverAction, initDiscover, loadDiscover } from "./discover.ts";
 import { handleRewindAction, initRewind, loadRewind } from "./rewind.ts";
 import { isReachable, onReachabilityChange, probeNow, startConnectivity } from "./connectivity.ts";
 import { reconnectLive, startLive, wakeLive } from "./live.ts";
@@ -570,7 +570,7 @@ async function switchAccount(): Promise<void> {
   // a playlist that moved with a signed-in guest is still there; one that belonged to
   // the account we just left is not
   if (playlistId !== null) {
-    await openPlaylist(playlistId).catch(() => setState({ view: "home", currentPlaylist: null }));
+    await openPlaylist(playlistId).catch(() => setState({ view: "discover", currentPlaylist: null }));
   }
 }
 
@@ -599,8 +599,6 @@ function viewQueue(): { tracks: Track[]; context: string } {
     // in the order the page shows it (its "Sort by"), as in Spotify
     return { tracks: shownPlaylistTracks(state), context: `playlist:${state.currentPlaylist.playlist.id}` };
   }
-  // Home has its own unfiltered list; the Library view plays what it shows
-  if (state.view === "home") return { tracks: state.home.tracks, context: "library" };
   return { tracks: state.library, context: "library" };
 }
 
@@ -951,15 +949,28 @@ async function playTrackList(tracks: Track[], startId: number | null, context: s
 }
 
 /**
- * Home was opened (or is showing and the data may be stale): its parts load side by side —
- * the library list, Discover's shelves (shared with that page), the account's genres and the
- * Rewind card's last four weeks. Each is quiet when fresh.
+ * Discover is showing (the app opens on it) and its data may be stale: the shelves and the
+ * Rewind card's last four weeks load side by side. Each is quiet when fresh.
  */
-function enterHome({ library = true }: { library?: boolean } = {}): void {
-  if (library) void guard("home", refreshHome);
+function refreshDiscoverPage(): void {
   void guard("discover", () => loadDiscover());
-  void guard("taste", refreshTaste);
   void guard("rewind", () => loadRewind("4w"));
+}
+
+/** The Discover tab was chosen: its root page, then the same data as refreshDiscoverPage(). */
+function enterDiscoverPage(): void {
+  void guard("discover", () => enterDiscover());
+  void guard("rewind", () => loadRewind("4w"));
+}
+
+/**
+ * Search lives at the top of Discover: show it at its root (a page opened from a shelf is left)
+ * and put the cursor in the box. The old "search" view, "/" and the empty states all come here.
+ */
+function openSearch(): void {
+  setState({ view: "discover" });
+  enterDiscoverPage();
+  setTimeout(() => document.getElementById("search-input")?.focus(), 0);
 }
 
 initRewind({ playTracks: playTrackList });
@@ -980,7 +991,8 @@ initDiscover({
     await playOne(trackId);
   },
   search: async (query) => {
-    setState({ view: "search", searchQuery: query, searchSuggestions: [], searchResults: [] });
+    setState({ view: "discover", searchQuery: query, searchSuggestions: [], searchResults: [] });
+    void guard("discover", () => enterDiscover());
     await runSearch(query);
   },
 });
@@ -1037,8 +1049,6 @@ document.addEventListener("click", (event) => {
 
   // the Discover page's own actions (discover.ts)
   if (action.startsWith("dsc-")) {
-    // a card on Home that opens a page opens it in Discover (back returns to Home)
-    openFromHome(action);
     stopAnd(() => handleDiscoverAction(action, target));
     return;
   }
@@ -1064,22 +1074,29 @@ document.addEventListener("click", (event) => {
   }
 
   switch (action) {
-    case "set-view":
+    case "set-view": {
+      // "search" and "home" no longer exist: search is Discover's box, Home's pieces are on Discover
+      const wanted = target.dataset.view ?? "discover";
+      if (wanted === "search") {
+        openSearch();
+        break;
+      }
+      const view = wanted === "home" ? "discover" : wanted;
       // Messages opens on the list of people (a phone shows one thread only once one is picked)
-      setState({ view: (target.dataset.view ?? "home") as never, ...(target.dataset.view === "messages" ? { messagesWith: null } : {}) });
+      setState({ view: view as never, ...(view === "messages" ? { messagesWith: null } : {}) });
       void guard("library", async () => {
-        if (target.dataset.view === "discover") await enterDiscover();
-        if (target.dataset.view === "library") await refreshLibrary();
-        if (target.dataset.view === "home") enterHome();
-        if (target.dataset.view === "rewind") await loadRewind();
+        if (view === "discover") enterDiscoverPage();
+        if (view === "library") await refreshLibrary();
+        if (view === "rewind") await loadRewind();
         // another tab or the car may have changed a playlist since the last look
-        if (target.dataset.view === "playlists") await refreshPlaylists();
-        if (target.dataset.view === "downloads") await refreshDownloads();
-        if (target.dataset.view === "theme") await loadTheme();
-        if (target.dataset.view === "friends") await loadFriends();
-        if (target.dataset.view === "messages") await Promise.all([loadGifts(), loadFriends()]);
+        if (view === "playlists") await refreshPlaylists();
+        if (view === "downloads") await refreshDownloads();
+        if (view === "theme") await loadTheme();
+        if (view === "friends") await loadFriends();
+        if (view === "messages") await Promise.all([loadGifts(), loadFriends()]);
       });
       break;
+    }
 
     case "open-playlist":
       stopAnd(() => openPlaylist(id as number));
@@ -1115,9 +1132,9 @@ document.addEventListener("click", (event) => {
       const shouldShuffle = action === "shuffle-play";
       stopAnd(async () => {
         const fromPlaylist = source === "playlist" && id !== undefined;
-        // Home's "Play all" is the whole library; the Library view's is what it shows
+        // the Library view's "Play all" plays what it shows
         const state = getState();
-        const listed = state.view === "home" ? state.home.tracks : state.library;
+        const listed = state.library;
         const context = fromPlaylist ? `playlist:${id}` : "library";
         // offline: the stored tracks of the same list, shuffled on the device if asked
         const offline = () =>
@@ -1523,9 +1540,9 @@ document.addEventListener("click", (event) => {
         if (!window.confirm("Delete this playlist? The downloaded files stay in your library.")) return;
         await api.deletePlaylist(id as number);
         await refreshPlaylists();
-        // the open playlist went: Home instead (another one, deleted from a menu, leaves the view be)
+        // the open playlist went: Discover instead (another one, deleted from a menu, leaves the view be)
         const state = getState();
-        if (state.view === "playlist" && state.currentPlaylist?.playlist.id === id) setState({ view: "home", currentPlaylist: null });
+        if (state.view === "playlist" && state.currentPlaylist?.playlist.id === id) setState({ view: "discover", currentPlaylist: null });
       });
       break;
 
@@ -1899,7 +1916,7 @@ document.addEventListener(
 // a list shown (a playlist opened, Home or the Library refreshed, a song downloaded): get its
 // Play and Shuffle buttons' songs ready
 subscribe((state, changed) => {
-  if (!["playlist", "home", "library"].includes(state.view) || document.body.dataset.auth !== "app") return;
+  if (!["playlist", "library"].includes(state.view) || document.body.dataset.auth !== "app") return;
   if ((["view", "currentPlaylist", "home", "library", "offlineRev"] as const).some((key) => changed.has(key))) warmStarts();
 });
 
@@ -2232,8 +2249,7 @@ document.addEventListener("keydown", (event) => {
       break;
     case "/":
       event.preventDefault();
-      setState({ view: "search" });
-      setTimeout(() => document.getElementById("search-input")?.focus(), 0);
+      openSearch();
       break;
   }
 });
@@ -2509,8 +2525,8 @@ function followConnectivity(): void {
     // theme edits made without the server go now; then the account's own, in case it changed
     flushTheme();
     void guard("theme", loadTheme);
-    if (getState().view === "home") enterHome();
-    else void guard("home", refreshHome);
+    void guard("home", refreshHome);
+    if (getState().view === "discover") refreshDiscoverPage();
     void guard("recent", refreshRecent);
     void guard("playlists", refreshPlaylistData);
     // the stream reopening right after needs no second look (checkForChangesElsewhere)
@@ -2606,8 +2622,8 @@ void (async () => {
     applyPlayer(player);
   }
   showConfigHint();
-  // the app opens on Home: its shelves, genres and Rewind card (bootstrap read the rest)
-  if (getState().view === "home") enterHome({ library: false });
+  // the app opens on Discover: its shelves and Rewind card (bootstrap read the rest)
+  if (getState().view === "discover") refreshDiscoverPage();
   startLive({
     state: applyPlayer,
     clock: applyClock,

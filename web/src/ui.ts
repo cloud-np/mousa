@@ -24,7 +24,6 @@ import { renderThemeView } from "./theme-view.ts";
 import { coverArt } from "./covers.ts";
 import { generatedCoverHtml } from "./cover-gen.ts";
 import { renderFriendsView, visibilityLabel } from "./friends-view.ts";
-import { renderHomeInto } from "./home-view.ts";
 import { renderRewind } from "./rewind-view.ts";
 import { countUnopened } from "./gift-threads.ts";
 import { noteThreadScroll, placeThreadScroll, renderMessagesView } from "./messages-view.ts";
@@ -163,33 +162,59 @@ function button(action: string, label: string, extra: Record<string, string | nu
 function renderSidebar(state: AppState): void {
   const nav = document.getElementById("nav");
   if (nav) {
-    const items: { view: AppState["view"]; label: string; icon: string; badge?: number }[] = [
-      { view: "home", label: "Home", icon: "home" },
-      { view: "discover", label: "Discover", icon: "explore" },
-      { view: "search", label: "Search", icon: "search" },
-      { view: "library", label: "Library", icon: "musicNote" },
-      { view: "playlists", label: "Playlists", icon: "playlists" },
-      // imports run in the background: the badge says how many are still working
-      { view: "import", label: "Import", icon: "import", badge: state.importJobs.filter(jobWorking).length },
-      { view: "downloads", label: "Downloads", icon: "download", badge: state.downloadsActive },
-      { view: "friends", label: "Friends", icon: "group", badge: state.friends.overview?.incoming.length ?? 0 },
-      // ---- song gifts ---- songs sent to me that are still sealed
-      { view: "messages", label: "Messages", icon: "mail", badge: unopenedOf(state) },
-      { view: "rewind", label: "Rewind", icon: "insights" },
-      { view: "theme", label: "Theme", icon: "palette" },
+    type NavItem = { view: AppState["view"]; label: string; icon: string; badge?: number };
+    // grouped by intent; a group's label is small and uppercase, the first group has none
+    const groups: { label: string; items: NavItem[] }[] = [
+      { label: "", items: [{ view: "discover", label: "Discover", icon: "explore" }] },
+      {
+        label: "Library",
+        items: [
+          { view: "library", label: "Library", icon: "musicNote" },
+          { view: "playlists", label: "Playlists", icon: "playlists" },
+        ],
+      },
+      {
+        label: "Social",
+        items: [
+          { view: "friends", label: "Friends", icon: "group", badge: state.friends.overview?.incoming.length ?? 0 },
+          // ---- song gifts ---- songs sent to me that are still sealed
+          { view: "messages", label: "Messages", icon: "mail", badge: unopenedOf(state) },
+        ],
+      },
+      {
+        label: "You",
+        items: [
+          { view: "rewind", label: "Rewind", icon: "insights" },
+          // imports run in the background: the badge says how many are still working
+          { view: "import", label: "Import", icon: "import", badge: state.importJobs.filter(jobWorking).length },
+          { view: "downloads", label: "Downloads", icon: "download", badge: state.downloadsActive },
+        ],
+      },
     ];
+    const item = (it: NavItem) => `
+      <button class="nav-item ${state.view === it.view ? "active" : ""}" data-action="set-view" data-view="${it.view}">
+        ${icon(it.icon)}<span class="nav-label">${esc(it.label)}</span>
+        ${it.badge ? `<span class="badge">${it.badge}</span>` : ""}
+      </button>`;
     setHtml(
       nav,
-      items
+      groups
         .map(
-          (item) => `
-      <button class="nav-item ${state.view === item.view ? "active" : ""}" data-action="set-view" data-view="${item.view}">
-        ${icon(item.icon)}<span class="nav-label">${esc(item.label)}</span>
-        ${item.badge ? `<span class="badge">${item.badge}</span>` : ""}
-      </button>`,
+          (g) => `
+      <div class="nav-group" role="group"${g.label ? ` aria-label="${esc(g.label)}"` : ""}>
+        ${g.label ? `<div class="nav-group-label" aria-hidden="true">${esc(g.label)}</div>` : ""}
+        ${g.items.map(item).join("")}
+      </div>`,
         )
-        .join(""),
+        .join("") +
+        // the compact top bar has no sidebar foot: Theme's gear sits at the end of the row instead
+        `<button class="nav-item nav-settings-compact ${state.view === "theme" ? "active" : ""}" data-action="set-view" data-view="theme" title="Theme" aria-label="Theme">${icon("settings")}</button>`,
     );
+  }
+  const gear = document.getElementById("nav-settings");
+  if (gear) {
+    setHtml(gear, icon("settings"));
+    gear.classList.toggle("active", state.view === "theme");
   }
 
   const list = document.getElementById("playlist-list");
@@ -229,7 +254,7 @@ function renderSidebar(state: AppState): void {
   }
 }
 
-/** How many songs sent to me wait unopened (the nav's and Your Library's badges). */
+/** How many songs sent to me wait unopened (the Messages entry's badge, in the sidebar and the tab bar). */
 function unopenedOf(state: AppState): number {
   return countUnopened(state.gifts.overview?.gifts ?? []);
 }
@@ -369,25 +394,23 @@ function serverOnlyView(title: string, what: string): string {
     </div>`;
 }
 
-function renderSearch(state: AppState): string {
-  if (!state.reachable) return serverOnlyView("Search", "Searching YouTube Music happens on the server.");
+/** The search box, at the top of Discover. Typing is handled in main.ts through `#search-input`. */
+export function searchBar(state: AppState): string {
+  return `
+    <div class="search-bar">
+      ${icon("search")}
+      <input id="search-input" type="search" placeholder="Search songs, artists, albums on YouTube Music…" aria-label="Search YouTube Music"
+             value="${esc(state.searchQuery)}" autocomplete="off" spellcheck="false" />
+      ${state.searchLoading ? `<span class="spinner"></span>` : ""}
+    </div>`;
+}
+
+/** What replaces Discover's shelves while the search box has a query: suggestions and results. */
+export function renderSearchResults(state: AppState): string {
+  if (!state.reachable) return `<div class="empty"><h2>Search needs the server</h2><p class="muted">Searching YouTube Music happens on the server.</p></div>`;
   const songs = state.searchResults.filter((r) => r.kind === "song");
   const videos = state.searchResults.filter((r) => r.kind === "video");
   return `
-    <header class="view-head">
-      <div>
-        <h1>Search</h1>
-        <p class="muted">Searches the YouTube Music catalogue. Play a song to listen before downloading it; downloading saves it to your library.</p>
-      </div>
-    </header>
-
-    <div class="search-bar">
-      ${icon("search")}
-      <input id="search-input" type="search" placeholder="Songs, artists, albums…"
-             value="${esc(state.searchQuery)}" autocomplete="off" spellcheck="false" />
-      ${state.searchLoading ? `<span class="spinner"></span>` : ""}
-    </div>
-
     ${
       // Completions come from YouTube Music itself (/api/suggest), so a half-remembered
       // title can be finished instead of guessed at.
@@ -425,11 +448,6 @@ function renderSearch(state: AppState): string {
             <ul class="track-list">${videos.map((r, i) => searchResultRow(r, i)).join("")}</ul>
           </section>`
         : ""
-    }
-    ${
-      !state.searchQuery
-        ? `<div class="empty"><h2>What do you want to listen to?</h2><p class="muted">Type a song or artist above.</p></div>`
-        : ""
     }`;
 }
 
@@ -446,6 +464,7 @@ function renderLibrary(state: AppState): string {
             .map((s) => `<option value="${s}" ${state.librarySort === s ? "selected" : ""}>${s === "added" ? "Recently added" : s[0]!.toUpperCase() + s.slice(1)}</option>`)
             .join("")}
         </select>
+        <button class="btn" data-action="scan">${icon("refresh")}<span>Rescan folder</span></button>
         <button class="btn primary" data-action="play-all" data-source="library">${icon("play")}<span>Play all</span></button>
       </div>
     </header>
@@ -518,9 +537,9 @@ function renderPlaylists(state: AppState): string {
 }
 
 /**
- * Phone layout only (hidden from 768 px up, where the sidebar has them): Your Library is the
- * way in to the songs, Import and Downloads, the way Spotify's Library tab lists more than
- * playlists.
+ * Phone layout only (hidden from 768 px up, where the sidebar has them): the Library tab is
+ * the way in to the songs, Import, Downloads and Rewind, the way Spotify's Library tab lists
+ * more than playlists. Friends and Messages are tabs of their own; Theme is the top bar's gear.
  */
 function libraryShortcuts(state: AppState): string {
   const importing = state.importJobs.filter(jobWorking).length;
@@ -536,10 +555,7 @@ function libraryShortcuts(state: AppState): string {
       ${row("library", "library", "All songs", `${state.home.total} track${state.home.total === 1 ? "" : "s"}`, 0, "songs")}
       ${row("import", "plus", "Import from Spotify", importing ? `${importing} import${importing === 1 ? "" : "s"} running` : "Playlists, albums, Liked Songs", importing)}
       ${row("downloads", "download", "Downloads", state.downloadsActive ? `${state.downloadsActive} in progress` : "From YouTube Music", state.downloadsActive)}
-      ${row("friends", "group", "Friends", state.friends.overview?.incoming.length ? `${state.friends.overview.incoming.length} request${state.friends.overview.incoming.length === 1 ? "" : "s"} waiting` : "Share playlists with people here", state.friends.overview?.incoming.length ?? 0)}
-      ${row("messages", "mail", "Messages", unopenedOf(state) ? `${unopenedOf(state)} song${unopenedOf(state) === 1 ? "" : "s"} waiting for you` : "Send a song to a friend", unopenedOf(state))}
       ${row("rewind", "insights", "Your Rewind", "Your top songs, artists and genres")}
-      ${row("theme", "palette", "Theme", "Colours and background")}
     </div>`;
 }
 
@@ -755,14 +771,11 @@ let lastViewKey: string | null = null;
  * <select> or a text selection survives it.
  */
 const VIEW_DEPS: Record<ViewName, StateKey[]> = {
-  // Home shows Discover's shelves and the Rewind card too (home-view.ts writes only what changed)
-  home: ["home", "recent", "health", "taste", "discover", "reachable", "preview", "rewind"],
-  discover: ["discover", "health", "reachable", "preview", "importBusy"],
-  // the server-only views turn into a "needs the server" page while it is out of reach
-  search: ["searchQuery", "searchResults", "searchSuggestions", "searchLoading", "preview", "health", "reachable"],
+  // Discover also holds the search box (and its results, in place of the shelves) and the Rewind card
+  discover: ["discover", "health", "reachable", "preview", "importBusy", "rewind", "searchQuery", "searchResults", "searchSuggestions", "searchLoading"],
   library: ["library", "libraryTotal", "librarySort"],
-  // (+ what the phone layout's Your Library shortcuts count: songs, imports, downloads)
-  playlists: ["playlists", "home", "importJobs", "downloadsActive", "friends", "gifts"],
+  // (+ what the phone layout's Library shortcuts count: songs, imports, downloads)
+  playlists: ["playlists", "home", "importJobs", "downloadsActive"],
   playlist: ["currentPlaylist", "playlistSorts"],
   // a fixed frame: its regions are redrawn on their own (import-view.ts), never by the jobs poll
   import: ["reachable"],
@@ -781,18 +794,11 @@ function renderView(state: AppState): boolean {
   let html = "";
   let changed: boolean | null = null;
   switch (state.view) {
-    case "home":
-      // drawn part by part, so a new song does not rebuild the page (home-view.ts)
-      changed = renderHomeInto(container, state);
-      break;
     case "rewind":
       html = renderRewind(state);
       break;
     case "discover":
       html = renderDiscover(state);
-      break;
-    case "search":
-      html = renderSearch(state);
       break;
     case "library":
       html = renderLibrary(state);
@@ -1533,7 +1539,7 @@ export function renderAccount(): void {
              <button class="btn ghost small block" data-action="sign-in-prompt">Sign in another way</button>`
           : `<button class="btn primary small block" data-action="sign-in-prompt">Sign in with email</button>`
         : `<div class="account-actions">
-             <button class="btn ghost small" data-action="sign-in-prompt" title="Device token for the car">${icon("key")}<span>Car access</span></button>
+             <button class="btn ghost small" data-action="sign-in-prompt" title="Device tokens for scripts and other clients">${icon("key")}<span>Device tokens</span></button>
              <button class="btn ghost small" data-action="sign-out">${icon("logout")}<span>Sign out</span></button>
            </div>`
     }`;
@@ -1718,12 +1724,12 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
       ${
         signedIn
           ? `<div class="device-tokens">
-               <h3 class="small">Android Automotive / other devices</h3>
+               <h3 class="small">Device tokens</h3>
                <p class="small muted">
-                 Create a token, then paste it into the car app. It stays valid until you revoke it.
+                 Create a token for a script or another client (e.g. Lidarr). It stays valid until you revoke it.
                </p>
                <div class="form-row">
-                 <input id="device-token-label" type="text" placeholder="Label (e.g. Car)" />
+                 <input id="device-token-label" type="text" placeholder="Label (e.g. lidarr)" />
                  <button class="btn primary" data-action="create-device-token">${icon("plus")}<span>Create token</span></button>
                </div>
                <div id="device-token-list" class="small">Loading…</div>

@@ -174,6 +174,57 @@ select:focus {
   flex-direction: column;
   gap: 2px;
 }
+.nav-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.nav-group + .nav-group {
+  margin-top: 14px;
+}
+.nav-group-label {
+  padding: 0 12px 4px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  opacity: 0.7;
+}
+/* the quiet Theme entry: a gear at the sidebar's foot (the compact top bar has it in the nav row) */
+.sidebar-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.sidebar-foot .sidebar-stats {
+  flex: 1;
+  min-width: 0;
+}
+.nav-settings {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--radius);
+  color: var(--text-dim);
+  flex: none;
+}
+.nav-settings:hover,
+.nav-settings.active {
+  background: var(--bg-hover);
+  color: var(--text);
+}
+.nav-settings svg {
+  width: 20px;
+  height: 20px;
+  fill: currentColor;
+}
+.nav-item.nav-settings-compact {
+  display: none;
+}
 .nav-item {
   display: flex;
   align-items: center;
@@ -292,6 +343,9 @@ select:focus {
   }
   .nav-item {
     padding: 5px 12px;
+  }
+  .nav-group + .nav-group {
+    margin-top: 8px;
   }
   /* (.sidebar .account: the plain .account rule sits further down and would win) */
   .sidebar .account {
@@ -1412,6 +1466,20 @@ body.queue-dragging * {
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
+  }
+  /* one row of items: the groups dissolve into it */
+  .nav-group {
+    display: contents;
+  }
+  .nav-group + .nav-group {
+    margin-top: 0;
+  }
+  .nav-group-label,
+  .sidebar-foot {
+    display: none;
+  }
+  .nav-item.nav-settings-compact {
+    display: flex;
   }
   .nav::-webkit-scrollbar,
   .playlist-ul::-webkit-scrollbar {
@@ -3072,18 +3140,8 @@ body[data-auth="gate"] .netbar {
   .view-head .btn {
     padding: 8px 14px;
   }
-  body[data-view="search"] .view-head,
   body[data-view="playlists"] .view-head {
     display: none;
-  }
-  /* Home: the greeting is the top bar's; "Play all" and "Rescan" as chips under the library line */
-  body[data-view="home"] .home-head h1 {
-    display: none;
-  }
-  body[data-view="home"] .home-head {
-    flex-direction: column-reverse;
-    align-items: flex-start;
-    gap: 8px;
   }
   .view section {
     margin-bottom: 8px;
@@ -3097,22 +3155,6 @@ body[data-auth="gate"] .netbar {
     font-size: 24px;
   }
 
-  /* ---- Home: the quick tiles go two by two */
-  .home-quick-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-  }
-  .home-quick {
-    grid-template-columns: 52px minmax(0, 1fr);
-    min-height: 52px;
-  }
-  .home-quick-art {
-    width: 52px;
-    height: 52px;
-  }
-  .home-quick .small {
-    display: none;
-  }
   .rw-totals {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -3209,8 +3251,8 @@ body[data-auth="gate"] .netbar {
     padding: 14px 0 4px;
   }
 
-  /* ---- Search: the field is the header, full width, and stays put while results scroll */
-  body[data-view="search"] .search-bar {
+  /* ---- Discover's search: the field is the header, full width, and stays put while results scroll */
+  body[data-view="discover"] .search-bar {
     position: sticky;
     top: 0;
     z-index: 2;
@@ -3221,14 +3263,14 @@ body[data-auth="gate"] .netbar {
     background: var(--text);
     box-shadow: 0 -4px 0 var(--bg), 0 8px 16px var(--bg);
   }
-  body[data-view="search"] .search-bar svg {
+  body[data-view="discover"] .search-bar svg {
     fill: var(--bg);
   }
-  body[data-view="search"] .search-bar input {
+  body[data-view="discover"] .search-bar input {
     color: var(--bg);
     padding: 2px 0;
   }
-  body[data-view="search"] .search-bar input::placeholder {
+  body[data-view="discover"] .search-bar input::placeholder {
     color: color-mix(in srgb, var(--bg) 60%, var(--text));
   }
   .suggestion-list {
@@ -5126,92 +5168,6 @@ html[data-backdrop] .drawer {
 }
 .modal-item.checked svg {
   fill: var(--accent);
-}
-
-/* ---- home ---- */
-/* The page the app opens on (web/src/home-view.ts): quick tiles of the recent plays, the Rewind
-   card, then Discover's shelves in three groups — yours, made for you, for everyone. */
-
-.home-taste {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: 10px;
-}
-.home-taste .pill {
-  color: var(--text);
-}
-.home-quick-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
-  gap: 10px;
-  margin: 0 0 24px;
-}
-.home-quick {
-  display: grid;
-  grid-template-columns: 64px minmax(0, 1fr);
-  align-items: center;
-  gap: 12px;
-  min-height: 64px;
-  padding: 0 10px 0 0;
-  overflow: hidden;
-  border-radius: 6px;
-  background: var(--bg-menu);
-  text-align: left;
-  transition: background-color 0.15s ease;
-}
-.home-quick:hover {
-  background: var(--bg-menu-hover);
-}
-.home-quick:focus-visible {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-.home-quick.missing {
-  opacity: 0.5;
-}
-.home-quick-art {
-  width: 64px;
-  height: 64px;
-  object-fit: cover;
-  display: grid;
-  place-items: center;
-}
-.home-quick-text {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-}
-.home-quick-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.25;
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-}
-.home-quick-text .small {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.home-group-head {
-  margin: 14px 0 18px;
-  padding-top: 18px;
-  border-top: 1px solid var(--line);
-}
-.home-group-title {
-  margin: 0;
-  font-size: 22px;
-  letter-spacing: -0.01em;
-}
-.home-group-head p {
-  margin: 4px 0 0;
-}
-.home-empty {
-  margin-bottom: 24px;
 }
 
 /* ---- rewind ---- */

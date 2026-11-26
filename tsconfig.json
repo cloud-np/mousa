@@ -16,5 +16,5 @@
     "forceConsistentCasingInFileNames": true
   },
   "include": ["server/**/*.ts", "web/**/*.ts"],
-  "exclude": ["node_modules", "android", "web/public"]
+  "exclude": ["node_modules", "web/public"]
 }

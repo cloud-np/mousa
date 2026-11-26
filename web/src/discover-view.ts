@@ -10,7 +10,8 @@
 import { coverUrl, type Track } from "./api.ts";
 import type { DiscoverDetail, DiscoverShelf, MoodChip, PlaylistCard, ArtistCard, YtItem } from "./discover.ts";
 import type { AppState } from "./store.ts";
-import { esc, fmtDuration, icon } from "./ui.ts";
+import { esc, fmtDuration, icon, renderSearchResults, searchBar } from "./ui.ts";
+import { rewindTeaser } from "./rewind-view.ts";
 import { popularCard, popularRoot, renderPopularDetail } from "./discover-playlists-view.ts";
 import { coverArt } from "./covers.ts";
 
@@ -273,13 +274,19 @@ function renderRoot(state: AppState): string {
     <header class="view-head dsc-head">
       <div>
         <h1>Discover</h1>
-        <p class="muted">Picked from your listening, your library and YouTube Music</p>
+        <p class="muted">Search YouTube Music, or pick up from your listening and your library</p>
       </div>
       <div class="head-actions">
         <button class="btn" data-action="dsc-refresh" title="Refresh">${icon("refresh")}<span>Refresh</span></button>
       </div>
     </header>
 
+    ${searchBar(state)}
+    ${
+      // a query replaces the shelves with the search results; clearing it brings them back
+      state.searchQuery.trim()
+        ? renderSearchResults(state)
+        : `${rewindTeaser(state)}
     <div class="dsc-filters" role="tablist" aria-label="Show">
       ${filters
         .map(
@@ -300,13 +307,13 @@ function renderRoot(state: AppState): string {
       empty
         ? `<div class="empty">
              <h2>Nothing to discover yet</h2>
-             <p class="muted">Play a few songs, or search YouTube Music and download something — this page fills up from what you listen to.</p>
+             <p class="muted">Play a few songs, search YouTube Music above and download something, or import a Spotify playlist — this page fills up from what you listen to.</p>
              <div class="row gap">
-               <button class="btn primary" data-action="set-view" data-view="search">${icon("search")}<span>Search YouTube Music</span></button>
-               <button class="btn" data-action="set-view" data-view="import">${icon("import")}<span>Import from Spotify</span></button>
+               <button class="btn primary" data-action="set-view" data-view="import">${icon("import")}<span>Import from Spotify</span></button>
              </div>
            </div>`
         : ""
+    }`
     }`;
 }
 
@@ -422,7 +429,8 @@ export function renderDiscover(state: AppState): string {
 /** Changes whenever a different page of Discover is showing, so the view scrolls back to the top. */
 export function discoverViewKey(state: AppState): string {
   const top = state.discover.stack.at(-1);
-  if (!top) return "discover";
+  // a query swaps the shelves for results: a new page to start at the top of
+  if (!top) return state.searchQuery.trim() ? "discover:search" : "discover";
   const id =
     top.kind === "list" ? top.playlistId : top.kind === "mood" ? top.params : top.kind === "popular" ? `${top.card.source}:${top.card.id}` : top.shelf.id;
   return `discover:${state.discover.stack.length}:${top.kind}:${id}`;

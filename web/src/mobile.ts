@@ -1,7 +1,7 @@
 /**
  * The phone layout (≤ 767 px), modelled on Spotify's mobile app:
  *
- * - a bottom tab bar (Home, Discover, Search, Your Library) instead of the sidebar, which
+ * - a bottom tab bar (Discover, Library, Friends, Messages) instead of the sidebar, which
  *   shrinks to a top bar holding the account avatar and the view's title;
  * - the player bar becomes a mini player docked above the tabs; tapping (or swiping it up)
  *   opens it as a full-screen Now Playing sheet — the same element and the same controls
@@ -9,7 +9,7 @@
  *   the chevron, Escape, a swipe down or the back button closes it (the sheet is in the URL,
  *   #now-playing, so back folds it away instead of leaving the app);
  * - while music plays on the phone, back at the root does not close the app (which would stop
- *   the music): it goes to Home, and on Home it stays;
+ *   the music): it goes to Discover, and on Discover it stays;
  * - swiping sideways across the song (the mini player's, or the sheet's cover and title)
  *   goes to the next or previous song, which slides in as the finger moves;
  * - track rows get a "⋯" button and a long press that open an action sheet (play next, add
@@ -22,7 +22,6 @@
  * The actions on the sheet are the ordinary data-action buttons, handled by main.ts. Wider
  * screens never see any of this: the CSS keeps it hidden and the handlers check isPhone().
  */
-import { greeting } from "./home-view.ts";
 import { coverUrl, type Track } from "./api.ts";
 import { GUARD, planPop, planSync, readEntry, rootBackStep, type BackEntry } from "./back-history.ts";
 import { handheld, isThisDevice } from "./device.ts";
@@ -38,22 +37,23 @@ import { closeGiftReveal, GIFT_REVEAL_EVENT, giftRevealOpen } from "./gift-revea
 const phoneQuery = window.matchMedia("(max-width: 767px)");
 export const isPhone = (): boolean => phoneQuery.matches;
 
-/** The views under the Your Library tab (with a back arrow to it, except the tab's own). */
-const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme", "friends", "rewind", "messages"]);
-const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme", "friends", "rewind", "messages"]);
+/**
+ * The views under the Library tab (with a back arrow to it, except the tab's own). Friends and
+ * Messages are tabs of their own, so they have no back arrow.
+ */
+const LIBRARY_VIEWS = new Set(["playlists", "playlist", "library", "import", "downloads", "theme", "rewind"]);
+const SUB_VIEWS = new Set(["playlist", "library", "import", "downloads", "theme", "rewind"]);
 
 const TABS: { view: string; label: string; icon: string }[] = [
-  { view: "home", label: "Home", icon: "home" },
   { view: "discover", label: "Discover", icon: "explore" },
-  { view: "search", label: "Search", icon: "search" },
-  { view: "playlists", label: "Your Library", icon: "library" },
+  { view: "playlists", label: "Library", icon: "library" },
+  { view: "friends", label: "Friends", icon: "group" },
+  { view: "messages", label: "Messages", icon: "mail" },
 ];
 
 const TITLES: Record<string, () => string> = {
-  home: greeting,
   discover: () => "Discover",
-  search: () => "Search",
-  playlists: () => "Your Library",
+  playlists: () => "Library",
   library: () => "All songs",
   import: () => "Import",
   downloads: () => "Downloads",
@@ -73,10 +73,13 @@ function renderTabBar(state: AppState): void {
   if (!bar) return;
   const active = LIBRARY_VIEWS.has(state.view) ? "playlists" : state.view;
   const busy = state.importJobs.filter(jobWorking).length + state.downloadsActive > 0;
-  // friend requests and unopened songs waiting: a count on Your Library (the rows inside say the rest)
+  // each count sits on the tab it belongs to: friend requests on Friends, unopened songs on Messages
   const requests = state.friends.overview?.incoming.length ?? 0;
   const unopened = countUnopened(state.gifts.overview?.gifts ?? []);
-  const waiting = requests + unopened;
+  const counts: Record<string, { n: number; label: string }> = {
+    friends: { n: requests, label: `${requests} friend request${requests === 1 ? "" : "s"}` },
+    messages: { n: unopened, label: `${unopened} unopened song${unopened === 1 ? "" : "s"}` },
+  };
   setHtml(
     bar,
     TABS.map(
@@ -84,26 +87,16 @@ function renderTabBar(state: AppState): void {
       <button class="tab ${active === tab.view ? "active" : ""}" data-action="set-view" data-view="${tab.view}"
               ${active === tab.view ? 'aria-current="page"' : ""}>
         <span class="tab-icon">${icon(tab.icon)}${
-          tab.view !== "playlists"
-            ? ""
-            : waiting > 0
-              ? `<span class="tab-badge" aria-label="${waitingLabel(requests, unopened)}">${waiting > 9 ? "9+" : waiting}</span>`
-              : busy
-                ? `<span class="tab-dot" aria-label="working"></span>`
-                : ""
+          counts[tab.view]?.n
+            ? `<span class="tab-badge" aria-label="${counts[tab.view]!.label}">${counts[tab.view]!.n > 9 ? "9+" : counts[tab.view]!.n}</span>`
+            : tab.view === "playlists" && busy
+              ? `<span class="tab-dot" aria-label="working"></span>`
+              : ""
         }</span>
         <span class="tab-label">${esc(tab.label)}</span>
       </button>`,
     ).join(""),
   );
-}
-
-/** "2 friend requests, 1 unopened song": what the Your Library tab's count stands for. */
-function waitingLabel(requests: number, unopened: number): string {
-  const parts: string[] = [];
-  if (requests) parts.push(`${requests} friend request${requests === 1 ? "" : "s"}`);
-  if (unopened) parts.push(`${unopened} unopened song${unopened === 1 ? "" : "s"}`);
-  return parts.join(", ");
 }
 
 function renderTopBar(state: AppState): void {
@@ -116,11 +109,13 @@ function renderTopBar(state: AppState): void {
       ? // a conversation is open: back is the list of them
         `<button class="icon-btn topbar-back" data-action="msg-back" aria-label="Back to Messages">${icon("back")}</button>`
       : SUB_VIEWS.has(view)
-        ? `<button class="icon-btn topbar-back" data-action="set-view" data-view="playlists" aria-label="Back to Your Library">${icon("back")}</button>`
+        ? `<button class="icon-btn topbar-back" data-action="set-view" data-view="playlists" aria-label="Back to Library">${icon("back")}</button>`
         : "";
+  // Library: Theme is the gear, a quiet settings entry rather than a peer of the music
   const actions =
     view === "playlists"
-      ? `<button class="icon-btn" data-action="create-playlist-prompt" title="New playlist" aria-label="New playlist">${icon("plus")}</button>`
+      ? `<button class="icon-btn" data-action="create-playlist-prompt" title="New playlist" aria-label="New playlist">${icon("plus")}</button>` +
+        `<button class="icon-btn" data-action="set-view" data-view="theme" title="Theme" aria-label="Theme">${icon("settings")}</button>`
       : "";
   setHtml(bar, `${back}<div class="topbar-title">${esc(title)}</div><div class="topbar-actions">${actions}</div>`);
 }
@@ -484,14 +479,14 @@ function dropTrackSwipe(): void {
  * While music plays on this phone, a guard entry sits under the layers, so that back at the
  * root does not leave: an installed app's window closes on a back with nothing left to go
  * back to, and the music stops with it (Spotify's app goes to the background instead, which a
- * page cannot do). The caught press steps out to Home, and on Home it stays, with a word on
+ * page cannot do). The caught press steps out to Discover, and on Discover it stays, with a word on
  * how to leave. With nothing playing, back at the root leaves as it always did.
  * back-history.ts has the rules, and why the guard is never pushed twice.
  */
 const NP_HASH = "#now-playing";
 /** How long the guard outlasts the music (the gap between two songs) before it comes off. */
 const GUARD_RELEASE_MS = 1500;
-/** The "how to leave" hint on Home, at most this often. */
+/** The "how to leave" hint on Discover, at most this often. */
 const HINT_EVERY_MS = 60_000;
 /** A history.go() of ours is under way: the popstate it ends in is not the back button. */
 let unwinding = 0;
