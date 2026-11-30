@@ -6,8 +6,9 @@
  * WebSocket, so no npm dependencies) and checks what only a browser can: the client wired to
  * the server. Signing in, every view drawing, a song playing and being heard, the player bar,
  * the queue drawer (dragging, adding, clearing), a right-click menu, the search inside a
- * playlist, the Theme page, the keyboard, a second device as a remote control, and the phone (Now Playing,
- * back, swipes).
+ * playlist, the Theme page, the keyboard, what must not stop the music (the system pausing and
+ * resuming the audio, the server out of reach at the end of a song), a second device as a
+ * remote control, and the phone (Now Playing, back, swipes).
  *
  * It is a smoke test on purpose: one pass per flow, waiting on state instead of sleeping. The
  * rules behind those flows (the player and shuffle, accounts and sign-up, imports, downloads,
@@ -17,7 +18,7 @@
  * Usage:
  *   bun run e2e                            # against a server already listening on :8787
  *   BASE=http://localhost:8811 bun run e2e
- *   E2E_ONLY=player,mobile bun run e2e     # some of: signin boot library player queue theme keyboard devices mobile signout
+ *   E2E_ONLY=player,mobile bun run e2e     # some of: signin boot library player queue theme keyboard interruptions devices mobile signout
  *   HEADED=1 bun run e2e                   # watch it happen instead of headless
  *   CHROME=/path/to/chrome bun run e2e
  *
@@ -602,6 +603,7 @@ const SECTIONS: [string, (ctx: Ctx) => Promise<void>][] = [
   ["queue", queue],
   ["theme", theme],
   ["keyboard", keyboard],
+  ["interruptions", interruptions],
   ["devices", devices],
   ["mobile", mobile],
 ];
@@ -1096,6 +1098,73 @@ const ANDROID_UA =
  * Two devices on one account (two browser contexts, so two device ids). Exactly one plays: the
  * other's buttons drive it, "Listen here" moves the music, and the device list moves it back.
  */
+/** The playback log's lines (web/src/playback-log.ts): what the engine did, and why. */
+const playbackLog = "(window.mousaPlaybackLog ? window.mousaPlaybackLog() : '')";
+
+/**
+ * What used to stop the music for good (docs/PLAYBACK.md). The system pausing the audio and
+ * starting it again by itself — a call, an earbud out and back in: the element is paused and
+ * played here directly, as the system does it, past the app. And the server out of reach when a
+ * song ends: the songs fetched ahead play from memory, and the one after them is waited for.
+ */
+async function interruptions({ app }: Ctx): Promise<void> {
+  section("interruptions (what must not stop the music)");
+  await resetPlayer(app);
+  await openLibrary(app);
+  await app.clickNth("#view .track-row", 0);
+  if (!check("a song plays", (await app.playerIs("s.isPlaying && s.queueIndex === 0")) && (await app.audioIs("!a.paused && a.currentTime > 0.3")))) return;
+
+  // ---- the system pauses, and resumes
+  await app.eval(`document.querySelector('audio').pause();`);
+  check("a pause the system made is a pause on the server too", await app.playerIs("!s.isPlaying"));
+  await app.eval(`void document.querySelector('audio').play();`);
+  check("the system starting it again is a resume, on the server too", await app.playerIs("s.isPlaying"));
+  // (what it used to do: the next frame from the server, still saying "paused", stopped it again)
+  await Bun.sleep(1500);
+  check("…and the music stays on", (await app.audioIs("!a.paused", 2_000)) && (await app.playerIs("s.isPlaying", 2_000)));
+
+  // ---- the server out of reach at the end of a song
+  const queue = (await app.api<any>("/api/player")).queue as { index: number; track: FixtureTrack }[];
+  if (queue.length < 4) {
+    note("fewer than 4 songs in the library: the outage at the end of a song is not checked");
+    return;
+  }
+  const [, second, third, fourth] = queue.map((item) => item.track.id) as [number, number, number, number];
+  const fetched = (id: number) => `${playbackLog}.includes('prefetch-ready track=${id} ')`;
+  if (!check("while a song plays, the two after it are fetched into memory", (await app.is(fetched(second), 30_000)) && (await app.is(fetched(third), 30_000)))) return;
+  await app.click('#playerbar [data-action="next"]');
+  await app.audioIs("a.src.startsWith('blob:') && !a.paused");
+  // …and now the network goes, before the song after those is fetched too
+  await app.session.send("Network.enable");
+  const offline = (off: boolean) =>
+    app.session.send("Network.emulateNetworkConditions", { offline: off, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await offline(true);
+  try {
+    const toTheEnd = `const a = document.querySelector('audio'); a.currentTime = Math.max(0, a.duration - 1);`;
+    const title = (id: number) => queue.find((item) => item.track.id === id)?.track.title ?? "";
+    await app.eval(toTheEnd);
+    check(
+      "offline, a song ends and the next one plays from memory",
+      await app.is(`navigator.mediaSession?.metadata?.title === ${JSON.stringify(title(third))} && !document.querySelector('audio').paused`, 10_000),
+    );
+    await app.audioIs("a.src.startsWith('blob:') && a.currentTime > 0.3 && Number.isFinite(a.duration)");
+    await app.eval(toTheEnd);
+    check(
+      "the song after it is not on the device: the player waits on it instead of stopping, and says so",
+      (await app.is(`${playbackLog}.includes('wait track=${fourth} ')`, 10_000)) &&
+        (await app.is(`/goes on by itself/.test(document.getElementById('netbar')?.innerText ?? '')`, 4_000)) &&
+        (await app.is(`navigator.mediaSession?.playbackState === 'playing'`, 2_000)),
+    );
+  } finally {
+    await offline(false);
+  }
+  check(
+    "the server back, the music goes on by itself — and the server hears where it is",
+    (await app.audioIs("!a.paused && a.currentTime > 0.3", 20_000)) && (await app.playerIs(`s.isPlaying && s.track?.id === ${fourth}`, 15_000)),
+  );
+  check("…and the strip is gone", await app.is(`document.getElementById('netbar')?.classList.contains('hidden')`, 8_000));
+}
+
 async function devices({ browser, app, tracks }: Ctx): Promise<void> {
   section("devices (one plays, the others are remote controls)");
   if (!LOGIN_REQUIRED) {

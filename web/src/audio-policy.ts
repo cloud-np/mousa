@@ -175,6 +175,45 @@ export function stallAction(input: {
 }
 
 /**
+ * The watchdog fired: is the element stuck? It was armed when the element should have been
+ * making sound and was not (`fromSec`: its position then). `fine`: it has played on since — the
+ * 'timeupdate' that normally disarms the watchdog did not come (a page in the background gets
+ * few). `look-again`: it played on and has run dry once more — another full wait from here.
+ * `stuck`: it has not moved.
+ */
+export function watchdogVerdict(input: { fromSec: number; nowSec: number; readyState: number }): "stuck" | "fine" | "look-again" {
+  const moved = Number.isFinite(input.nowSec) && Number.isFinite(input.fromSec) && Math.abs(input.nowSec - input.fromSec) >= 0.5;
+  if (!moved) return "stuck";
+  return input.readyState >= HAVE_FUTURE_DATA ? "fine" : "look-again";
+}
+
+/**
+ * Nothing this device can play from here (advanceTarget found none): what then?
+ *
+ * With the server reachable that is the end: the queue ran out, or what is left is broken —
+ * `stop`. With the server out of reach it is the network's doing, and the network comes back:
+ *
+ * - a song that `ended` with one after it that the device simply does not hold (`following`):
+ *   `try` its stream all the same. The reachability flag is a hint — a probe that failed in a
+ *   pocket — and the request itself is the proof either way.
+ * - a song that cannot play (`skip`: its stream stalled or failed, it is not on the device):
+ *   `wait` on it until the server answers, then start it where it stopped. Unless its file is
+ *   `missing` from the server's disk: no network brings that back.
+ */
+export function strandedAction(input: {
+  reason: "ended" | "skip";
+  reachable: boolean;
+  /** some song follows whose file exists (whether or not this device can play it now) */
+  following: boolean;
+  /** the current song's file is gone from the server */
+  missing: boolean;
+}): "stop" | "try" | "wait" {
+  if (input.reachable) return "stop";
+  if (input.reason === "ended") return input.following ? "try" : "stop";
+  return input.missing ? "stop" : "wait";
+}
+
+/**
  * The element reported an error. `stream`: load the server's stream instead (the device's
  * copy is bad); `local`: load the device's copy instead; `skip`: move on at once; `probe`: ask
  * the server what is wrong first (a blip is retried, a file that is gone is skipped);

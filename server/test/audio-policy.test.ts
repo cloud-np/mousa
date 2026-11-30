@@ -32,11 +32,13 @@ import {
   shuffledOrder,
   shuffleStart,
   stallAction,
+  strandedAction,
+  watchdogVerdict,
   withCurrentItem,
   withPosition,
   withVolume,
 } from "../../web/src/audio-policy.ts";
-import { pickAdjacent } from "../../web/src/play-order.ts";
+import { pickAdjacent, upcomingTrackIds, upcomingTracks } from "../../web/src/play-order.ts";
 
 const HAVE_METADATA = 1;
 const HAVE_FUTURE_DATA = 3;
@@ -303,6 +305,70 @@ describe("stallAction", () => {
   test("a stuck stream of a track the device holds switches to the copy", () => {
     expect(stallAction({ reachable: false, localSource: false, localCopy: true, stalls: 1 })).toBe("reload");
     expect(stallAction({ reachable: true, localSource: false, localCopy: true, stalls: 3 })).toBe("reload");
+  });
+});
+
+describe("watchdogVerdict (is the element really stuck?)", () => {
+  test("it has not moved since the watchdog was armed: stuck", () => {
+    expect(watchdogVerdict({ fromSec: 12, nowSec: 12, readyState: HAVE_METADATA })).toBe("stuck");
+    expect(watchdogVerdict({ fromSec: 12, nowSec: 12.2, readyState: HAVE_FUTURE_DATA })).toBe("stuck");
+    expect(watchdogVerdict({ fromSec: 0, nowSec: Number.NaN, readyState: 0 })).toBe("stuck");
+  });
+
+  // the 'timeupdate' that disarms the watchdog did not come (a page in the background): a
+  // song that plays fine must not be reloaded or skipped for it
+  test("it played on: fine, whatever events were missed", () => {
+    expect(watchdogVerdict({ fromSec: 12, nowSec: 20, readyState: HAVE_FUTURE_DATA })).toBe("fine");
+    // a seek back counts as moving too
+    expect(watchdogVerdict({ fromSec: 12, nowSec: 3, readyState: 4 })).toBe("fine");
+  });
+
+  test("it played on and ran dry again: another full wait, from here", () => {
+    expect(watchdogVerdict({ fromSec: 12, nowSec: 14, readyState: HAVE_METADATA })).toBe("look-again");
+  });
+});
+
+describe("strandedAction (nothing here can play: the end, or just the network?)", () => {
+  test("with the server reachable it is the end: the queue ran out, or what is left is broken", () => {
+    expect(strandedAction({ reason: "ended", reachable: true, following: false, missing: false })).toBe("stop");
+    expect(strandedAction({ reason: "skip", reachable: true, following: true, missing: false })).toBe("stop");
+  });
+
+  // the stop people kept reporting: a phone without the server for a minute at the end of a song
+  test("a song ended with the server out of reach: the next one's stream is tried all the same", () => {
+    expect(strandedAction({ reason: "ended", reachable: false, following: true, missing: false })).toBe("try");
+  });
+
+  test("the last song ended: that is the end, with or without the server", () => {
+    expect(strandedAction({ reason: "ended", reachable: false, following: false, missing: false })).toBe("stop");
+  });
+
+  test("a song that cannot play without the server is waited on, not given up — unless its file is gone", () => {
+    expect(strandedAction({ reason: "skip", reachable: false, following: true, missing: false })).toBe("wait");
+    // the last song of the queue stalling is waited on too
+    expect(strandedAction({ reason: "skip", reachable: false, following: false, missing: false })).toBe("wait");
+    expect(strandedAction({ reason: "skip", reachable: false, following: true, missing: true })).toBe("stop");
+  });
+});
+
+describe("upcomingTracks (what plays after this song)", () => {
+  test("in play order, at most as many as asked for", () => {
+    expect(upcomingTrackIds(player(5, 1), 2)).toEqual([3, 4]);
+    expect(upcomingTrackIds(player(5, 1), 10)).toEqual([3, 4, 5]);
+    expect(upcomingTrackIds(player(5, 1, { shuffle: true, playOrder: [1, 4, 0, 3, 2], playOrderIndex: 0 }), 3)).toEqual([5, 1, 4]);
+    expect(upcomingTracks(player(5, 1), 1).map((t) => t.title)).toEqual(["Track 3"]);
+  });
+
+  test("round again only with repeat all, and never back onto the item playing", () => {
+    expect(upcomingTrackIds(player(3, 2), 2)).toEqual([]);
+    expect(upcomingTrackIds(player(3, 2, { repeat: "all" }), 5)).toEqual([1, 2]);
+  });
+
+  test("a missing file is passed over, and a song queued twice counts once", () => {
+    const state = player(4, 0);
+    (state.queue[1] as QueueItem).track = track(2, { missing: true });
+    (state.queue[3] as QueueItem).track = track(3);
+    expect(upcomingTrackIds(state, 5)).toEqual([3]);
   });
 });
 
