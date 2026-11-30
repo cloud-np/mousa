@@ -5,7 +5,11 @@
  * copy answers when the network fails, is slow (more than NETWORK_GRACE_MS — the network
  * request carries on and refreshes the cache when it lands) or answers 5xx: with the
  * container down nginx says 502, and the app (which can play downloaded music) is far more
- * use than that page.
+ * use than that page. Once a load has fallen back like that, the other shell files are
+ * answered from the cache straight away for a while (OFFLINE_HOLD_MS) — still refreshed from
+ * the network in the background — instead of each waiting out NETWORK_GRACE_MS again: with
+ * the server unreachable (Tailscale down, no connection) its requests hang rather than fail,
+ * and those waits came on top of each other before the app could even start.
  *
  * Covers (GET /api/tracks/:id/cover): from the cache the download manager
  * (web/src/offline.ts) fills for downloaded tracks, keyed by the bare path — the ?token= of
@@ -20,6 +24,9 @@
 const SHELL_CACHE = "mousa-shell-v2";
 const COVERS_CACHE = "mousa-covers-v1";
 const NETWORK_GRACE_MS = 4000;
+const OFFLINE_HOLD_MS = 20000;
+/** Until when the shell is answered from the cache at once (a recent load found the network failing). */
+let cacheFirstUntil = 0;
 const COVER_PATH = /^\/api\/tracks\/\d+\/cover$/;
 const SHELL = [
   "/",
@@ -74,6 +81,8 @@ function keepable(response) {
  */
 function fetchShell(request, key) {
   return fetch(request).then((response) => {
+    // the server answers again: the next load asks the network first, as usual
+    if (response.status < 500) cacheFirstUntil = 0;
     let stored = Promise.resolve();
     if (keepable(response)) {
       const copy = response.clone();
@@ -87,10 +96,18 @@ function fetchShell(request, key) {
 }
 
 async function shellResponse(network, key) {
+  if (Date.now() < cacheFirstUntil) {
+    const cached = await caches.match(key);
+    if (cached) return cached;
+  }
   const timeout = new Promise((resolve) => setTimeout(() => resolve(null), NETWORK_GRACE_MS));
   const first = await Promise.race([network.catch(() => null), timeout]);
-  if (first && first.response.status < 500) return first.response;
+  if (first && first.response.status < 500) {
+    cacheFirstUntil = 0;
+    return first.response;
+  }
   // failed, slow or 5xx: the cached copy if there is one
+  cacheFirstUntil = Date.now() + OFFLINE_HOLD_MS;
   const cached = await caches.match(key);
   if (cached) return cached;
   if (first) return first.response;

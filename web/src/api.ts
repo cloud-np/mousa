@@ -1,5 +1,12 @@
 /** Typed wrapper around the mousa HTTP API. */
-import { reportNetworkFailure, reportServerDown, reportServerOk } from "./connectivity.ts";
+import {
+  isReachable,
+  onReachabilityChange,
+  probeNow,
+  reportNetworkFailure,
+  reportServerDown,
+  reportServerOk,
+} from "./connectivity.ts";
 import { thisDevice } from "./device.ts";
 import type {
   DeviceInfo,
@@ -219,9 +226,21 @@ export function authHeaders(): Headers {
 }
 
 /**
+ * A request still unanswered after this long has the server probed (connectivity.ts). With
+ * no connection the requests to a tailnet address do not fail, they hang: waiting out the
+ * whole timeout before even asking left the app thinking it was online — and every press
+ * that needs the server dead — for 16 seconds (12 s timeout, then the 4 s probe).
+ */
+export const SLOW_REQUEST_MS = 3000;
+
+/**
  * fetch() with a timeout, reporting reachability to connectivity.ts. A network failure, a
  * timeout or a 502–504 throws NetworkError; any other answer is returned as is. `timeoutMs`
  * 0 disables the timeout (for long downloads, which pass their own signal).
+ *
+ * A request with a timeout that is slow to answer has the server probed; if the probe finds
+ * it out of reach, the request gives up at once (NetworkError) rather than at its timeout, so
+ * the press waiting on it can go on offline.
  */
 export async function fetchWithTimeout(input: string, init: RequestInit = {}, timeoutMs = DEFAULT_TIMEOUT_MS): Promise<Response> {
   const controller = new AbortController();
@@ -235,6 +254,27 @@ export async function fetchWithTimeout(input: string, init: RequestInit = {}, ti
     timedOut = true;
     controller.abort();
   }, timeoutMs) : null;
+  // Only a request that has waited SLOW_REQUEST_MS is given up on: one just sent may well be
+  // answered (the server carried out a "next" whose answer is on its way), and dropping that
+  // answer would have the press done a second time, locally. And only while the server is
+  // taken for reachable: once it is not, connectivity.ts probes on its own.
+  let stopWatching = null as (() => void) | null;
+  const giveUp = () => {
+    timedOut = true;
+    controller.abort();
+  };
+  const slow = timeoutMs > SLOW_REQUEST_MS && isReachable()
+    ? setTimeout(() => {
+        if (!isReachable()) {
+          giveUp();
+          return;
+        }
+        stopWatching = onReachabilityChange((reachable) => {
+          if (!reachable) giveUp();
+        });
+        void probeNow();
+      }, SLOW_REQUEST_MS)
+    : null;
   let res: Response;
   try {
     res = await fetch(input, { ...init, signal: controller.signal });
@@ -244,6 +284,8 @@ export async function fetchWithTimeout(input: string, init: RequestInit = {}, ti
     throw new NetworkError(timedOut ? "the server did not answer in time" : "the server cannot be reached");
   } finally {
     if (timer) clearTimeout(timer);
+    if (slow) clearTimeout(slow);
+    stopWatching?.();
   }
   if (isGatewayFailure(res)) {
     reportServerDown();

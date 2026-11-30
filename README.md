@@ -575,7 +575,9 @@ Nothing is downloaded to a device on its own — songs you have not downloaded s
   room: a full device stops downloading and says so.
 - **Offline:** when the server can't be reached (Tailscale off, the container restarting) a
   strip says so, the app opens from its last snapshot, and play/pause/next/previous work on
-  the device, skipping songs that aren't downloaded (or fetched ahead). When the server answers again the
+  the device, skipping songs that aren't downloaded (or fetched ahead). With no connection at all the
+  server's requests often hang rather than fail (a tailnet address): a request unanswered for 3 s has the
+  server probed, and once the probe fails the app goes offline and the press plays from the device. When the server answers again the
   device hands back what it played (track and position) and the server drives again.
   Search, imports and the server's Downloads view need the server.
 
