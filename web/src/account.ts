@@ -286,6 +286,29 @@ export async function signInWithEmail(identifier: string, password: string): Pro
   const res = await client.signIn.email({ email: identifier.trim(), password });
   if (res.error) throw new Error(authErrorOf(res, "sign-in failed"));
   await confirmSessionStuck(identifier);
+  void rememberPassword(identifier.trim(), password);
+}
+
+/**
+ * Tell the browser's password manager the password that really works for this account.
+ *
+ * Chrome (desktop and Android) saves or "updates" a site's password on its own — from a
+ * password-change field, or a strong password it generated there — whether or not the server
+ * ever took it. That saved value is autofilled at the next sign-in and fails, which reads to
+ * the person as "I changed my password and now it does not work". Storing the real one after
+ * a confirmed sign-in or password change keeps the manager in step with the server (Chrome
+ * shows its "update password?" bubble only when they differ). A no-op where the Credential
+ * Management API is missing (Firefox, Safari) or the person declines.
+ */
+export async function rememberPassword(id: string, password: string): Promise<void> {
+  type PasswordCredentialCtor = new (data: { id: string; password: string }) => Credential;
+  const Ctor = (window as unknown as { PasswordCredential?: PasswordCredentialCtor }).PasswordCredential;
+  if (!Ctor || !id || !navigator.credentials?.store) return;
+  try {
+    await navigator.credentials.store(new Ctor({ id, password }));
+  } catch {
+    // declined, or not allowed in this context: the password itself is already set
+  }
 }
 
 /**

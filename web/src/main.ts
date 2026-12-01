@@ -24,6 +24,7 @@ import {
 } from "./api.ts";
 import {
   accountConfig,
+  accountHandle,
   consumeAuthError,
   currentAccount,
   ensureAnonymousSession,
@@ -32,6 +33,7 @@ import {
   onAccountChange,
   refreshAccount,
   refreshAccountOrCached,
+  rememberPassword,
   signInWithEmail,
   signInWithGoogle,
   signOut,
@@ -1883,6 +1885,8 @@ document.addEventListener("click", (event) => {
       }
       void guard("change password", async () => {
         await api.changePassword(newPassword);
+        const signedIn = currentAccount();
+        if (signedIn) void rememberPassword(accountHandle(signedIn), newPassword);
         const first = document.getElementById("password-new") as HTMLInputElement | null;
         const second = document.getElementById("password-confirm") as HTMLInputElement | null;
         if (first) first.value = "";

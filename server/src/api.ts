@@ -375,6 +375,8 @@ on("POST", "/api/account/password", async ({ req, user }) => {
     if (err instanceof NoPasswordAccountError) fail(400, "no_password_account", err.message);
     throw err;
   }
+  // never the password itself; the line is how "I changed it and now it fails" gets checked
+  log("auth", `password changed for ${account.email ?? account.username ?? account.id}`);
   return json({ changed: true });
 });
 

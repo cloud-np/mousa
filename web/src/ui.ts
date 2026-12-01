@@ -1740,11 +1740,14 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
                  Type the new password twice — there is no email to confirm it, and no need for the
                  old one. You are signed in, so that is all it takes.
                </p>
-               <div class="form-col">
-                 <input id="password-new" type="password" placeholder="New password (at least 4 characters)" autocomplete="new-password" />
-                 <input id="password-confirm" type="password" placeholder="New password again" autocomplete="new-password" />
-                 <button class="btn primary block" data-action="change-password">${icon("check")}<span>Change password</span></button>
-               </div>
+               <form class="form-col" id="password-form" novalidate>
+                 <!-- tells a password manager which account the new password belongs to, so it
+                      never files it under a blank or wrong username -->
+                 <input type="text" name="username" autocomplete="username" value="${esc(account ? accountHandle(account) : "")}" readonly hidden />
+                 <input id="password-new" name="new-password" type="password" placeholder="New password (at least 4 characters)" autocomplete="new-password" />
+                 <input id="password-confirm" name="confirm-password" type="password" placeholder="New password again" autocomplete="new-password" />
+                 <button type="button" class="btn primary block" data-action="change-password">${icon("check")}<span>Change password</span></button>
+               </form>
              </div>
              <button class="btn block" data-action="sign-out">${icon("logout")}<span>Sign out</span></button>`
           : ""
@@ -1768,6 +1771,9 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
     event.preventDefault();
     (host.querySelector(`[data-action="${submitAction}"]`) as HTMLElement | null)?.click();
   });
+
+  // never a real form submission (a page load): the button's click does the work
+  host.querySelector("#password-form")?.addEventListener("submit", (event) => event.preventDefault());
 
   const firstField = signedIn ? "device-token-label" : "account-email";
   setTimeout(() => (document.getElementById(firstField) as HTMLInputElement | null)?.focus(), 0);
