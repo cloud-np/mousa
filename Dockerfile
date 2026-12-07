@@ -12,11 +12,13 @@
 # or set MOUSA_YTDLP_AUTOUPDATE=1 so the container runs `yt-dlp -U` each time it starts.
 
 # Pinned to an exact release. Bump it deliberately, together with a local `bun install`.
-FROM oven/bun:1.4.4-alpine
+FROM oven/bun:1.4.5-alpine
 
 # ffmpeg ships ffprobe too (conversion + tag probing). python3 runs yt-dlp's zipapp, which
 # starts much faster than the self-extracting single-file build and can update itself.
-RUN apk add --no-cache ffmpeg python3
+# The upgrade first: the base tag's own packages (OpenSSL, zlib, busybox) lag Alpine's
+# security fixes, and `apk add` leaves them as they are.
+RUN apk upgrade --no-cache && apk add --no-cache ffmpeg python3
 
 # "latest", or a release tag such as 2026.08.19 (2025.11.12 or newer: the wrapper below
 # relies on --js-runtimes). The binary is checked against the release's SHA2-256SUMS and
