@@ -91,6 +91,7 @@ import {
   removeDownloads,
   requestSync,
   startOffline,
+  storedTracks,
   warmTracks,
 } from "./offline.ts";
 import { prefetchFor } from "./prefetch.ts";
@@ -288,7 +289,7 @@ async function playerCall(
       }
       throw err;
     }
-    if (!(await probeNow()) && playsLocally()) {
+    if (!(await stillReachable()) && playsLocally()) {
       offline();
       return false;
     }
@@ -312,6 +313,16 @@ async function playerCall(
     await catchUpPlayer();
     return false;
   }
+}
+
+/**
+ * A request just failed on the network: is the server reachable all the same? One failure is
+ * not proof (an answer lost on the way, iOS waking up), so it is probed — unless it is already
+ * known to be out of reach (a probe that failed meanwhile, the browser saying offline): a
+ * second probe would only make the press wait PROBE_TIMEOUT_MS more before playing offline.
+ */
+function stillReachable(): Promise<boolean> {
+  return isReachable() ? probeNow() : Promise.resolve(false);
 }
 
 /**
@@ -847,7 +858,24 @@ function storedPlaylistTracks(id: number): Track[] {
 async function playlistTracksFor(id: number): Promise<Track[]> {
   const open = getState().currentPlaylist;
   if (open?.playlist.id === id) return shownPlaylistTracks();
-  return isReachable() ? (await api.playlist(id)).tracks : storedPlaylistTracks(id);
+  if (!isReachable()) return storedPlaylistTracks(id);
+  return (await fromServerOrOffline(() => api.playlist(id)))?.tracks ?? storedPlaylistTracks(id);
+}
+
+/**
+ * Ask the server for what a press needs before it can play (a playlist's songs, an artist's).
+ * The connection can drop with the app open, and the server is still taken for reachable
+ * until a request fails: null when this one failed on the network and a probe confirms the
+ * server is out of reach — the caller then does what it does offline (plays what the device
+ * holds) instead of dropping the press. Any other failure is thrown as before.
+ */
+async function fromServerOrOffline<T>(ask: () => Promise<T>): Promise<T | null> {
+  try {
+    return await ask();
+  } catch (err) {
+    if (!isNetworkError(err) || (await stillReachable()) || !playsLocally()) throw err;
+    return null;
+  }
 }
 
 function songCount(count: number): string {
@@ -1118,12 +1146,21 @@ document.addEventListener("click", (event) => {
       stopAnd(async () => {
         // from Home's unfiltered list, or the server when the artist is beyond it
         let tracks = getState().home.tracks.filter((t) => t.artist === artist);
-        const offline = () => localPlayer.playTracks(tracks, null, `artist:${artist}`);
+        // offline: Home's songs by them, else the ones downloaded to this device
+        const offline = () =>
+          localPlayer.playTracks(tracks.length > 0 ? tracks : storedTracks().filter((t) => t.artist === artist), null, `artist:${artist}`);
         if (playsLocally()) {
           offline();
           return;
         }
-        if (tracks.length === 0) tracks = (await api.tracks({ q: artist, limit: 1000 })).tracks.filter((t) => t.artist === artist);
+        if (tracks.length === 0) {
+          const found = await fromServerOrOffline(() => api.tracks({ q: artist, limit: 1000 }));
+          if (found === null) {
+            offline();
+            return;
+          }
+          tracks = found.tracks.filter((t) => t.artist === artist);
+        }
         await startPlayback({ tracks: playableTracks(tracks), startIndex: null, context: `artist:${artist}`, offline });
       });
       break;
@@ -1157,7 +1194,12 @@ document.addEventListener("click", (event) => {
             offline();
             return;
           }
-          tracks = (await api.playlist(id as number)).tracks;
+          const fetched = await fromServerOrOffline(() => api.playlist(id as number));
+          if (fetched === null) {
+            offline();
+            return;
+          }
+          tracks = fetched.tracks;
         }
         // with shuffle on (or turned on here) the start is a random song, picked here — ahead
         // of the press (warmStarts) — so it can start at once; otherwise the first song
