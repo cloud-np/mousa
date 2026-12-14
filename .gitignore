@@ -28,3 +28,6 @@ coverage/
 # editors
 .idea/
 .vscode/
+
+# Claude Code local settings and agent worktrees
+.claude/
