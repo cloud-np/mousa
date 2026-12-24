@@ -893,6 +893,10 @@ instance, but it does take over that account's player while it runs. A scratch s
 wants `MOUSA_AUTH_RATE_LIMIT=0`: the suite signs in more often than Better Auth's 3 attempts
 per 10 s.
 
+One file in `bun test` drives a browser too: `slow-link.test.ts` skips through songs on a
+simulated 2.5 Mbit/s phone link (its own server and songs, about a minute). It needs `ffmpeg`
+and Chromium (`CHROME=…`, on `PATH`, or Playwright's), and says so when it is skipped.
+
 `bun test` runs in guest mode (`server/test/setup.ts` sets `MOUSA_REQUIRE_LOGIN=0` unless you
 set it), except `login.test.ts`, which re-runs itself in child processes with sign-in required:
 every route family refused without an account, the public routes open, guest sign-in refused,

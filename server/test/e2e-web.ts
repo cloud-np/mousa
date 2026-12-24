@@ -114,7 +114,7 @@ interface PageOptions {
   tips?: boolean;
 }
 
-class Browser {
+export class Browser {
   private ws!: WebSocket;
   private seq = 0;
   private pending = new Map<number, Pending>();
@@ -128,7 +128,7 @@ class Browser {
   readonly networkErrors: string[] = [];
   private dialogAnswer: { accept: boolean; promptText?: string } | null = null;
 
-  async launch(profileDir: string, executable: string): Promise<void> {
+  async launch(profileDir: string, executable: string, extra: string[] = []): Promise<void> {
     const args = [
       ...(HEADED ? [] : ["--headless"]),
       "--remote-debugging-port=0",
@@ -143,6 +143,7 @@ class Browser {
       "--autoplay-policy=no-user-gesture-required",
       "--mute-audio",
       "--window-size=1440,900",
+      ...extra,
       "about:blank",
     ];
     this.proc = Bun.spawn([executable, ...args], { stdout: "ignore", stderr: "pipe" });
@@ -322,7 +323,7 @@ interface EvalOptions {
   timeoutMs?: number;
 }
 
-class Page {
+export class Page {
   constructor(
     private readonly browser: Browser,
     readonly session: Session,
@@ -1627,9 +1628,12 @@ function consoleHealth(browser: Browser): void {
 
 // ---------------------------------------------------------------- entry
 
-try {
-  await main();
-} catch (err) {
-  console.error(`\ne2e aborted: ${(err as Error).message}\n${(err as Error).stack ?? ""}`);
-  process.exit(1);
+// (slow-link.test.ts drives the browser with the same classes)
+if (import.meta.main) {
+  try {
+    await main();
+  } catch (err) {
+    console.error(`\ne2e aborted: ${(err as Error).message}\n${(err as Error).stack ?? ""}`);
+    process.exit(1);
+  }
 }

@@ -114,7 +114,9 @@ The regression tests: `server/test/prefetch.test.ts` (the songs fetched ahead pl
 of a song while the server is wrongly taken for out of reach; a failed fetch is tried again and
 resumed), `server/test/audio-policy.test.ts` (`strandedAction`, `watchdogVerdict`),
 `server/test/interruptions.test.ts` (calls, the network going with them, and skipping on a slow
-link), `server/test/ranges.test.ts` (the pace and the hidden cover), and the
+link), `server/test/ranges.test.ts` (the pace and the hidden cover), `server/test/slow-link.test.ts`
+(skipping through songs in a real browser on a 2.5 Mbit/s link: run it after any change to
+playback, streaming or the reachability flag), and the
 `interruptions` section of `bun run e2e`, in a real browser: the system pausing and resuming,
 and the network going away at the end of a song.
 
