@@ -223,7 +223,15 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
   if (held && typeof state.updatedAt === "number" && typeof held.updatedAt === "number" && state.updatedAt < held.updatedAt) {
     return;
   }
-  if (origin === "server" && audio.isStale(state)) return;
+  if (origin === "server") {
+    // the answer to a list started here, with next pressed since: its queue, on the song now on
+    const moved = audio.rebase(state);
+    if (moved) {
+      applyPlayer(moved, "local");
+      return;
+    }
+    if (audio.isStale(state)) return;
+  }
   setState(state.devices ? { player: state, devices: state.devices } : { player: state });
   // the engine first: a new track's source is swapped before anything else here costs time
   // (the snapshot below copies the whole queue, which takes a phone a while for a long one)
@@ -234,7 +242,7 @@ function applyPlayer(state: PlayerState, origin: StateOrigin = "server"): void {
   rememberPlayer(state);
   prepareAround(state);
   // the next song, into memory while this one plays here: the change of song needs no network
-  prefetchFor(state, audio.isActiveHere(state));
+  prefetchFor(state, audio.isActiveHere(state), audio.isStarting);
   updateMediaSession(state, audio.position(state));
   if (origin !== "server") return;
   // The server records the play when the track changes; the "Recently played" row on
@@ -263,6 +271,8 @@ interface CallOptions {
    * the server's state is then fetched and followed, unless this answers "handled".
    */
   onFailed?: (lost: boolean) => "handled" | void;
+  /** Whether a later press has replaced this one: then its failure is nobody's concern. */
+  replaced?: () => boolean;
 }
 
 /**
@@ -279,7 +289,7 @@ interface CallOptions {
 async function playerCall(
   server: () => Promise<PlayerState>,
   offline: () => void,
-  { idempotent = false, sent, onFailed }: CallOptions = {},
+  { idempotent = false, sent, onFailed, replaced }: CallOptions = {},
 ): Promise<boolean> {
   if (!sent && playsLocally() && !(await backOnline())) {
     offline();
@@ -289,6 +299,7 @@ async function playerCall(
     applyPlayer(await (sent ?? server()));
     return true;
   } catch (err) {
+    if (replaced?.()) return false;
     if (!isNetworkError(err)) {
       if (onFailed) {
         onFailed(false);
@@ -296,7 +307,9 @@ async function playerCall(
       }
       throw err;
     }
-    if (!(await probeNow()) && playsLocally()) {
+    const reachable = await probeNow();
+    if (replaced?.()) return false;
+    if (!reachable && playsLocally()) {
       offline();
       return false;
     }
@@ -394,7 +407,7 @@ function applyClock(frame: ClockFrame): void {
   const held = getState().player;
   // sent before a press here that the server has not answered yet (a song started at once, a
   // pause): the past, not a missed frame — the answer is on its way
-  if (held && frame.updatedAt <= held.updatedAt && audio.isStale({ ...frame, track: frame.trackId === null ? null : { id: frame.trackId } })) return;
+  if (held && audio.isStale({ ...frame, track: frame.trackId === null ? null : { id: frame.trackId } })) return;
   if (held && held.updatedAt === frame.updatedAt && (held.track?.id ?? null) === frame.trackId) {
     applyPlayer({
       ...held,
@@ -692,6 +705,11 @@ function takeShuffleStart(tracks: readonly Track[], context: string | null): num
   return pick;
 }
 
+/** Lists started here so far: which press is the latest. */
+let startPresses = 0;
+/** The PUT /play of a list started here that has not been answered yet. */
+let startOnItsWay: Promise<PlayerState> | null = null;
+
 /**
  * Start a list — the one way every "play this" starts music. Inside the tap, before anything
  * waits on the network:
@@ -737,8 +755,27 @@ async function startPlayback(request: StartRequest): Promise<boolean> {
   const send = () => api.play(payload);
   // offline (or a remote control): as before — the local transport, or the server's answer
   if (playsLocally() || !audio.wouldPlayHere(held)) return playerCall(send, request.offline);
-  // on the wire first, then the audio: both start in this task
-  const sent = send();
+  const press = ++startPresses;
+  const replaced = () => press !== startPresses;
+  // On the wire first, then the audio: both start in this task. With an earlier list still on its
+  // way, this one goes after it, and only if it is still the one wanted then: sent side by side,
+  // a slow link brought the answers in one by one, and each took the player back to its song.
+  const earlier = startOnItsWay;
+  const track = (request: Promise<PlayerState>): Promise<PlayerState> => {
+    startOnItsWay = request;
+    const over = () => {
+      if (startOnItsWay === request) startOnItsWay = null;
+    };
+    request.then(over, over);
+    return request;
+  };
+  const sent = earlier
+    ? earlier.then(() => undefined, () => undefined).then(async () => {
+        while (startOnItsWay && !replaced()) await startOnItsWay.then(() => undefined, () => undefined);
+        if (replaced()) throw new Error("another list was chosen");
+        return track(send());
+      })
+    : track(send());
   const next = buildLocalQueue({
     base: held,
     tracks,
@@ -752,32 +789,31 @@ async function startPlayback(request: StartRequest): Promise<boolean> {
     now: Date.now(),
     random: Math.random,
   });
-  if (!next) return playerCall(send, request.offline, { idempotent: true, sent });
+  if (!next) return playerCall(send, request.offline, { idempotent: true, sent, replaced });
   audio.playNow({ ...next, activeDevice: { id: thisDevice.id, name: thisDevice.name }, devices: held?.devices }, { start: true });
   // refused, or never got there: the music started here is the server's to decide again
-  return playerCall(send, request.offline, { idempotent: true, sent, onFailed: () => audio.dropPending() });
+  return playerCall(send, request.offline, { idempotent: true, sent, replaced, onFailed: () => audio.dropPending() });
 }
 
 /**
  * Next / previous — the player bar, the arrow keys, the lock screen and CarPlay, a swipe on the
  * phone's mini player. On the device that plays, the song it lands on is known here (the queue
- * and its play order are: localStep, pickAdjacent) and starts inside the press, with the
- * command on its way alongside; the server's answer naming it changes nothing that is heard. A
- * press on top of one not answered yet chains (audio.playNow). On a remote control, and where
- * the queue is not the server's yet (a list just started here), it is the server's call, as
- * before — and offline the local transport's.
+ * and its play order are: localStep, pickAdjacent) and starts inside the press; the server is
+ * told which one that is (audio.tellStep), and its answer changes nothing that is heard. A
+ * press on top of one not answered yet chains (audio.playNow), in a list just started here too
+ * (the server is told once it has the list: audio.rebase). On a remote control it is the
+ * server's call — and offline the local transport's.
  *
  * `skip` (a swipe back): the previous song even well into this one. Without it, previous
- * restarts a song more than a few seconds in — decided here, by what is heard, and sent as
- * exactly that (a seek to 0, or PUT /previous with skip): the server's own rule reads its
- * clock, which runs a little ahead of the audio, and the two could choose differently.
+ * restarts a song more than a few seconds in — decided here, by what is heard: the server's own
+ * rule reads its clock, which runs a little ahead of the audio, and the two could choose differently.
  */
 function stepTrack(direction: 1 | -1, { skip = false }: { skip?: boolean } = {}): void {
   const label = direction === 1 ? "next" : "previous";
   const offline = direction === 1 ? () => localPlayer.next() : () => localPlayer.previous(skip);
   const plain = direction === 1 ? () => api.next() : () => api.previous(skip);
   const held = getState().player;
-  if (playsLocally() || !held?.track || !audio.isActiveHere(held) || audio.hasPendingStart || isLocalSession(held.sessionId)) {
+  if (playsLocally() || !held?.track || !audio.isActiveHere(held) || (isLocalSession(held.sessionId) && !audio.hasPendingStart)) {
     void guard(label, () => playerCall(plain, offline));
     return;
   }
@@ -791,24 +827,8 @@ function stepTrack(direction: 1 | -1, { skip = false }: { skip?: boolean } = {})
     void guard(label, () => playerCall(plain, offline));
     return;
   }
-  // exactly the song this device went to: previous with skip never restarts instead
-  const exact = direction === 1 ? () => api.next() : () => api.previous(true);
-  const sent = exact();
   audio.playNow(withCurrentItem(held, target.item, target.orderIndex, Date.now(), true));
-  void guard(label, () =>
-    playerCall(exact, offline, {
-      sent,
-      onFailed: (lost) => {
-        // lost on the way: the server is asked where it is, and told where this device went
-        if (lost) {
-          audio.recheckPending();
-          return "handled";
-        }
-        // refused: back to what the server holds
-        audio.dropPending();
-      },
-    }),
-  );
+  audio.tellStep();
 }
 
 /**

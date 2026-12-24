@@ -1,5 +1,5 @@
 /** Typed wrapper around the mousa HTTP API. */
-import { reportNetworkFailure, reportServerDown, reportServerOk } from "./connectivity.ts";
+import { noteHeard, reportNetworkFailure, reportServerDown, reportServerOk } from "./connectivity.ts";
 import { thisDevice } from "./device.ts";
 import type {
   DeviceInfo,
@@ -274,6 +274,7 @@ export async function readText(res: Response, timeoutMs: number): Promise<string
         if (timer) clearTimeout(timer);
       });
       if (done) return text + decoder.decode();
+      noteHeard();
       text += decoder.decode(value, { stream: true });
     }
   } catch (err) {
@@ -666,7 +667,8 @@ export const api = {
 /** Audio stream URL for the <audio> element (token in the query, no headers there). */
 export function streamUrl(trackId: number): string {
   const current = token();
-  return `/api/tracks/${trackId}/stream${current ? `?token=${encodeURIComponent(current)}` : ""}`;
+  // paced: sent as it is needed, not all at once (server/src/ranges.ts)
+  return `/api/tracks/${trackId}/stream?pace=1${current ? `&token=${encodeURIComponent(current)}` : ""}`;
 }
 
 /** A search result's audio, relayed from YouTube without downloading it (preview.ts). */

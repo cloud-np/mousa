@@ -31,7 +31,7 @@
  * or for a file too big to hold in memory — that one streams, as before.
  */
 import { authHeaders, fetchWithTimeout, type PlayerState, type Track } from "./api.ts";
-import { isReachable, onReachabilityChange } from "./connectivity.ts";
+import { isReachable, noteHeard, onReachabilityChange } from "./connectivity.ts";
 import { answeredSize, bodyComplete, isCached, isNotAudio, mimeOf } from "./offline.ts";
 import { upcomingTracks } from "./play-order.ts";
 import { logPlayback } from "./playback-log.ts";
@@ -50,6 +50,8 @@ export const MAX_AHEAD_BYTES = MAX_PREFETCH_BYTES;
  * connection to itself first, and a run of skips fetches nothing for the songs skipped past.
  */
 let startDelayMs = 2_000;
+/** …and has made a sound (songSounds): on a slow link the two would share it, and both come late. */
+let sounds = true;
 /**
  * Waits before another attempt after a failure, one per attempt; from then on the last one,
  * for as long as the song is still coming up. iOS fails whatever is in flight when the screen
@@ -89,7 +91,7 @@ export function prefetchTargets(state: PlayerState | null, isStored: (id: number
 /** Copies held, by track id (object URLs). */
 const ready = new Map<number, string>();
 /** The one fetch under way. */
-let inflight: { trackId: number; controller: AbortController } | null = null;
+let inflight: { trackId: number; controller: AbortController; aside?: boolean } | null = null;
 /** The songs to fetch now, soonest first. */
 let targets: Track[] = [];
 /** The song playing when they were last worked out, and since when (for startDelayMs). */
@@ -127,10 +129,12 @@ export function dropPrefetched(trackId: number): void {
 /**
  * The player moved (main.ts applyPlayer, after every state applied): fetch the songs after the
  * current one when this device is the one that plays (`here`), and let go of every copy that
- * is neither playing nor coming up.
+ * is neither playing nor coming up. `starting`: the current one has yet to make a sound (the
+ * engine says when it does: songSounds) — until then it has the link to itself.
  */
-export function prefetchFor(state: PlayerState | null, here: boolean): void {
+export function prefetchFor(state: PlayerState | null, here: boolean, starting = false): void {
   start();
+  sounds = !starting;
   held = state;
   playingHere = here;
   targets = here ? prefetchTargets(state, isCached) : [];
@@ -146,6 +150,18 @@ export function prefetchFor(state: PlayerState | null, here: boolean): void {
   for (const id of [...attempts.keys()]) if (!keep.has(id)) attempts.delete(id);
   if (partial && !keep.has(partial.trackId)) partial = null;
   if (inflight && !targets.some((track) => track.id === inflight?.trackId)) abort();
+  // still wanted, only not now: what has arrived is kept
+  if (inflight && starting) {
+    inflight.aside = true;
+    inflight.controller.abort();
+  }
+  pump();
+}
+
+/** The song playing here has made a sound: the ones after it may come. */
+export function songSounds(): void {
+  if (sounds) return;
+  sounds = true;
   pump();
 }
 
@@ -204,7 +220,7 @@ function pump(): void {
   if (timer) clearTimeout(timer);
   timer = null;
   if (inflight || targets.length === 0) return;
-  if (!playingHere || !held?.isPlaying || !isReachable()) return;
+  if (!playingHere || !held?.isPlaying || !sounds || !isReachable()) return;
   const now = Date.now();
   let wakeAt = Infinity;
   // the soonest song first; while that one sits out a wait after a failure, the one after it goes
@@ -230,7 +246,7 @@ function rangeStart(res: Response): number | null {
 
 async function fetchAhead(track: Track): Promise<void> {
   const controller = new AbortController();
-  const job = { trackId: track.id, controller };
+  const job: NonNullable<typeof inflight> = { trackId: track.id, controller };
   inflight = job;
   const entry = attemptsOf(track.id);
   const resume = partial?.trackId === track.id ? partial : null;
@@ -270,7 +286,7 @@ async function fetchAhead(track: Track): Promise<void> {
       headers.set("If-Range", resume.etag);
     }
     const res = await fetchWithTimeout(
-      `/api/tracks/${track.id}/stream`,
+      `/api/tracks/${track.id}/stream?pace=1`,
       { headers, credentials: "same-origin", cache: "no-store", signal: controller.signal },
       0,
     );
@@ -306,6 +322,7 @@ async function fetchAhead(track: Track): Promise<void> {
         const { done, value } = await reader.read();
         if (done) break;
         chunks.push(value);
+        noteHeard();
         received += value.byteLength;
         if (received > MAX_PREFETCH_BYTES) {
           controller.abort();
@@ -337,6 +354,7 @@ async function fetchAhead(track: Track): Promise<void> {
     // let go meanwhile (the queue moved on): not its fault, and nothing of it is wanted
     if (inflight !== job) return;
     keepPart();
+    if (job.aside) return;
     failed((err as Error).message || String(err));
   } finally {
     if (stallTimer) clearTimeout(stallTimer);

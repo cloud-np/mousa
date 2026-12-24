@@ -47,7 +47,8 @@ import {
 } from "./downloads.ts";
 import * as player from "./player.ts";
 import { previewFile } from "./preview.ts";
-import { rangedFile } from "./ranges.ts";
+import { playbackPace, rangedFile } from "./ranges.ts";
+import { audioHead } from "./audio-head.ts";
 import {
   bearerToken,
   createDeviceToken,
@@ -427,13 +428,21 @@ function audioFileInfo(track: { id: number; filePath: string }): { size: number;
   };
 }
 
-/** Audio bytes with full HTTP Range support — required for seeking on every client (ranges.ts). */
-on("GET", "/api/tracks/:id/stream", ({ req, params }) => {
+/**
+ * Audio bytes with full HTTP Range support — required for seeking on every client (ranges.ts).
+ * `?pace=1`: for playing (or fetching ahead) rather than keeping — sent only somewhat faster
+ * than it plays, so a skipped song does not go on filling the client's link, and an m4a without
+ * the cover inside it, which keeps Chrome from starting (audio-head.ts). Its bytes differ from
+ * the file's in that, so its ETag does too.
+ */
+on("GET", "/api/tracks/:id/stream", ({ req, params, url }) => {
   const track = getTrack(Number(params.id));
   if (!track) fail(404, "not_found", "track not found");
   if (!existsSync(track.filePath)) fail(410, "file_missing", "audio file is missing from disk");
 
-  const { size, etag, lastModified } = audioFileInfo(track);
+  const { size, etag: fileTag, lastModified } = audioFileInfo(track);
+  const pace = url.searchParams.get("pace") === "1" ? playbackPace(size, track.durationMs, audioHead(track.filePath, fileTag)) : undefined;
+  const etag = pace ? fileTag.replace(/"$/, '-p"') : fileTag;
   return rangedFile(
     req,
     track.filePath,
@@ -445,6 +454,7 @@ on("GET", "/api/tracks/:id/stream", ({ req, params }) => {
       "Last-Modified": lastModified,
     },
     etag,
+    pace,
   );
 });
 

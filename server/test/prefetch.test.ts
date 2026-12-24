@@ -290,6 +290,30 @@ describe("fetching ahead", () => {
     expect(streamed.get(553)).toBeUndefined();
   });
 
+  test("nothing is fetched ahead until the song playing makes a sound", async () => {
+    const state = player([901, 902, 903], 0);
+    prefetchFor(state, true, true);
+    await settle();
+    expect(streamed.get(902)).toBeUndefined();
+    prefetch.songSounds();
+    await ready(902);
+  });
+
+  test("a fetch under way makes room for a song that has yet to sound, and goes on after it", async () => {
+    held.add(912);
+    const queue = [911, 912, 913];
+    prefetchFor(player(queue, 1), true, true); // 912 streams, and has not started
+    prefetchFor(player(queue, 0), true);
+    await until(() => streamed.get(912) === 1, "the fetch of 912 to start");
+    prefetchFor(player(queue, 0), true, true);
+    held.delete(912);
+    await settle();
+    expect(prefetchedUrl(912)).toBeNull();
+    prefetch.songSounds();
+    await ready(912);
+    expect(streamed.get(912)).toBe(2);
+  });
+
   test("the queue moving on mid-fetch drops that fetch for the new next song", async () => {
     held.add(562);
     const queue = [561, 562, 563, 564, 565];

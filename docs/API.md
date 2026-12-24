@@ -157,6 +157,12 @@ ScanState {
   (an older ETag, a weak one, or a date) gets `200` and the whole file instead of a `206`, so a
   resumed download never splices the new file onto a cached part of the old one. Clients
   resuming a partial download send the `ETag` they started with as `If-Range`.
+- `?pace=1` is for playing (or fetching ahead) rather than keeping: enough to start on comes at
+  once, the rest at about three times playback speed, so a skipped song does not go on filling a
+  slow link. An m4a's embedded tags and cover are hidden (their box renamed to `free`, the size
+  unchanged), since Chrome reads 2 MB past a cover before it plays. The bytes differ from the
+  file's in that, so the `ETag` ends in `-p`: never join the two. A plain `200` may come without
+  `Content-Length`; the size is in `X-File-Size`.
 
 ## Search & download
 

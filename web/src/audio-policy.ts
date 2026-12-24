@@ -41,16 +41,19 @@ export function canPlayItem(item: QueueItem, cached: boolean, reachable: boolean
  * server's answer, to us or to someone else, and wins — except one that shows an item the
  * engine has already passed in a chain of local moves (`passed`): that is the server catching
  * up with an earlier step (B failed before the server had taken "A → B"), and following it
- * would load the broken B again on top of the C the engine has moved on to since.
+ * would load the broken B again on top of the C the engine has moved on to since. The item the
+ * chain began on is one of them: a report about it that crossed the press on a slow link makes
+ * the server's state newer without it being an answer. An entry without a `queueIndex` (a list
+ * started here) goes by the track alone.
  */
 export function isStaleFrame(
   frame: { track: { id: number } | null; queueIndex: number; updatedAt?: number },
-  advance: { fromUpdatedAt: number; passed?: ReadonlyArray<{ trackId: number; queueIndex: number }> } | null,
+  advance: { fromUpdatedAt: number; passed?: ReadonlyArray<{ trackId: number; queueIndex: number | null }> } | null,
   current: { trackId: number | null; queueIndex: number } | null,
 ): boolean {
   if (!advance) return false;
-  const shows = (item: { trackId: number | null; queueIndex: number }) =>
-    (frame.track?.id ?? null) === item.trackId && frame.queueIndex === item.queueIndex;
+  const shows = (item: { trackId: number | null; queueIndex: number | null }) =>
+    (frame.track?.id ?? null) === item.trackId && (item.queueIndex === null || frame.queueIndex === item.queueIndex);
   const own = current !== null && shows(current);
   const updatedAt = typeof frame.updatedAt === "number" ? frame.updatedAt : 0;
   if (updatedAt > advance.fromUpdatedAt) return !own && (advance.passed ?? []).some(shows);

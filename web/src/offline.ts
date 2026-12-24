@@ -31,7 +31,7 @@
  */
 import { api, ApiError, authHeaders, coverUrl, fetchWithTimeout, isNetworkError } from "./api.ts";
 import type { PlayerState, SyncManifest, Track } from "./api.ts";
-import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+import { isReachable, noteHeard, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { localDb, type AudioMeta } from "./local-db.ts";
 import { pickAdjacent, upcomingTrackIds } from "./play-order.ts";
 
@@ -1111,13 +1111,13 @@ function isQuotaError(err: unknown): boolean {
 
 /**
  * The size of the whole file as an answer gives it: the total of a 206's Content-Range, else
- * Content-Length. Null when it does not say — or when the body is encoded, as its length is
+ * Content-Length (X-File-Size where the server sends it at a pace). Null when it does not say — or when the body is encoded, as its length is
  * then not the file's.
  */
 export function answeredSize(res: Response): number | null {
   const encoding = res.headers.get("content-encoding");
   if (encoding && encoding !== "identity") return null;
-  const header = res.status === 206 ? /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "")?.[1] : res.headers.get("content-length");
+  const header = res.status === 206 ? /\/(\d+)\s*$/.exec(res.headers.get("content-range") ?? "")?.[1] : (res.headers.get("content-length") ?? res.headers.get("x-file-size"));
   const size = Number(header);
   return header && Number.isFinite(size) && size > 0 ? size : null;
 }
@@ -1240,6 +1240,7 @@ async function download(track: Track): Promise<DownloadOutcome> {
         const { done, value } = await reader.read();
         if (done) break;
         chunks.push(value);
+        noteHeard();
         job.received += value.byteLength;
         tellTabs("alive");
         armStallTimer();

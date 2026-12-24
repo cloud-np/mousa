@@ -14,11 +14,19 @@
  * the music on the phone as well as on the device that plays. So a failure is checked with a
  * probe first, and only a failed probe (or the browser saying it is offline, or the proxy
  * saying the server is down) makes the server unreachable.
+ *
+ * Slow is not offline either. A phone's link is one queue: with a song coming in, a tiny
+ * question waits behind megabytes and its answer takes longer than any sensible timeout. So
+ * whatever arrives from the server (noteHeard: a chunk of a song, of an answer) counts as the
+ * probe's answer, and a link that was busy just now gets longer to answer than a silent one.
  */
 
 type Listener = (reachable: boolean) => void;
 
 const PROBE_TIMEOUT_MS = 4000;
+/** …and when something came from the server this recently, its link is slow rather than gone: longer. */
+const HEARD_LATELY_MS = 10_000;
+const BUSY_PROBE_TIMEOUT_MS = 12_000;
 const PROBE_MIN_MS = 5000;
 const PROBE_MAX_MS = 60_000;
 
@@ -30,6 +38,13 @@ let probing: Promise<boolean> | null = null;
 /** What made the flag what it is (for the playback log: "probe timed out" reads very differently from "offline"). */
 let reason = "start";
 const listeners = new Set<Listener>();
+/** When (performance.now()) anything last arrived from the server. */
+let heardAt = Number.NEGATIVE_INFINITY;
+
+/** Something arrived from the server: bytes of a song, of an answer. The probe under way needs no other proof. */
+export function noteHeard(): void {
+  heardAt = performance.now();
+}
 
 export function isReachable(): boolean {
   return reachable;
@@ -88,6 +103,7 @@ export function reportServerDown(): void {
 
 /** The server answered (any status other than 502–504, including 4xx). */
 export function reportServerOk(): void {
+  noteHeard();
   set(true, "a request was answered");
 }
 
@@ -112,10 +128,16 @@ export function probeNow(): Promise<boolean> {
   if (probing) return probing;
   probing = (async () => {
     const controller = new AbortController();
+    const from = performance.now();
+    const limit = from - heardAt <= HEARD_LATELY_MS ? BUSY_PROBE_TIMEOUT_MS : PROBE_TIMEOUT_MS;
     let timedOut = false;
-    const timer = setTimeout(() => {
+    const giveUp = (): void => {
       timedOut = true;
       controller.abort();
+    };
+    let timer = setTimeout(() => {
+      if (heardAt > from || limit <= PROBE_TIMEOUT_MS) giveUp();
+      else timer = setTimeout(giveUp, limit - PROBE_TIMEOUT_MS);
     }, PROBE_TIMEOUT_MS);
     try {
       const res = await fetch("/api/health", { cache: "no-store", signal: controller.signal });
@@ -124,7 +146,11 @@ export function probeNow(): Promise<boolean> {
       set(ok, ok ? "the health probe was answered" : `the health probe got HTTP ${res.status} from the proxy`);
       return ok;
     } catch (err) {
-      set(false, timedOut ? `the health probe timed out (${PROBE_TIMEOUT_MS} ms)` : `the health probe failed (${(err as Error).message || "network"})`);
+      if (timedOut && heardAt > from) {
+        set(true, "the server is slow to answer, but sending");
+        return true;
+      }
+      set(false, timedOut ? `the health probe timed out (${limit} ms)` : `the health probe failed (${(err as Error).message || "network"})`);
       return false;
     } finally {
       clearTimeout(timer);

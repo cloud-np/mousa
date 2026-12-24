@@ -53,6 +53,21 @@ The other half: when the system resumes by itself what it paused (the call ended
 back in), the state still said "paused". The next frame from the server, saying "paused" as
 well, stopped the music a moment after it had come back.
 
+### Skipping on a slow link: the song jumping back
+
+Ten presses of "next" on a phone's slow link, and the player ended on some other song, went to a
+downloaded one and back, and took a long while to play. A phone's link is one queue, and:
+
+- **Every song skipped past filled it.** Each was streamed as fast as it went, so megabytes of
+  songs nobody would hear sat in the proxy's send queue, in front of the wanted song and of every
+  command. The song after the wanted one was fetched ahead before the wanted one had started.
+- **The cover inside an m4a costs 2 MB.** Chrome takes it for a picture stream it cannot read and
+  reads on for 2 MB before it plays a note: 7 s at 2.5 Mbit/s.
+- **Slow was taken for offline.** The health probe waited in the same queue for more than 4 s, so
+  the app gave the song up for a downloaded one, and ran each "next" that had timed out once more.
+- **Late answers were followed.** The server's answer to a press five songs ago is newer than what
+  the player held, and took it back to that song.
+
 ## The rules
 
 1. **Changing song needs no network.** While a song plays, the two after it are fetched whole
@@ -82,13 +97,24 @@ well, stopped the music a moment after it had come back.
    otherwise are old news until then (`isStale`), and with the server out of reach the pause or
    resume is handed back like any other (`hasUnconfirmedIntent`). A paused song whose stream
    breaks off stays paused, on that song: the network never starts music, either.
-6. **Every decision that can stop the music goes into the playback log.** If you add a new way
+6. **The song last chosen is the one that plays.** Until the server confirms it, frames showing a
+   song already left (`Advance.passed`), or a list started before the last one (`startTrackId`),
+   are old news. The server is told where the presses landed (`tellStep`: `PUT /sync`, one at a
+   time, the last one wins), never "one further": that cannot be sent twice.
+7. **The wanted song has the link to itself.** Songs passed in quick presses are not streamed
+   (`settle`), nothing is fetched ahead until the current one sounds (`songSounds`), and the
+   server sends a song at a pace (`?pace=1`, `server/src/ranges.ts`) with its cover hidden
+   (`server/src/audio-head.ts`). A stream sent faster than it is needed cannot be taken back.
+8. **Slow is not offline.** Anything arriving from the server counts as its answer (`noteHeard`),
+   and a song whose bytes are coming, or that waits on a clogged link, is not given up on.
+9. **Every decision that can stop the music goes into the playback log.** If you add a new way
    to stop, skip, wait or reload, log it with `logPlayback`.
 
 The regression tests: `server/test/prefetch.test.ts` (the songs fetched ahead play at the end
 of a song while the server is wrongly taken for out of reach; a failed fetch is tried again and
 resumed), `server/test/audio-policy.test.ts` (`strandedAction`, `watchdogVerdict`),
-`server/test/interruptions.test.ts` (calls, and the network going with them), and the
+`server/test/interruptions.test.ts` (calls, the network going with them, and skipping on a slow
+link), `server/test/ranges.test.ts` (the pace and the hidden cover), and the
 `interruptions` section of `bun run e2e`, in a real browser: the system pausing and resuming,
 and the network going away at the end of a song.
 

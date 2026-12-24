@@ -76,12 +76,12 @@ import {
   withVolume,
   type PlaybackPoint,
 } from "./audio-policy.ts";
-import { isReachable, onReachabilityChange, probeNow } from "./connectivity.ts";
+import { isReachable, noteHeard, onReachabilityChange, probeNow } from "./connectivity.ts";
 import { isThisDevice, thisDevice } from "./device.ts";
 import { ensureObjectUrl, evictBroken, isCached } from "./offline.ts";
 import { pickAdjacent, playOrderIndexOf, playOrderOf } from "./play-order.ts";
 import { logPlayback } from "./playback-log.ts";
-import { dropPrefetched } from "./prefetch.ts";
+import { dropPrefetched, songSounds } from "./prefetch.ts";
 import { hasSource, isPlayable, readyUrl, sourceName } from "./sources.ts";
 import { getState, setState } from "./store.ts";
 import { isAudioTab, onTabAudio, takeAudio } from "./tab-audio.ts";
@@ -109,6 +109,10 @@ const CLAIM_HOLD_MS = 8000;
 const PAUSE_IN_PLACE_MS = 10_000;
 /** A new source asked to play that has made no sound after this long is stuck too. */
 const START_TIMEOUT_MS = 10_000;
+/** A probe answered no sooner than this: the link is slow, and the song waits in the same queue (onStuck)… */
+const SLOW_ANSWER_MS = 1500;
+/** …for this long at most. */
+const SLOW_LINK_LIMIT_MS = 60_000;
 /** The HEAD request that asks the server why a stream failed. */
 const PROBE_TIMEOUT_MS = 5000;
 /**
@@ -129,6 +133,23 @@ const WAIT_PROBE_MS = 10_000;
 const WAIT_LIMIT_MS = 15 * 60_000;
 /** Retries when telling the server that the system paused or resumed the music fails on the way. */
 const TELL_RETRY_MS = [0, 1000, 3000, 10_000];
+/**
+ * Presses of next / previous closer together than this are someone looking for a song: the ones
+ * on the way are not streamed (each stream costs a slow link megabytes nobody hears, and the
+ * song landed on waits behind them), nor told to the server one by one. A song on the device
+ * plays at once all the same.
+ */
+const RAPID_STEP_MS = 1500;
+/**
+ * …and after this long without another press, that is the song: hardly a wait where streams start
+ * at once, and longer than the pause between two presses where they do not (settleMs).
+ */
+const STEP_SETTLE_MS = { fast: 250, unknown: 600, slow: 1200 };
+/** A stream that sounds within this is on a fast link; one that takes longer than SLOW is on a slow one. */
+const FAST_START_MS = 500;
+const SLOW_START_MS = 900;
+/** Retries when telling the server where a press went fails on the way. */
+const STEP_RETRY_MS = [0, 2000, 5000, 10_000];
 /** Retries when telling the server about a local advance fails on the way. */
 const REPORT_RETRY_MS = [2000, 5000, 10_000];
 /** A local advance the server has not confirmed after this long is looked into. */
@@ -152,10 +173,11 @@ interface Advance {
   toTrackId: number;
   toQueueIndex: number;
   /**
-   * The items earlier moves of the same chain went to (B in A → B → C, B having failed before
-   * the server confirmed it): the server's answer to those is old news (see isStaleFrame).
+   * The items this chain of moves has left (A and B in A → B → C, B having failed, or been
+   * skipped, before the server confirmed it): the server showing those is old news (see
+   * isStaleFrame). `queueIndex` null: any index (a list started here: the server's may differ).
    */
-  passed: Array<{ trackId: number; queueIndex: number }>;
+  passed: Array<{ trackId: number; queueIndex: number | null }>;
   /**
    * A new queue started here (a list, a row): its session is made up on this device, so the
    * server's answer confirms it by the track alone — its queue indices may differ (it leaves
@@ -167,6 +189,10 @@ interface Advance {
    * queue to move on in yet, so the answer, once here, is moved on from (see sync).
    */
   failed?: boolean;
+  /** Stepped on from a list started here that the server has not answered yet (see rebase). */
+  afterStart?: boolean;
+  /** The song that list was started on: what tells the server's answer to it from an older one's. */
+  startTrackId?: number;
 }
 
 /** A PUT /sync this device sent, and when (performance.now()). */
@@ -225,6 +251,20 @@ class AudioEngine {
   private reclaimed: number | null = null;
   /** The account (epoch) keepTelling() is running for, if it is: one request at a time. */
   private tellingFor: number | null = null;
+  /** A stream not asked for yet, because the presses are still coming (RAPID_STEP_MS). */
+  private settleTimer: ReturnType<typeof setTimeout> | null = null;
+  /** When (performance.now()) a song was last chosen here (playNow). */
+  private chosenAt = Number.NEGATIVE_INFINITY;
+  /** The queue the unconfirmed moves (`advance`) began in. */
+  private leftSessionId: string | null = null;
+  /** How long the last stream took to make a sound (or was given without making one). */
+  private startMs: number | null = null;
+  /** The last choice came right after another one. */
+  private rapid = false;
+  /** The account (epoch) keepTellingSteps() is running for, if it is: one request at a time. */
+  private steppingFor: number | null = null;
+  /** When (performance.now()) bytes of the loaded stream last arrived. */
+  private streamedAt = Number.NEGATIVE_INFINITY;
   /** When the loaded source was set (performance.now()), until it first made a sound: the playback log's gap. */
   private loadedAt: number | null = null;
   /** A volume the user is dragging to that the server has not confirmed yet. */
@@ -235,6 +275,8 @@ class AudioEngine {
   private failedTracks = 0;
   /** Stalls on the loaded track: the first reloads it, the second skips it. */
   private stalls = 0;
+  /** Since when (performance.now()) a stream has been waited for because the link, not the stream, is slow. */
+  private slowSince: number | null = null;
   /** Fires when the element should be making sound and is not (see armWatchdog). */
   private watchdog: ReturnType<typeof setTimeout> | null = null;
   private watchdogFrom = 0;
@@ -312,9 +354,12 @@ class AudioEngine {
     this.el.addEventListener("play", () => this.noteResumedBySystem());
     this.el.addEventListener("playing", () => {
       if (this.loadedAt !== null) {
+        if (!this.loadedFromLocal) this.startMs = performance.now() - this.loadedAt;
         logPlayback("playing", { track: this.loadedTrackId, from: this.loadedFromLocal ? "copy" : "stream", afterMs: performance.now() - this.loadedAt });
         this.loadedAt = null;
       }
+      this.slowSince = null;
+      songSounds();
       this.retries = 0;
       this.failedTracks = 0;
       this.primed = true;
@@ -343,6 +388,12 @@ class AudioEngine {
     this.el.addEventListener("waiting", () => this.armWatchdog(STALL_TIMEOUT_MS));
     this.el.addEventListener("stalled", () => this.armWatchdog(STALL_TIMEOUT_MS));
     this.el.addEventListener("timeupdate", () => this.noteProgress());
+    // bytes of a stream: slow, then, not stuck — and proof that the server answers
+    this.el.addEventListener("progress", () => {
+      if (this.loadedFromLocal || !this.el.getAttribute("src")) return;
+      this.streamedAt = performance.now();
+      noteHeard();
+    });
     // a volume still on its way when the server went out of reach becomes part of the device's
     // own state (flushVolume); back online outside local mode, one still pending is sent (in
     // local mode, local-player.ts hands it back once it leaves)
@@ -397,9 +448,50 @@ class AudioEngine {
     return this.intent !== null;
   }
 
+  /** The song here streams, and has yet to make a sound. */
+  get isStarting(): boolean {
+    return this.settleTimer !== null || (this.loadedAt !== null && !this.loadedFromLocal);
+  }
+
   /** A list started here (playNow with `start`) that the server has not answered yet. */
   get hasPendingStart(): boolean {
-    return this.advance?.start === true;
+    return this.advance?.start === true || this.advance?.afterStart === true;
+  }
+
+  /**
+   * The server's answer to a list started here, when this device has stepped on in that list
+   * since: the server's queue, on the song this device is on now. The server is told (tellStep).
+   * Null for any other state. `refused`: the server would not take the step, the queue it was
+   * in being gone, and shows a song this device has left: on in the queue it has now.
+   */
+  rebase(state: PlayerState, { refused = false }: { refused?: boolean } = {}): PlayerState | null {
+    const advance = this.advance;
+    const current = this.state;
+    if (!advance || advance.start || !current?.track || isLocalSession(state.sessionId) || !state.track) return null;
+    // (two lists started one right after the other: the first one's answer is not the second's)
+    if (!refused && (!advance.afterStart || state.track.id !== advance.startTrackId)) return null;
+    if (state.updatedAt <= advance.fromUpdatedAt || !isThisDevice(state.activeDevice) || !this.isStale(state)) return null;
+    // the song left when the list was started, its queue still the server's: no answer yet
+    if (!refused && state.sessionId === this.leftSessionId) return null;
+    const trackId = current.track.id;
+    const item = state.queue.find((q) => q.index === current.queueIndex && q.track.id === trackId) ?? state.queue.find((q) => q.track.id === trackId);
+    if (!item) {
+      this.clearAdvance();
+      return null;
+    }
+    const order = playOrderOf(state) ?? state.queue.map((q) => q.index);
+    const moved = withPosition(
+      withCurrentItem(state, item, Math.max(0, order.indexOf(item.index)), Date.now(), current.isPlaying),
+      this.position(current),
+      current.isPlaying,
+      Date.now(),
+    );
+    this.advance = { ...advance, fromUpdatedAt: state.updatedAt, toTrackId: trackId, toQueueIndex: item.index, afterStart: false, startTrackId: undefined };
+    this.state = moved;
+    this.anchor = { positionMs: moved.positionMs, at: performance.now(), playing: moved.isPlaying, durationMs: moved.durationMs };
+    this.armConfirm(this.advance);
+    this.tellStep();
+    return moved;
   }
 
   /** The volume the user set that the server has not taken yet, if any. */
@@ -427,6 +519,8 @@ class AudioEngine {
       return true;
     }
     const current = this.state;
+    // playback moved to another device after a step here: news, whatever song it is on
+    if (this.advance && !this.advance.start && state.activeDevice && !isThisDevice(state.activeDevice) && (state.updatedAt ?? 0) > this.advance.fromUpdatedAt) return false;
     return isStaleFrame(state, this.advance, current ? { trackId: current.track?.id ?? null, queueIndex: current.queueIndex } : null);
   }
 
@@ -618,6 +712,7 @@ class AudioEngine {
     this.pauseElement();
     // answers still on their way, and reports waiting to be retried, are the old account's
     this.epoch++;
+    this.endSettle();
     for (const timer of this.reportTimers) clearTimeout(timer);
     this.reportTimers.clear();
     this.lastSent = null;
@@ -640,6 +735,7 @@ class AudioEngine {
   /** Another device plays: stop, drop the source and anything this device had going on its own. */
   private goQuiet(): void {
     this.pauseElement();
+    this.endSettle();
     this.disarmWatchdog();
     this.clearAdvance();
     this.endWait();
@@ -739,14 +835,19 @@ class AudioEngine {
     this.primed = true;
     this.disarmWatchdog();
     const held = this.state;
-    // a step on top of one the server has not confirmed yet chains, as the engine's own moves do
-    const earlier = start || this.advance?.start ? null : this.advance;
+    const now = performance.now();
+    this.rapid = now - this.chosenAt < RAPID_STEP_MS;
+    this.chosenAt = now;
+    // on top of a move the server has not confirmed yet it chains, as the engine's own moves do
+    const earlier = this.advance;
+    if (!earlier) this.leftSessionId = held?.sessionId ?? null;
     const advance: Advance = {
       fromUpdatedAt: earlier?.fromUpdatedAt ?? held?.updatedAt ?? next.updatedAt,
       toTrackId: track.id,
       toQueueIndex: next.queueIndex,
-      passed: earlier ? [...earlier.passed, { trackId: earlier.toTrackId, queueIndex: earlier.toQueueIndex }] : [],
-      ...(start ? { start: true } : {}),
+      passed: this.leaving(held),
+      ...(start ? { start: true, startTrackId: track.id } : {}),
+      ...(!start && (earlier?.start || earlier?.afterStart) ? { afterStart: true, startTrackId: earlier.startTrackId } : {}),
     };
     this.advance = advance;
     this.telling = null; // the command tells the server itself
@@ -761,7 +862,8 @@ class AudioEngine {
       // A stored copy whose URL is not open yet is worth the few milliseconds it takes to open
       // (no network at all) — in front. In the background, where iOS may suspend a page the
       // moment its audio stops, the source has to be set in this task: the stream it is.
-      this.load(track.id, { preferStored: typeof document === "undefined" || document.visibilityState === "visible" });
+      const inFront = typeof document === "undefined" || document.visibilityState === "visible";
+      this.load(track.id, { preferStored: inFront, settle: inFront && this.rapid });
     }
     if (next.isPlaying) this.play();
     this.apply?.(next, "local");
@@ -769,6 +871,102 @@ class AudioEngine {
     // on the way): the server is told where this device went (checkConfirm). A start has no
     // server queue to report against — the caller deals with its command failing (dropPending).
     if (!start) this.armConfirm(advance);
+  }
+
+  /** The items a move from `held` leaves behind: what the chain so far has passed, and this one. */
+  private leaving(held: PlayerState | null): Advance["passed"] {
+    const passed = this.advance?.passed ?? [];
+    if (!held?.track) return passed;
+    // (started here: the server's index for it may be another one)
+    const queueIndex: number | null = isLocalSession(held.sessionId) ? null : held.queueIndex;
+    return [...passed, { trackId: held.track.id, queueIndex }];
+  }
+
+  /**
+   * Tell the server where a press of next / previous went: that item (PUT /sync), not "one
+   * further". Ten quick presses are then one or two requests instead of ten that a slow link
+   * answers half a minute later, one song after the other; and one that got lost can be sent
+   * again without going a song too far. One request at a time, always about the latest press.
+   */
+  tellStep(): void {
+    const epoch = this.epoch;
+    if (this.steppingFor === epoch) return;
+    this.steppingFor = epoch;
+    void this.keepTellingSteps(epoch).finally(() => {
+      if (this.steppingFor === epoch) this.steppingFor = null;
+    });
+  }
+
+  private async keepTellingSteps(epoch: number): Promise<void> {
+    let failures = 0;
+    let refusals = 0;
+    for (;;) {
+      if (epoch !== this.epoch) return;
+      const quiet = performance.now() - this.chosenAt;
+      const settle = this.settleMs();
+      if (this.rapid && quiet < settle) {
+        await new Promise((resolve) => setTimeout(resolve, settle - quiet));
+        continue;
+      }
+      const advance = this.advance;
+      const state = this.state;
+      // confirmed or replaced; out of reach (local-player.ts hands it back); or a list started
+      // here whose answer is still to come (rebase)
+      if (!advance || !state?.track || !this.canReport(state)) return;
+      const sent: SentReport = {
+        trackId: state.track.id,
+        queueIndex: state.queueIndex,
+        positionMs: Math.round(this.heardPosition(state)),
+        isPlaying: state.isPlaying,
+        at: performance.now(),
+      };
+      this.lastSent = sent;
+      this.lastReportAt = sent.at;
+      try {
+        const next = await api.playerSync({ sessionId: state.sessionId, trackId: state.track.id, queueIndex: state.queueIndex, positionMs: sent.positionMs, isPlaying: sent.isPlaying });
+        if (epoch !== this.epoch) return;
+        failures = 0;
+        if (this.advance !== advance) {
+          // confirmed by the live stream meanwhile — or pressed on: that is what to tell now
+          if (!this.advance) return;
+          continue;
+        }
+        // (an answer that does not confirm the step: another device plays, and wins)
+        if (next.track?.id !== sent.trackId || next.queueIndex !== sent.queueIndex) this.clearAdvance();
+        this.apply?.(next, "server");
+        return;
+      } catch (err) {
+        if (epoch !== this.epoch) return;
+        if (this.lastSent === sent) this.lastSent = null;
+        if (this.advance !== advance) {
+          if (!this.advance) return;
+          continue;
+        }
+        if (!isNetworkError(err)) {
+          // refused: the queue it was in is gone. Showing a song left here, the server has only
+          // not heard yet; showing any other, someone chose that, and it plays
+          const latest = refusals++ < 2 ? await api.player().catch(() => null) : null;
+          if (epoch !== this.epoch) return;
+          if (this.advance !== advance) {
+            if (!this.advance) return;
+            continue;
+          }
+          const moved = latest && this.rebase(latest, { refused: true });
+          if (moved) {
+            this.apply?.(moved, "local");
+            continue;
+          }
+          if (latest) {
+            this.clearAdvance();
+            this.apply?.(latest, "server");
+          } else this.takeServerState();
+          return;
+        }
+        const delay = STEP_RETRY_MS[failures++];
+        if (delay === undefined || !(await probeNow())) return;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
   }
 
   /**
@@ -824,19 +1022,6 @@ class AudioEngine {
     this.anchor = { positionMs: paused.positionMs, at: performance.now(), playing: false, durationMs: paused.durationMs };
     this.disarmWatchdog();
     this.apply?.(paused, "local");
-  }
-
-  /**
-   * A step's command may not have reached the server (the network failed on the way, the
-   * server answering again): look now rather than in CONFIRM_AFTER_MS — if the server still
-   * holds the item left, it is told where this device went.
-   */
-  recheckPending(): void {
-    const advance = this.advance;
-    if (!advance || advance.start) return;
-    if (this.confirmTimer) clearTimeout(this.confirmTimer);
-    this.confirmTimer = null;
-    void this.checkConfirm(advance);
   }
 
   /** This device's identity (for the UI: "Playing on …"). */
@@ -992,8 +1177,16 @@ class AudioEngine {
    * only the engine's own advance at a track's end has to stay in the event's task, and
    * that one finds its copy prepared. `hopeful` sets the stream as the source although the
    * server is taken for unreachable: the flag is a hint, and the request itself is the proof.
+   * `settle`: a stream is asked for only once no other song is chosen for a moment (settleMs).
    */
-  private load(trackId: number | null, { preferStored = false, hopeful = false }: { preferStored?: boolean; hopeful?: boolean } = {}): void {
+  private load(
+    trackId: number | null,
+    { preferStored = false, hopeful = false, settle = false }: { preferStored?: boolean; hopeful?: boolean; settle?: boolean } = {},
+  ): void {
+    this.endSettle();
+    // left before it made a sound: it would have taken at least this long
+    if (this.loadedAt !== null && !this.loadedFromLocal) this.startMs = Math.max(this.startMs ?? 0, performance.now() - this.loadedAt);
+    this.loadedAt = null;
     this.endWait();
     this.waitingSince = null;
     this.loadedTrackId = trackId;
@@ -1015,6 +1208,18 @@ class AudioEngine {
     this.seekOnMetadata = true;
     const local = readyUrl(trackId);
     const online = isReachable();
+    if (!local && settle && online && !isCached(trackId)) {
+      this.unloadElement();
+      this.settleTimer = setTimeout(() => {
+        this.settleTimer = null;
+        if (this.loadedTrackId !== trackId || this.el.getAttribute("src")) return;
+        const ready = readyUrl(trackId);
+        logPlayback("load", { track: trackId, from: ready ? sourceName(trackId) : "stream" });
+        this.setSource(ready ?? streamUrl(trackId), ready !== null);
+        if (this.state?.isPlaying && this.state.track?.id === trackId) this.play();
+      }, this.settleMs());
+      return;
+    }
     if (local || ((online || hopeful) && !(preferStored && isCached(trackId)))) {
       logPlayback("load", { track: trackId, from: local ? sourceName(trackId) : "stream" });
       this.setSource(local ?? streamUrl(trackId), local !== null);
@@ -1047,9 +1252,22 @@ class AudioEngine {
     });
   }
 
+  private settleMs(): number {
+    if (this.startMs === null) return STEP_SETTLE_MS.unknown;
+    return this.startMs <= FAST_START_MS ? STEP_SETTLE_MS.fast : this.startMs >= SLOW_START_MS ? STEP_SETTLE_MS.slow : STEP_SETTLE_MS.unknown;
+  }
+
+  private endSettle(): void {
+    if (this.settleTimer) clearTimeout(this.settleTimer);
+    this.settleTimer = null;
+  }
+
   private setSource(url: string, local: boolean): void {
+    this.endSettle();
+    this.streamedAt = Number.NEGATIVE_INFINITY;
     this.loadedFromLocal = local;
     this.loadedAt = performance.now();
+    this.slowSince = null;
     // (a new source drops the element's pending events: see ownPauses)
     this.ownPauses = 0;
     this.el.src = url;
@@ -1259,9 +1477,15 @@ class AudioEngine {
     const trackId = this.loadedTrackId;
     if (trackId === null || !this.state?.isPlaying) return;
     const from = this.el.currentTime;
+    const armedAt = performance.now();
     this.watchdogFrom = from;
     this.watchdog = setTimeout(() => {
       this.watchdog = null;
+      // its bytes are coming in, only slowly: loading it again would throw them away
+      if (!this.loadedFromLocal && this.loadedTrackId === trackId && this.streamedAt > armedAt) {
+        this.armWatchdog(STALL_TIMEOUT_MS);
+        return;
+      }
       this.onStuck(trackId, from);
     }, ms);
   }
@@ -1317,7 +1541,9 @@ class AudioEngine {
   /**
    * No sound for a while although there should be. Offline (or with the server gone, which
    * a probe settles for a streamed track) only the next stored track can help: skip to it.
-   * Online the first stall reloads the track where it stopped, the second skips it.
+   * Online the first stall reloads the track where it stopped, the second skips it — but not
+   * when the server's answer to the probe crawled in as well: then the link is what is slow, the
+   * song is in the queue behind something else, and asking for it again only loses its place.
    */
   private onStuck(trackId: number, fromSec: number): void {
     const stillStuck = () =>
@@ -1331,8 +1557,15 @@ class AudioEngine {
       return;
     }
     console.warn(`[mousa] track ${trackId} makes no sound (stalled or never started)`);
+    const askedAt = performance.now();
     const act = (reachable: boolean) => {
       if (!stillStuck()) return;
+      const now = performance.now();
+      if (reachable && !this.loadedFromLocal && now - askedAt >= SLOW_ANSWER_MS && now - (this.slowSince ?? now) < SLOW_LINK_LIMIT_MS) {
+        this.slowSince ??= now;
+        this.armWatchdog(STALL_TIMEOUT_MS);
+        return;
+      }
       this.stalls++;
       const action = stallAction({
         reachable,
@@ -1514,8 +1747,10 @@ class AudioEngine {
       fromUpdatedAt: earlier?.fromUpdatedAt ?? state.updatedAt,
       toTrackId: pick.item.track.id,
       toQueueIndex: pick.item.index,
-      passed: earlier ? [...earlier.passed, { trackId: earlier.toTrackId, queueIndex: earlier.toQueueIndex }] : [],
+      passed: this.leaving(state),
+      ...(earlier?.afterStart ? { afterStart: true, startTrackId: earlier.startTrackId } : {}),
     };
+    if (!earlier) this.leftSessionId = state.sessionId ?? null;
     this.advance = advance;
     // a track that fails while paused is passed over, and the next one waits paused too
     const playing = reason === "ended" || state.isPlaying;
