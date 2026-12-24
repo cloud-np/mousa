@@ -85,6 +85,22 @@ const blobs = new Map<number, Blob>();
 const streamed = new Map<number, number>();
 const held = new Set<number>();
 const releases: (() => void)[] = [];
+/** The body breaks off after this many bytes (once): the connection dropped part-way. */
+const cutAfter = new Map<number, number>();
+/** The body stops coming after this many bytes (once), and the request hangs until it is aborted. */
+const hangAfter = new Map<number, number>();
+/** Answered with a web page (a login page in front of the server). */
+const pages = new Set<number>();
+/** The Range header each request for a track carried (null: none). */
+const ranges = new Map<number, (string | null)[]>();
+/** Reading the database fails this many times (Safari dropping a backgrounded page's connection). */
+let failingReads = 0;
+let serverDown = false;
+const readFails = (): void => {
+  if (failingReads <= 0) return;
+  failingReads--;
+  throw new DOMException("the connection was closed", "InvalidStateError");
+};
 const realFetch = globalThis.fetch;
 
 async function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Promise<Response> {
@@ -99,13 +115,50 @@ async function fakeFetch(input: RequestInfo | URL, init: RequestInit = {}): Prom
         releases.push(resolve);
       });
     }
+    if (pages.has(id)) return new Response("<h1>Sign in to the Wi-Fi</h1>", { headers: { "Content-Type": "text/html" } });
     const size = 1000 + id;
-    return new Response(new Uint8Array(size), {
-      headers: { "Content-Type": "audio/flac", "Content-Length": String(size), ETag: `"${id}-${size}-1"` },
-    });
+    const etag = `"${id}-${size}-1"`;
+    const headers = new Headers(init.headers);
+    const range = headers.get("Range");
+    ranges.set(id, [...(ranges.get(id) ?? []), range]);
+    const from = range && headers.get("If-Range") === etag ? Number(/^bytes=(\d+)-$/.exec(range)?.[1] ?? 0) : 0;
+    const bytes = Uint8Array.from({ length: size }, (_, i) => i % 251).slice(from);
+    const answer = {
+      status: from > 0 ? 206 : 200,
+      headers: {
+        "Content-Type": "audio/flac",
+        "Content-Length": String(bytes.byteLength),
+        ETag: etag,
+        ...(from > 0 ? { "Content-Range": `bytes ${from}-${size - 1}/${size}` } : {}),
+      },
+    };
+    const cut = cutAfter.get(id);
+    const hang = hangAfter.get(id);
+    if (cut === undefined && hang === undefined) return new Response(bytes, answer);
+    cutAfter.delete(id);
+    hangAfter.delete(id);
+    let sent = false;
+    return new Response(
+      new ReadableStream<Uint8Array>({
+        async pull(controller) {
+          if (!sent) {
+            sent = true;
+            controller.enqueue(bytes.slice(0, cut ?? hang));
+            return;
+          }
+          if (hang !== undefined) await new Promise<void>((resolve) => init.signal?.addEventListener("abort", () => resolve()));
+          controller.error(new TypeError("the connection dropped"));
+        },
+      }),
+      answer,
+    );
   }
   const one = /^\/api\/tracks\/(\d+)$/.exec(url.pathname);
   if (one) return Response.json(track(Number(one[1]), { title: `Server's ${one[1]}` }));
+  if (url.pathname === "/api/health") {
+    if (serverDown) throw new TypeError("Load failed");
+    return Response.json({ ok: true });
+  }
   if (url.pathname === "/api/sync/manifest") return Response.json({ playlists: [], tracks: [] });
   return new Response("not found", { status: 404 });
 }
@@ -122,8 +175,14 @@ storage.set("mousa.offline.removed", "[5]");
 const { localDb } = await import("../../web/src/local-db.ts");
 Object.assign(localDb, {
   available: async () => true,
-  audioMeta: async () => [...metas.values()],
-  audioBlob: async (id: number) => blobs.get(id) ?? null,
+  audioMeta: async () => {
+    readFails();
+    return [...metas.values()];
+  },
+  audioBlob: async (id: number) => {
+    readFails();
+    return blobs.get(id) ?? null;
+  },
   putAudio: async (meta: AudioMeta, blob: Blob) => {
     metas.set(meta.id, meta);
     blobs.set(meta.id, blob);
@@ -142,11 +201,12 @@ Object.assign(localDb, {
   putSnapshot: async () => undefined,
 });
 const offline = await import("../../web/src/offline.ts");
+const connectivity = await import("../../web/src/connectivity.ts");
 const { enqueue, isCached, isLegacyCache, isQueued, listDownloadState, bodyComplete } = offline;
 
 /** Wait for a condition offline.ts reaches on its own (a download landing, the queue emptying). */
-async function until(condition: () => boolean, what: string): Promise<void> {
-  for (let i = 0; i < 400; i++) {
+async function until(condition: () => boolean, what: string, ms = 2000): Promise<void> {
+  for (let i = 0; i < ms / 5; i++) {
     if (condition()) return;
     await Bun.sleep(5);
   }
@@ -312,6 +372,68 @@ describe("the download manager", () => {
     expect(streamed.get(1)).toBe(2);
   });
 
+  test("a download that breaks off goes on from where it stopped, and the copy is whole", async () => {
+    cutAfter.set(40, 900);
+    offline.downloadTracks(tracks(40));
+    await until(() => (ranges.get(40)?.length ?? 0) === 1 && !offline.offlineStats().downloading, "the connection to drop");
+    // (the reconnect clears the wait before the next attempt)
+    offline.requestSync("reconnect");
+    await drained();
+    expect(ranges.get(40)).toEqual([null, "bytes=900-"]);
+    expect(new Uint8Array(await (blobs.get(40) as Blob).arrayBuffer())).toEqual(Uint8Array.from({ length: 1040 }, (_, i) => i % 251));
+  });
+
+  test("the server going out of reach mid-download keeps what had arrived", async () => {
+    hangAfter.set(41, 700);
+    offline.downloadTracks(tracks(41));
+    await until(() => offline.offlineStats().downloading?.receivedBytes === 700, "part of it to arrive");
+    serverDown = true;
+    await connectivity.probeNow();
+    await until(() => !offline.offlineStats().downloading, "the download to stop");
+    expect(isQueued(41)).toBe(true);
+    serverDown = false;
+    await connectivity.probeNow();
+    await drained();
+    expect(ranges.get(41)).toEqual([null, "bytes=700-"]);
+    expect(blobs.get(41)?.size).toBe(1041);
+  });
+
+  test("behind a locked screen, a download that breaks off is tried again without the app being opened", async () => {
+    const page = globalThis as { document?: unknown };
+    const before = page.document;
+    page.document = { visibilityState: "hidden", addEventListener: () => undefined };
+    try {
+      cutAfter.set(42, 300);
+      offline.downloadTracks(tracks(42));
+      await until(() => ranges.get(42)?.length === 2, "the second attempt", 9000);
+      await drained();
+      expect(ranges.get(42)).toEqual([null, "bytes=300-"]);
+      expect(isCached(42)).toBe(true);
+    } finally {
+      page.document = before;
+    }
+  }, 12_000);
+
+  test("a read of the device's storage that fails deletes nothing", async () => {
+    await offline.removeDownloads([]);
+    failingReads = 1;
+    expect(await offline.ensureObjectUrl(40)).toBeNull();
+    expect(isCached(40)).toBe(true);
+    expect(blobs.has(40)).toBe(true);
+    expect(await offline.ensureObjectUrl(40)).toStartWith("blob:");
+  });
+
+  test("a copy that does not play while the server is out of reach is kept", async () => {
+    serverDown = true;
+    await connectivity.probeNow();
+    await offline.evictBroken(40);
+    expect(isCached(40)).toBe(true);
+    expect(blobs.has(40)).toBe(true);
+    expect(offline.objectUrlFor(40)).toBeNull();
+    serverDown = false;
+    await connectivity.probeNow();
+  });
+
   test("Remove all downloads empties the device and stops the queue", async () => {
     held.add(30);
     offline.downloadTracks(tracks(30, 31));
@@ -323,5 +445,15 @@ describe("the download manager", () => {
     expect(metas.size).toBe(0);
     expect(savedQueue()).toEqual([]);
     expect(streamed.get(31)).toBeUndefined();
+  });
+
+  // last: it holds the downloads for a while
+  test("a web page answered in place of the song is not kept as one", async () => {
+    pages.add(50);
+    offline.downloadTracks(tracks(50));
+    await until(() => streamed.get(50) === 1 && !offline.offlineStats().downloading, "the page to come");
+    expect(isCached(50)).toBe(false);
+    expect(blobs.has(50)).toBe(false);
+    expect(isQueued(50)).toBe(true);
   });
 });

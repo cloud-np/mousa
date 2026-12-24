@@ -44,14 +44,23 @@ export function renderNetBar(reachable: boolean, waiting = false): void {
   measureNetBar();
 }
 
-/** The strip's height (it wraps on phones): the page and the queue drawer sit below it. */
+/**
+ * The heights of the strip and of the server's own warning below it (both wrap on phones, and
+ * are 0 while hidden): the page is that much shorter, so its end is not under the player bar.
+ */
 function measureNetBar(): void {
-  const bar = document.getElementById("netbar");
-  if (bar) document.documentElement.style.setProperty("--net-h", `${bar.offsetHeight}px`);
+  const root = document.documentElement.style;
+  root.setProperty("--net-h", `${document.getElementById("netbar")?.offsetHeight ?? 0}px`);
+  root.setProperty("--banner-h", `${document.getElementById("banner")?.offsetHeight ?? 0}px`);
 }
 
-const netbar = document.getElementById("netbar");
-if (netbar && typeof ResizeObserver === "function") new ResizeObserver(measureNetBar).observe(netbar);
+if (typeof ResizeObserver === "function") {
+  const sizes = new ResizeObserver(measureNetBar);
+  for (const id of ["netbar", "banner"]) {
+    const bar = document.getElementById(id);
+    if (bar) sizes.observe(bar);
+  }
+}
 window.addEventListener("resize", measureNetBar);
 
 // ---------------------------------------------------------------- downloaded marks

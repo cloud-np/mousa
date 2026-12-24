@@ -139,9 +139,17 @@ export function startConnectivity(): void {
   if (started) return;
   started = true;
   window.addEventListener("offline", () => set(false, "the browser said offline"));
-  window.addEventListener("online", () => void probeNow());
+  // The browser is online a moment before the tailnet is: if this probe comes too early, the next
+  // one must not be the minute away that a long time offline has backed off to.
+  const lookAgain = () => {
+    probeDelay = PROBE_MIN_MS;
+    if (probeTimer) clearTimeout(probeTimer);
+    probeTimer = null;
+    void probeNow().then(scheduleProbe);
+  };
+  window.addEventListener("online", lookAgain);
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && !reachable) void probeNow();
+    if (document.visibilityState === "visible" && !reachable) lookAgain();
   });
   if (!reachable) scheduleProbe();
 }

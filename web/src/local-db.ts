@@ -10,7 +10,8 @@
  * Audio is keyed by library track id and shared by every account on the device (a track is
  * the same file whoever plays it), so each song is stored once. Nothing here imports app
  * modules (a type only), and every call degrades to "nothing stored" when IndexedDB is
- * unavailable (private mode, blocked storage).
+ * unavailable (private mode, blocked storage) — except the two that read the downloads, which
+ * reject: "could not look" taken for "nothing there" made the app delete good downloads.
  */
 import type { Track } from "./api.ts";
 
@@ -127,7 +128,9 @@ function open(): Promise<IDBDatabase | null> {
 function done(tx: IDBTransaction): Promise<void> {
   return new Promise((resolve, reject) => {
     tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB transaction failed"));
+    // (tx.error is only set once the transaction aborts; the request that failed knows why — the
+    // storage being full has to be told from everything else)
+    tx.onerror = (event) => reject((event.target as IDBRequest | null)?.error ?? tx.error ?? new Error("IndexedDB transaction failed"));
     tx.onabort = () => reject(tx.error ?? new Error("IndexedDB transaction aborted"));
   });
 }
@@ -139,33 +142,43 @@ function result<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+/**
+ * One read of the downloads, tried again on a fresh connection when it fails: Safari can drop the
+ * connection of a page that was in the background without saying so. Rejects when the database
+ * cannot be read — never an empty answer for that.
+ */
+async function read<T>(store: string, request: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    const db = await open();
+    if (!db) throw new Error("IndexedDB unavailable");
+    try {
+      return await result(request(db.transaction(store, "readonly").objectStore(store)));
+    } catch (err) {
+      if (attempt > 0) throw err;
+      if (connection === db) connection = null;
+      db.close();
+    }
+  }
+}
+
 export const localDb = {
   /** Whether IndexedDB works here at all. */
   async available(): Promise<boolean> {
     return (await open()) !== null;
   },
 
-  /** Every stored track's metadata (no blobs). */
-  async audioMeta(): Promise<AudioMeta[]> {
-    const db = await open();
-    if (!db) return [];
-    try {
-      return await result(db.transaction(META, "readonly").objectStore(META).getAll() as IDBRequest<AudioMeta[]>);
-    } catch {
-      return [];
-    }
+  /** Every stored track's metadata (no blobs). Rejects when it cannot be read. */
+  audioMeta(): Promise<AudioMeta[]> {
+    return read(META, (store) => store.getAll() as IDBRequest<AudioMeta[]>);
   },
 
-  /** One stored file, or null. The Blob is backed by the browser's storage, not memory. */
+  /**
+   * One stored file; null only when there is none (rejects when it cannot be read). The Blob is
+   * backed by the browser's storage, not memory.
+   */
   async audioBlob(id: number): Promise<Blob | null> {
-    const db = await open();
-    if (!db) return null;
-    try {
-      const row = await result(db.transaction(BLOBS, "readonly").objectStore(BLOBS).get(id) as IDBRequest<{ id: number; blob: Blob } | undefined>);
-      return row?.blob ?? null;
-    } catch {
-      return null;
-    }
+    const row = await read(BLOBS, (store) => store.get(id) as IDBRequest<{ id: number; blob: Blob } | undefined>);
+    return row?.blob ?? null;
   },
 
   /**

@@ -128,9 +128,9 @@ select:focus {
 .shell {
   display: grid;
   grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
-  height: calc(100vh - var(--pb-h));
+  height: calc(100vh - var(--pb-h) - var(--banner-h, 0px));
   /* dvh: on iOS 100vh is taller than what is visible while Safari's bars show */
-  height: calc(100dvh - var(--pb-h));
+  height: calc(100dvh - var(--pb-h) - var(--banner-h, 0px));
   /* installed on iOS the page runs under the status bar (black-translucent) */
   padding-top: var(--safe-top);
   padding-left: var(--safe-left);
@@ -1423,6 +1423,33 @@ body.queue-dragging * {
   border-color: var(--accent-edge);
   color: var(--accent);
 }
+.toast:has(.toast-action) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 18px;
+  /* the toasts let clicks through to what is under them; the button takes its own */
+  pointer-events: auto;
+}
+.toast > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.toast-action {
+  flex: none;
+  min-height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font: inherit;
+  cursor: pointer;
+}
+.toast-action:hover {
+  background: var(--accent-edge);
+}
 @keyframes toast-in {
   from {
     opacity: 0;
@@ -2564,8 +2591,8 @@ body[data-auth="gate"] .gate {
 }
 .netbar:not(.hidden) ~ .shell {
   padding-top: 0;
-  height: calc(100vh - var(--pb-h) - var(--net-h, 34px));
-  height: calc(100dvh - var(--pb-h) - var(--net-h, 34px));
+  height: calc(100vh - var(--pb-h) - var(--net-h, 34px) - var(--banner-h, 0px));
+  height: calc(100dvh - var(--pb-h) - var(--net-h, 34px) - var(--banner-h, 0px));
 }
 .netbar:not(.hidden) + .banner {
   padding-top: 10px;
@@ -3040,8 +3067,8 @@ body[data-auth="gate"] .netbar {
   /* ---- shell: a top bar, the view, then the mini player and tabs over the bottom */
   .shell,
   .netbar:not(.hidden) ~ .shell {
-    height: calc(100vh - var(--m-bottom) - var(--net-h, 0px));
-    height: calc(100dvh - var(--m-bottom) - var(--net-h, 0px));
+    height: calc(100vh - var(--m-bottom) - var(--net-h, 0px) - var(--banner-h, 0px));
+    height: calc(100dvh - var(--m-bottom) - var(--net-h, 0px) - var(--banner-h, 0px));
   }
   .netbar.hidden ~ .shell {
     --net-h: 0px;

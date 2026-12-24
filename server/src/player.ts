@@ -51,7 +51,7 @@ interface PlayerRow {
  */
 type ClockRow = Pick<
   PlayerRow,
-  "user_id" | "track_id" | "is_playing" | "position_ms" | "anchor_at" | "queue_index" | "updated_at"
+  "user_id" | "track_id" | "is_playing" | "position_ms" | "anchor_at" | "queue_index" | "updated_at" | "active_device_id"
 >;
 
 const TICK_MS = 1000;
@@ -398,6 +398,59 @@ function fanOutDevices(userId: string): void {
 /** Test hook: forget every device. */
 export function resetPresence(): void {
   presence.clear();
+  away.clear();
+  pausedAway.clear();
+}
+
+/** Accounts "playing" on a device that has no event stream open: which, and since when. */
+const away = new Map<string, { deviceId: string; since: number }>();
+/** Accounts whose music pauseIfAway stopped, with the `updated_at` it left: any change since ends it. */
+const pausedAway = new Map<string, number>();
+
+/** The device that plays was heard from, event stream or not (iOS may freeze one in the background). */
+function signOfLife(userId: string, deviceId: string): void {
+  away.delete(userId);
+  const entry = presence.get(userId)?.get(deviceId);
+  if (entry && entry.streams === 0) entry.leftAt = Date.now();
+}
+
+function isPausedAway(snapshot: Pick<PlayerRow, "user_id" | "updated_at" | "is_playing">): boolean {
+  return snapshot.is_playing === 0 && pausedAway.get(snapshot.user_id) === snapshot.updated_at;
+}
+
+/**
+ * The device that plays is gone (its app closed, its battery empty, out of reach): once it has
+ * been for DEVICE_GRACE_MS, pause where it left. The clock used to run on, through the whole
+ * queue and into autoplay, counting plays nobody heard. A song that ended within the grace
+ * leaves the next one at its beginning.
+ *
+ * It may be playing all the same — a phone in a tunnel, on songs it holds. The state says why
+ * it is paused (`pausedAway`), so such a device goes on and says so (PUT /sync) instead of
+ * falling silent. A caller that never named a device is no one to miss: its clock runs on.
+ */
+function pauseIfAway(snapshot: ClockRow, duration: number, now: number): boolean {
+  const userId = snapshot.user_id;
+  const holder = snapshot.active_device_id;
+  if (!holder || isConnected(userId, holder)) {
+    away.delete(userId);
+    return false;
+  }
+  let gone = away.get(userId);
+  if (gone?.deviceId !== holder) {
+    gone = { deviceId: holder, since: Math.min(now, presence.get(userId)?.get(holder)?.leftAt || now) };
+    away.set(userId, gone);
+  }
+  if (now - gone.since < DEVICE_GRACE_MS) return false;
+  away.delete(userId);
+  // a song that started since (or a seek) has its anchor after `since`: it stays where it began
+  const positionMs = positionAt(snapshot, duration, gone.since);
+  log("player", `the device playing for ${userId} is gone, pausing`);
+  tx(() => {
+    const after = write(userId, { is_playing: 0, position_ms: positionMs, anchor_at: now });
+    pausedAway.set(userId, after.updated_at);
+  });
+  fanOut(userId, { kind: "state", state: getState(userId) });
+  return true;
 }
 
 /**
@@ -421,6 +474,7 @@ function claimFor(userId: string, caller: DeviceInfo | null, before: PlayerRow):
         : isConnected(userId, holder) && now - before.anchor_at < IDLE_TAKEOVER_MS;
     if (inUse) return;
   }
+  signOfLife(userId, caller.id);
   write(userId, { active_device_id: caller.id, active_device_name: caller.name });
 }
 
@@ -542,6 +596,7 @@ export function getState(userId: string): PlayerState {
     playOrderIndex: current ? order.indexOf(snapshot.queue_index) : -1,
     queued,
     updatedAt: snapshot.updated_at,
+    pausedAway: isPausedAway(snapshot),
     sessionId: snapshot.session_id,
     activeDevice: snapshot.active_device_id
       ? { id: snapshot.active_device_id, name: snapshot.active_device_name || "Another device" }
@@ -919,7 +974,13 @@ export function finished(userId: string, trackId: number, queueIndex: number, ca
   return commit(userId, () => {
     const snapshot = row(userId);
     if (!fromActiveDevice(userId, snapshot, caller)) return;
-    if (snapshot.track_id !== trackId || snapshot.queue_index !== queueIndex || !snapshot.is_playing) return;
+    if (snapshot.track_id !== trackId || snapshot.queue_index !== queueIndex) return;
+    if (caller && caller.id === snapshot.active_device_id) {
+      signOfLife(userId, caller.id);
+      // paused because it was taken for gone: it played the song to its end all the same
+      if (isPausedAway(snapshot)) return finishCurrent(userId);
+    }
+    if (!snapshot.is_playing) return;
     // Same item but its clock is in the first half: repeat one (or repeat all on a one-item
     // queue) already restarted it, and this report is about the playthrough before. A
     // client's audio lags the server clock, never leads it by half a track.
@@ -961,6 +1022,7 @@ export function sync(userId: string, report: SyncReport, caller: DeviceInfo | nu
     if (report.ifUpdatedAt !== undefined && snapshot.updated_at !== report.ifUpdatedAt) return;
     // a device handing back what it played offline while another one played claims first (transfer)
     if (!fromActiveDevice(userId, snapshot, caller)) return;
+    if (caller && caller.id === snapshot.active_device_id) signOfLife(userId, caller.id);
     if (snapshot.session_id !== report.sessionId) {
       fail(409, "session_changed", "the queue was replaced since this device loaded it");
     }
@@ -1404,6 +1466,7 @@ function clockFrame(snapshot: ClockRow, duration: number, at: number): ClockFram
 function tickAccount(snapshot: ClockRow, now: number): void {
   const duration = durationOf(snapshot);
   if (duration <= 0) return;
+  if (pauseIfAway(snapshot, duration, now)) return;
   // The raw clock, past the end: a device playing the track reports its real end (PUT
   // /finished) well before this, so this only ends tracks nobody is listening to.
   if (clockAt(snapshot, now) >= duration + END_GRACE_MS) {
@@ -1423,7 +1486,7 @@ export function tick(now = Date.now()): void {
   try {
     playing = db
       .query(
-        `SELECT user_id, track_id, is_playing, position_ms, anchor_at, queue_index, updated_at
+        `SELECT user_id, track_id, is_playing, position_ms, anchor_at, queue_index, updated_at, active_device_id
            FROM player_states WHERE is_playing = 1 AND track_id IS NOT NULL`,
       )
       .all() as ClockRow[];
@@ -1431,6 +1494,9 @@ export function tick(now = Date.now()): void {
     log("player", "ticker could not read player states:", (err as Error).message);
     return;
   }
+  // paused since: whoever plays next starts afresh
+  const still = new Set(playing.map((snapshot) => snapshot.user_id));
+  for (const userId of away.keys()) if (!still.has(userId)) away.delete(userId);
   for (const snapshot of playing) {
     // One account's broken state must not take down the process, and everyone's playback
     // with it; a throw here used to crash the server and crash-loop it on every restart.

@@ -23,6 +23,48 @@ import { toDownloadJob, type DownloadJob, type DownloadJobRow, type DownloadStat
 
 const POLL_INTERVAL_MS = 700;
 
+/**
+ * The server's own connection failing (no DNS, no route, YouTube refusing for a while) fails
+ * every job alike, in a second each: an outage of a minute used to run through a whole playlist
+ * and leave it full of failed songs. Such a job goes back to the queue, and the queue waits.
+ */
+let outageHoldMinMs = 15_000;
+const OUTAGE_HOLD_MAX_MS = 10 * 60_000;
+/** A job that failed this often that way, while the server was not plainly offline, is given up on. */
+const MAX_OUTAGE_ATTEMPTS = 6;
+/** No connection at all: whatever the video, nothing could have been fetched. */
+const OFFLINE_ERROR = /name resolution|name or service not known|nodename nor servname|getaddrinfo|network is unreachable|no route to host/i;
+/** The connection, or YouTube's patience, gave out — which a single video may also cause. */
+const TRANSIENT_ERROR = /\b429\b|too many requests|timed? ?out|connection (refused|reset|aborted)|remote end closed|incompleteread|HTTP Error 50[0234]/i;
+
+let holdUntil = 0;
+let holdMs = outageHoldMinMs;
+const outageAttempts = new Map<number, number>();
+
+/** Tests: a hold short enough to sit out. */
+export function setOutageHold(ms: number): void {
+  outageHoldMinMs = holdMs = ms;
+  holdUntil = 0;
+}
+
+/** Whether this failure is the connection's and the job should wait its turn again. Holds the queue if so. */
+function waitsForConnection(id: number, message: string): boolean {
+  const offline = OFFLINE_ERROR.test(message);
+  if (!offline && !TRANSIENT_ERROR.test(message)) return false;
+  if (!offline) {
+    const attempts = (outageAttempts.get(id) ?? 0) + 1;
+    outageAttempts.set(id, attempts);
+    if (attempts >= MAX_OUTAGE_ATTEMPTS) return false;
+  }
+  // jobs running side by side fail together: one hold for all of them
+  if (Date.now() >= holdUntil) {
+    holdUntil = Date.now() + holdMs;
+    log("downloads", `no luck reaching YouTube (${message.slice(0, 200)}): trying again in ${Math.round(holdMs / 1000)} s`);
+    holdMs = Math.min(holdMs * 2, OUTAGE_HOLD_MAX_MS);
+  }
+  return true;
+}
+
 /** Running jobs; the handle is null for the instant between claiming a job and spawning. */
 const running = new Map<number, DownloadHandle | null>();
 let started = false;
@@ -256,7 +298,8 @@ export function activeCount(userId?: string): number {
 
 /**
  * Cancel a queued or running job, or dismiss a finished one. With `userId`, only a job that
- * account asked for; a finished job someone else started only leaves this account's list.
+ * account asked for; a finished job someone else started only leaves this account's list, and one
+ * still going that others asked for too goes on for them.
  */
 export function cancelJob(id: number, userId?: string): boolean {
   const row = db.query("SELECT * FROM downloads WHERE id = ?").get(id) as DownloadJobRow | null;
@@ -266,6 +309,22 @@ export function cancelJob(id: number, userId?: string): boolean {
     if (row.user_id !== userId && row.status !== "running" && row.status !== "queued") {
       db.query("DELETE FROM download_requesters WHERE job_id = ? AND user_id = ?").run(id, userId);
       return true;
+    }
+    if (row.status === "running" || row.status === "queued") {
+      const other = db.query("SELECT user_id FROM download_requesters WHERE job_id = ? AND user_id <> ? LIMIT 1").get(id, userId) as
+        | { user_id: string }
+        | null;
+      if (other) {
+        tx(() => {
+          db.query("DELETE FROM download_requesters WHERE job_id = ? AND user_id = ?").run(id, userId);
+          db.query("DELETE FROM download_targets WHERE job_id = ? AND user_id = ?").run(id, userId);
+          // (the playlist on the row is the one of whoever started it)
+          if (row.user_id === userId) {
+            db.query("UPDATE downloads SET user_id = ?, playlist_id = NULL, position = NULL WHERE id = ?").run(other.user_id, id);
+          }
+        });
+        return true;
+      }
     }
   }
   if (row.status === "running") {
@@ -408,7 +467,9 @@ async function runJob(row: DownloadJobRow): Promise<void> {
       source: "youtube",
     });
     const askedBy = db.query("SELECT user_id FROM download_requesters WHERE job_id = ?").all(id) as { user_id: string }[];
-    for (const userId of [row.user_id, ...askedBy.map((r) => r.user_id)]) addToLibrary(userId, [track.id]);
+    // read again: whoever started it may have cancelled their part meanwhile
+    const startedBy = (db.query("SELECT user_id FROM downloads WHERE id = ?").get(id) as { user_id: string | null } | null)?.user_id ?? null;
+    for (const userId of [startedBy, ...askedBy.map((r) => r.user_id)]) addToLibrary(userId, [track.id]);
     for (const target of jobTargets(id)) {
       try {
         addTracksToPlaylist(target.userId, target.playlistId, [track.id], target.position);
@@ -420,6 +481,8 @@ async function runJob(row: DownloadJobRow): Promise<void> {
     db.query(
       "UPDATE downloads SET status = 'done', progress = 1, title = ?, artist = ?, speed = NULL, eta = NULL, error = NULL, track_id = ?, finished_at = ? WHERE id = ?",
     ).run(latestTitle, latestArtist, track.id, Date.now(), id);
+    holdMs = outageHoldMinMs;
+    outageAttempts.delete(id);
     log("downloads", `done: ${latestArtist} - ${latestTitle}`);
   } catch (err) {
     let message: string;
@@ -431,6 +494,16 @@ async function runJob(row: DownloadJobRow): Promise<void> {
       message = (err as Error)?.message || String(err) || "download failed";
     }
     const canceled = message === "canceled";
+    if (!canceled && waitsForConnection(id, message)) {
+      try {
+        // (cancelled in the same moment: that stands)
+        db.query("UPDATE downloads SET status = 'queued', progress = 0, speed = NULL, eta = NULL, started_at = NULL WHERE id = ? AND status = 'running'").run(id);
+        return;
+      } catch (dbErr) {
+        log("downloads", `could not requeue job ${id}: ${(dbErr as Error).message}`);
+      }
+    }
+    outageAttempts.delete(id);
     try {
       db.query("UPDATE downloads SET status = ?, error = ?, speed = NULL, eta = NULL, finished_at = ? WHERE id = ?").run(
         canceled ? "canceled" : "error",
@@ -451,7 +524,7 @@ async function runJob(row: DownloadJobRow): Promise<void> {
 function fillWorkers(): void {
   const tried = new Set<number>();
   // re-checked per job: a spawn failure below flips it, and the rest should wait
-  while (running.size < MAX_PARALLEL_DOWNLOADS && ytdlp?.available !== false) {
+  while (running.size < MAX_PARALLEL_DOWNLOADS && ytdlp?.available !== false && Date.now() >= holdUntil) {
     const row = nextQueued();
     // a row we already started but could not move out of 'queued' (database trouble):
     // stop here rather than spin on it
@@ -478,7 +551,7 @@ export function startDownloader(): void {
       try {
         // queued jobs wait while yt-dlp is missing, and start once it is installed
         const status = await ytdlpAvailability();
-        if (status.available) fillWorkers();
+        if (status.available && Date.now() >= holdUntil) fillWorkers();
       } catch (err) {
         log("downloads", `queue pump error: ${(err as Error)?.stack ?? err}`);
       }

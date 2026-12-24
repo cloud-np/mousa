@@ -254,6 +254,36 @@ export async function fetchWithTimeout(input: string, init: RequestInit = {}, ti
 }
 
 /**
+ * The body as text, given up on once nothing of it has arrived for `timeoutMs`. The headers
+ * coming in says nothing about the rest: a phone losing its network in between left the request
+ * hanging for as long as the browser cared to wait, and with it everything that waits its turn
+ * (the player catching up, the hand-back after being offline, the polls).
+ */
+export async function readText(res: Response, timeoutMs: number): Promise<string> {
+  const reader = res.body?.getReader();
+  if (!reader) return res.text();
+  const decoder = new TextDecoder();
+  let text = "";
+  try {
+    for (;;) {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const silence = new Promise<never>((_, reject) => {
+        if (timeoutMs > 0) timer = setTimeout(() => reject(new Error("the answer stopped coming in")), timeoutMs);
+      });
+      const { done, value } = await Promise.race([reader.read(), silence]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+      if (done) return text + decoder.decode();
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch (err) {
+    void reader.cancel().catch(() => undefined);
+    reportNetworkFailure();
+    throw new NetworkError(`the server's answer was cut off (${(err as Error).message})`);
+  }
+}
+
+/**
  * A 502–504 from the reverse proxy (the container is down or restarting), as opposed to one
  * of mousa's own error answers that happen to use those codes — 502 `spotify_error`, 503
  * `ytdlp_unavailable`. Ours are always JSON; nginx's error pages are HTML.
@@ -309,7 +339,7 @@ async function requestFull<T>(path: string, init: RequestInit = {}, timeoutMs = 
 
   const res = await fetchWithTimeout(path, { ...init, headers }, timeoutMs);
   if (res.status === 204) return { status: 204, body: undefined as T };
-  const text = await res.text();
+  const text = await readText(res, timeoutMs);
   let payload: unknown = null;
   if (text.trim()) {
     try {

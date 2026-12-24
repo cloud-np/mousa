@@ -30,6 +30,8 @@ const musicDir = join(root, "music");
 const fakeYtdlp = join(root, "bin", "yt-dlp");
 /** While this file exists the fake yt-dlp waits, so a test can act on a running job. */
 const holdFile = join(root, "hold");
+/** While this file exists the fake yt-dlp has no internet. */
+const outageFile = join(root, "outage");
 
 mkdirSync(join(root, "bin"), { recursive: true });
 writeFileSync(
@@ -43,6 +45,7 @@ done
 ID="\${URL##*v=}"
 echo "PROG|10|100|NA|1.0MiB/s|00:01"
 for _ in $(seq 1 600); do [ -e "${holdFile}" ] || break; sleep 0.05; done
+if [ -e "${outageFile}" ]; then echo "$ID" >> "${outageFile}.tried"; echo "ERROR: [youtube] $ID: Unable to download API page: [Errno -3] Temporary failure in name resolution" >&2; exit 1; fi
 case "$ID" in fail*) echo "ERROR: [youtube] $ID: fake failure" >&2; exit 1;; esac
 printf 'not really audio' > "$PATHS/$ID.m4a"
 printf '{"id":"%s","title":"Fake %s","track":"Fake %s","artist":"Fake Artist","channel":"Fake Artist - Topic","duration":1}' "$ID" "$ID" "$ID" > "$PATHS/$ID.info.json"
@@ -342,6 +345,17 @@ async function suite(): Promise<void> {
       const failed = await waitFor("job to fail", () => (job(bad!.id).status === "error" ? job(bad!.id) : null));
       expect(failed.error).toContain("fake failure");
     });
+
+    test("the server losing its internet fails nothing: the songs wait, and download once it is back", async () => {
+      downloads.setOutageHold(100);
+      writeFileSync(outageFile, "");
+      const jobs = downloads.enqueueDownloads([1, 2, 3, 4].map(() => ({ videoId: vid("n") })));
+      await waitFor("a job to have been tried", () => (existsSync(`${outageFile}.tried`) ? true : null));
+      await Bun.sleep(1000);
+      for (const j of jobs) expect(["queued", "running"]).toContain(job(j.id).status);
+      rmSync(outageFile);
+      for (const j of jobs) await waitFor("the job to finish", () => (job(j.id).status === "done" ? true : null));
+    }, 15_000);
   });
 
   describe("linking a guest to an account", () => {
@@ -540,6 +554,31 @@ async function suite(): Promise<void> {
       await call("POST", "/api/downloads/clear", { ...as(1), body: { status: "done" } });
       expect(await jobsOf(1)).not.toContain(first!.id);
       expect(await jobsOf(0)).toContain(first!.id);
+    });
+
+    test("cancelling a song someone else asked for too only takes it off the caller's list", async () => {
+      const [owner, friend] = accounts as unknown as [{ id: string }, { id: string }];
+      const mine = playlists.createPlaylist(owner.id, { name: "cancelled" });
+      const theirs = playlists.createPlaylist(friend.id, { name: "kept" });
+      hold();
+      const videoId = vid("k");
+      const [queued] = downloads.enqueueDownloads([{ videoId, userId: owner.id, playlistId: mine.id }]);
+      downloads.enqueueDownloads([{ videoId, userId: friend.id, playlistId: theirs.id }]);
+      expect(downloads.cancelJob(queued!.id, owner.id)).toBe(true);
+      expect(["queued", "running"]).toContain(job(queued!.id).status);
+      expect(downloads.listJobs(owner.id).some((j) => j.id === queued!.id)).toBe(false);
+      release();
+      const trackId = (await waitFor("the friend's download", () => (job(queued!.id).status === "done" ? job(queued!.id) : null))).track_id as number;
+      expect(await trackIds(1)).toContain(trackId);
+      expect(await trackIds(0)).not.toContain(trackId);
+      expect(order(theirs.id)).toEqual([trackId]);
+      expect(order(mine.id)).toEqual([]);
+      // the last one asking cancels: that is a cancel
+      hold();
+      const [alone] = downloads.enqueueDownloads([{ videoId: vid("k"), userId: friend.id }]);
+      expect(downloads.cancelJob(alone!.id, friend.id)).toBe(true);
+      expect(job(alone!.id).status).toBe("canceled");
+      release();
     });
 
     test("songs from a scanned folder are everyone's, in anyone's playlist too", async () => {

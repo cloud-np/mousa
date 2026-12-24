@@ -24,12 +24,13 @@ import { isThisDevice, thisDevice } from "./device.ts";
 import { isCached } from "./offline.ts";
 import { pickAdjacent, playOrderOf } from "./play-order.ts";
 import { getState, setState, toast } from "./store.ts";
+import { onTabAudio } from "./tab-audio.ts";
 
 type Apply = (state: PlayerState, origin: StateOrigin) => void;
 
 const NOT_DOWNLOADED = "Not downloaded on this device";
 const NEEDS_SERVER = "Needs the server";
-/** A reconcile that failed for another reason than the network is tried again after this. */
+/** A reconcile that failed is tried again after this, unless the server is out of reach again by then. */
 const RECONCILE_RETRY_MS = 10_000;
 /** A device paused this close to the end of a track goes on from the next one on play (as the server's resume). */
 const END_SLACK_MS = 1000;
@@ -57,6 +58,10 @@ export function startLocalPlayer(applyState: Apply): void {
   apply = applyState;
   if (started) return;
   started = true;
+  // another tab plays from here on: what it does is for it to hand back
+  onTabAudio((change) => {
+    if (change === "lost") dirty = false;
+  });
   onReachabilityChange((reachable) => {
     if (!reachable) {
       if (getState().player) enterLocalMode();
@@ -87,8 +92,10 @@ export function noteApplied(origin: StateOrigin): void {
 
 function enterLocalMode(): void {
   if (getState().localMode) return;
-  // a track the engine moved on to that the server never heard of is something to hand back
-  dirty = audio.hasUnconfirmedAdvance;
+  // a track the engine moved on to, or a play or pause, that the server never heard of is
+  // something to hand back: a call pauses the music and takes the network with it, and the
+  // server, still "playing", would start it again on the way back
+  dirty = audio.hasUnconfirmedAdvance || audio.hasUnconfirmedIntent;
   setState({ localMode: true });
   console.info("[mousa] playing on this device until the server answers again");
 }
@@ -323,6 +330,8 @@ async function pushSettings(local: PlayerState, result: PlayerState, alive: Aliv
 
 async function handBack(local: PlayerState, server: PlayerState, alive: Alive): Promise<PlayerState> {
   const elsewhere = !!server.activeDevice && !isThisDevice(server.activeDevice);
+  // the server paused only because it took this device for gone, and the music never stopped here
+  if (server.pausedAway && !elsewhere && local.isPlaying && !audio.el.paused) dirty = true;
   const plan = reconcilePlan({ dirty, local, server, leftSessionId: fromServer?.sessionId ?? null, elsewhere });
   if (plan === "adopt" || !local.track) return dirty ? pushSettings(local, server, alive) : server;
   let result: PlayerState;
@@ -384,9 +393,10 @@ function reconcile(): Promise<void> {
       leave(result);
     } catch (err) {
       if (err instanceof Abandoned || generation !== started) return;
-      // out of reach again: stay local; the next time it answers, this runs again
-      if (isNetworkError(err)) return;
-      console.warn("[mousa] could not hand playback back to the server:", (err as Error).message);
+      // Out of reach again: stay local; the next time it answers, this runs again. But one lost
+      // request need not make the flag fall, and then nothing would call this a second time: the
+      // device kept to itself, deaf to the others, until the app was reloaded.
+      if (!isNetworkError(err)) console.warn("[mousa] could not hand playback back to the server:", (err as Error).message);
       retryTimer = setTimeout(() => {
         retryTimer = null;
         if (getState().localMode && isReachable()) void reconcile();
@@ -425,7 +435,7 @@ export function abandonLocalMode(): void {
 function leave(server: PlayerState): void {
   dirty = false;
   // whatever the engine did on its own is in `server` now (or deliberately not)
-  audio.clearAdvance();
+  audio.dropPending();
   setState({ localMode: false });
   apply(server, "server");
   audio.flushVolume();

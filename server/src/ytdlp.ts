@@ -523,6 +523,12 @@ export function downloadAudio(options: DownloadOptions): DownloadHandle {
       log("ytdlp", `could not rewrite tags for ${videoId}; keeping yt-dlp's`);
     }
 
+    // cancelled while the cover was cropped or the tags written: it must not reach the library
+    if (canceled) {
+      clearIncoming(videoId);
+      throw new Error("canceled");
+    }
+
     const ext = audioName.split(".").pop() as string;
     const { path: finalPath, fileName } = targetPath(artist || "Unknown artist", title, videoId, ext);
     renameSync(incomingAudio, finalPath);

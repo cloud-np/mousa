@@ -591,6 +591,7 @@ export function initDiscover(lent: DiscoverDeps): void {
     loadedAt = 0;
     playWhenReady.clear();
     setState({ discover: { ...EMPTY_DISCOVER } });
-    if (getState().view === "discover") void loadDiscover(true);
+    // (on the way in — nobody signed in yet — main.ts asks once the app itself starts)
+    if (getState().view === "discover" && document.body.dataset.auth === "app") void loadDiscover(true);
   });
 }

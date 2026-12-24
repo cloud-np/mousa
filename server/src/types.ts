@@ -166,6 +166,11 @@ export interface PlayerState {
   queued: number[];
   /** Monotonic per account; bumps only on a real change, so older frames can be dropped. */
   updatedAt: number;
+  /**
+   * Paused by the server, not by anyone: the device that played was gone for too long. One that
+   * is playing all the same (a phone back from a tunnel) goes on, and says so with PUT /sync.
+   */
+  pausedAway?: boolean;
   sessionId: string;
   /**
    * The one device that plays the audio (Spotify Connect style); every other device signed in

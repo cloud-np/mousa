@@ -997,6 +997,94 @@ describe("the ticker's grace past the end", () => {
   });
 });
 
+describe("the device that plays goes away", () => {
+  const phone = { id: "device-phone-1", name: "Phone" };
+  const laptop = { id: "device-laptop-1", name: "Laptop" };
+  /** The ticker noticing that the phone left, then again once the grace is over. */
+  const tickPastGrace = (at = Date.now()) => {
+    player.tick(at);
+    player.tick(at + player.DEVICE_GRACE_MS);
+  };
+
+  test("after the grace the music is paused where it left, and no plays are made up", () => {
+    const user = newUser();
+    const [a, b] = tracks(2, 600_000);
+    const leave = player.subscribe(user, () => {}, phone);
+    player.play(user, { trackIds: [a!, b!] }, phone);
+    elapse(user, 42_000);
+    player.tick(Date.now() + 5 * player.DEVICE_GRACE_MS); // connected: nobody is missed
+    expect(player.getState(user).isPlaying).toBe(true);
+    leave();
+    const at = Date.now();
+    player.tick(at);
+    player.tick(at + player.DEVICE_GRACE_MS - 1000);
+    expect(player.getState(user).isPlaying).toBe(true);
+    const remote = record(user);
+    player.tick(at + player.DEVICE_GRACE_MS);
+    remote.off();
+    const s = player.getState(user);
+    expect(remote.states()).toHaveLength(1);
+    expect(s).toMatchObject({ isPlaying: false, pausedAway: true, track: { id: a! } });
+    expect(s.positionMs).toBeGreaterThanOrEqual(42_000);
+    expect(s.positionMs).toBeLessThan(44_000);
+    player.tick(at + 3_600_000); // an hour on, still there
+    expect(plays(user, b!)).toBe(0);
+    // pressing play anywhere goes on from there
+    const again = player.play(user, {}, laptop);
+    expect(again).toMatchObject({ isPlaying: true, pausedAway: false, activeDevice: { id: laptop.id } });
+    expect(again.positionMs).toBeGreaterThanOrEqual(42_000);
+  });
+
+  test("coming back within the grace changes nothing, and the next leaving counts afresh", () => {
+    const user = newUser();
+    const [a] = tracks(1, 600_000);
+    let leave = player.subscribe(user, () => {}, phone);
+    player.play(user, { trackIds: [a!] }, phone);
+    leave();
+    const at = Date.now();
+    player.tick(at);
+    leave = player.subscribe(user, () => {}, phone);
+    player.tick(at + 50_000);
+    leave();
+    player.tick(at + 1000);
+    player.tick(at + player.DEVICE_GRACE_MS - 5000);
+    expect(player.getState(user).isPlaying).toBe(true);
+  });
+
+  test("a phone that played on takes the pause back: with its position, or the end of its song", () => {
+    for (const report of ["sync", "finished"] as const) {
+      const user = newUser();
+      const [a, b] = tracks(2, 600_000);
+      player.subscribe(user, () => {}, phone)();
+      const started = player.play(user, { trackIds: [a!, b!] }, phone);
+      tickPastGrace();
+      expect(player.getState(user).pausedAway).toBe(true);
+      const s =
+        report === "sync"
+          ? player.sync(user, { sessionId: started.sessionId, trackId: a!, queueIndex: 0, positionMs: 90_000, isPlaying: true }, phone)
+          : player.finished(user, a!, 0, phone);
+      expect(s).toMatchObject({ isPlaying: true, pausedAway: false, track: { id: report === "sync" ? a! : b! } });
+      if (report === "sync") expect(s.positionMs).toBeGreaterThanOrEqual(90_000);
+    }
+  });
+
+  test("someone pausing it is a plain pause: a late end of the song is ignored", () => {
+    const user = newUser();
+    const [a, b] = tracks(2, 600_000);
+    player.play(user, { trackIds: [a!, b!] }, phone);
+    expect(player.pause(user).pausedAway).toBe(false);
+    expect(player.finished(user, a!, 0, phone)).toMatchObject({ isPlaying: false, track: { id: a! } });
+  });
+
+  test("a client that names no device is never missed", () => {
+    const user = newUser();
+    const [a] = tracks(1, 600_000);
+    player.play(user, { trackIds: [a!] });
+    tickPastGrace();
+    expect(player.getState(user).isPlaying).toBe(true);
+  });
+});
+
 /** How often this account has played a track (what recordPlay counts). */
 function plays(user: string, trackId: number): number {
   const row = db.query("SELECT play_count FROM user_track_plays WHERE user_id = ? AND track_id = ?").get(user, trackId) as

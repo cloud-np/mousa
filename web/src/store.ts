@@ -75,7 +75,7 @@ export interface AppState {
     musicDir: string;
     version: string;
   } | null;
-  toast: { text: string; kind: "info" | "error" | "ok"; id: number } | null;
+  toast: { text: string; kind: "info" | "error" | "ok"; id: number; action?: ToastAction } | null;
   // ---- Import view: whole-playlist import jobs (imports.ts moves the data, import-view.ts draws it)
   /** This account's import jobs, newest first, as the last poll of GET /api/import/jobs saw them. */
   importJobs: ImportJob[];
@@ -288,12 +288,21 @@ export function setState(patch: Partial<AppState>): void {
   });
 }
 
-export function toast(text: string, kind: "info" | "error" | "ok" = "info"): void {
+/** A button on a toast ("Undo"): `run` is called inside the press, once. */
+export interface ToastAction {
+  label: string;
+  run: () => void;
+}
+
+/** Long enough to read it, reach for the button and press it. */
+const ACTION_TOAST_MS = 9000;
+
+export function toast(text: string, kind: "info" | "error" | "ok" = "info", action?: ToastAction): void {
   const id = Date.now() + Math.random();
-  setState({ toast: { text, kind, id } });
+  setState({ toast: { text, kind, id, action } });
   setTimeout(() => {
     if (getState().toast?.id === id) setState({ toast: null });
-  }, kind === "error" ? 6000 : 3500);
+  }, action ? ACTION_TOAST_MS : kind === "error" ? 6000 : 3500);
 }
 
 /**

@@ -77,13 +77,18 @@ well, stopped the music a moment after it had come back.
 5. **The system's pause and resume are the user's.** A pause the engine did not ask for is
    passed on to the server (`notePausedBySystem`), and so is the element starting again by
    itself (`noteResumedBySystem`). The count that tells them apart (`ownPauses`) goes back to
-   zero with every new source.
+   zero with every new source. A call often takes the network with it, so the server is told
+   until it has heard (`tellServer`: one request at a time, the last word wins), frames that say
+   otherwise are old news until then (`isStale`), and with the server out of reach the pause or
+   resume is handed back like any other (`hasUnconfirmedIntent`). A paused song whose stream
+   breaks off stays paused, on that song: the network never starts music, either.
 6. **Every decision that can stop the music goes into the playback log.** If you add a new way
    to stop, skip, wait or reload, log it with `logPlayback`.
 
 The regression tests: `server/test/prefetch.test.ts` (the songs fetched ahead play at the end
 of a song while the server is wrongly taken for out of reach; a failed fetch is tried again and
-resumed), `server/test/audio-policy.test.ts` (`strandedAction`, `watchdogVerdict`), and the
+resumed), `server/test/audio-policy.test.ts` (`strandedAction`, `watchdogVerdict`),
+`server/test/interruptions.test.ts` (calls, and the network going with them), and the
 `interruptions` section of `bun run e2e`, in a real browser: the system pausing and resuming,
 and the network going away at the end of a song.
 
@@ -120,6 +125,7 @@ taken for out of reach then, and why.
 | `stuck …` / `error …` / `error-probe …` | no sound for a while, or the element failed, and what was done (`then=`) |
 | `play-refused error=` | `play()` was rejected; `NotAllowedError` means the system wants a tap |
 | `paused-by-system` / `resumed-by-system` | something else paused it (a call, headphones out), and started it again |
+| `reclaimed` | the server had paused because this device's stream was gone for a minute; the music never stopped here, and the server was told so |
 | `prefetch-ready` / `prefetch-failed` / `prefetch-gave-up` | a coming song fetched into memory (`resumedAt=`: it went on from that byte), a failed attempt (`keptBytes=` are kept for the next one), or a file that cannot be held (gone, too big) |
 | `server-unreachable` / `server-reachable` / `probe-near-end` | the reachability flag changing, and the re-check near a song's end |
 | `app-hidden` / `app-visible` | screen off or another app in front, and back |

@@ -663,6 +663,7 @@ PlayerState {
   "queued": [3, 1],                      // the songs the user queued, not started yet: queue indices in the
                                          // order they play, right after the current item ("Next in queue")
   "updatedAt": 1758000000000,            // monotonic per account, bumps only on a real change
+  "pausedAway": false,                   // paused by the server: the device that played is gone (see the ticker)
   "sessionId": "uuid",                   // bumps when the queue is rebuilt
   "activeDevice": { "id": "…", "name": "iPhone" } | null, // the one device that plays the audio
   "devices": [{ "id": "…", "name": "Linux · Chrome" }]    // the account's devices with the player open
@@ -773,8 +774,13 @@ Behaviour the implementation must follow:
   clamped to `durationMs`); once the clock is 4s **past** `durationMs` it applies the natural-end
   rules. The grace is there because the server clock starts before any audio reaches a device,
   so it runs ahead of what is heard: a device playing the audio reports the real end with
-  `/finished`, which applies at once, and the ticker only ends tracks nobody is playing. A client
+  `/finished`, which applies at once, and the ticker only ends tracks whose end nobody reports. A client
   `seek` resets the anchor.
+- The device that plays is gone — no event stream of its own for 60s: the ticker pauses the player
+  where the music was when it left, with `pausedAway: true` in the state (gone again with the next
+  change). A device that is playing all the same (back from a tunnel) must not take that for a
+  pause: it goes on, and says so with `/sync` (`isPlaying: true`); its `/finished` is taken too.
+  A client that names no device (`X-Mousa-Device`) is never missed, and its clock runs on.
 - `/sync` makes the server clock follow a device: it re-anchors the clock to the audible position
   (the same item, after buffering), confirms an item the device advanced to by itself, and takes
   back the item and position a device reached while offline. It applies only to the queue it is

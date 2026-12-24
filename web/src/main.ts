@@ -511,6 +511,25 @@ document.addEventListener("visibilitychange", () => {
   window.location.reload();
 });
 
+/** Offered for this long after the system paused the music: later, it is not what anyone came back for. */
+const RESUME_OFFER_MS = 2 * 60 * 60_000;
+/** A pause this fresh may still be undone by the system itself (the call ending is what opened the app). */
+const RESUME_OFFER_AFTER_MS = 1500;
+
+/**
+ * Back in the app after a call took the music away: one tap goes on. Android and computers start
+ * it again themselves; an iPhone does not, and no browser says that the call is over.
+ */
+function offerResume(): void {
+  const since = audio.pausedBySystemFor();
+  if (since === null || since > RESUME_OFFER_MS || document.visibilityState !== "visible") return;
+  toast("The music was interrupted", "info", { label: "Resume", run: () => mediaCommands.play() });
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") window.setTimeout(offerResume, RESUME_OFFER_AFTER_MS);
+});
+
 // ---------------------------------------------------------------- account changes
 
 /**
@@ -1222,6 +1241,14 @@ document.addEventListener("click", (event) => {
       if (target.dataset.video) togglePreview(target.dataset.video);
       break;
 
+    case "toast-action":
+      stopAnd(() => {
+        const run = getState().toast?.action?.run;
+        setState({ toast: null });
+        run?.();
+      });
+      break;
+
     case "delete-track":
       stopAnd(async () => {
         if (findTrack(id as number)?.readOnly) {
@@ -1336,7 +1363,8 @@ document.addEventListener("click", (event) => {
       break;
     }
 
-    case "cancel-download":
+    // a job on the server ("cancel-download" is a song's download to this device)
+    case "cancel-server-download":
     case "dismiss-download":
       stopAnd(async () => {
         await api.cancelDownload(id as number);

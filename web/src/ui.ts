@@ -12,7 +12,7 @@ import type { DeviceInfo, DownloadJob, Playlist, RepeatMode, SearchResult } from
 import { coverUrl, api, token, type PlayerState, type QueueItem, type Track } from "./api.ts";
 import { accountConfig, accountHandle, currentAccount, initials } from "./account.ts";
 import { audio, playOrderIndexOf, playOrderOf } from "./audio.ts";
-import { deviceKind, thisDevice } from "./device.ts";
+import { deviceKind, isThisDevice, thisDevice } from "./device.ts";
 import { albumKey, getState, shownPlaylistTracks, type AppState, type StateKey, type ViewName } from "./store.ts";
 import { sortLabel } from "../../server/src/track-sort.ts";
 import { jobWorking } from "./imports.ts";
@@ -734,7 +734,7 @@ function renderDownloads(state: AppState): string {
         }
         ${
           job.status === "queued" || job.status === "running"
-            ? button("cancel-download", "Cancel", { id: job.id }, "btn small")
+            ? button("cancel-server-download", "Cancel", { id: job.id }, "btn small")
             : button("dismiss-download", "Dismiss", { id: job.id }, "btn small ghost")
         }
       </div>
@@ -989,7 +989,9 @@ function renderPlayerBar(state: AppState): void {
  */
 function renderListenHere(bar: HTMLElement, state: AppState): void {
   const player = state.player;
-  const elsewhere = !!player?.track && !!player.activeDevice && !audio.isActiveHere(player);
+  // another tab of this browser plays: worth saying while it does (paused, play plays here)
+  const otherTab = isThisDevice(player?.activeDevice);
+  const elsewhere = !!player?.track && !!player.activeDevice && !audio.isActiveHere(player) && (!otherTab || player.isPlaying);
   // playing, but on no device yet (started by a script, or from before devices were tracked)
   const unclaimed = !!player?.track && player.isPlaying && !player.activeDevice;
   const blocked = !elsewhere && !!player?.isPlaying && (state.autoplayBlocked || unclaimed);
@@ -997,7 +999,7 @@ function renderListenHere(bar: HTMLElement, state: AppState): void {
   if (connect) {
     connect.classList.toggle("hidden", !elsewhere);
     const name = connect.querySelector(".connect-name");
-    const text = player?.activeDevice?.name ?? "another device";
+    const text = otherTab ? "another tab" : (player?.activeDevice?.name ?? "another device");
     if (name && name.textContent !== text) name.textContent = text;
     setHtml(connect.querySelector(".connect-icon"), icon(elsewhere && player?.activeDevice ? deviceIcon(player.activeDevice.name) : "volume"));
   }
@@ -1332,7 +1334,9 @@ function renderQueue(state: AppState): boolean {
 function renderToast(state: AppState): void {
   const host = document.getElementById("toasts");
   if (!host) return;
-  setHtml(host, state.toast ? `<div class="toast ${state.toast.kind}">${esc(state.toast.text)}</div>` : "");
+  const shown = state.toast;
+  const action = shown?.action ? `<button class="toast-action" data-action="toast-action">${esc(shown.action.label)}</button>` : "";
+  setHtml(host, shown ? `<div class="toast ${shown.kind}"><span>${esc(shown.text)}</span>${action}</div>` : "");
 }
 
 let lastTrackId: number | null | undefined;

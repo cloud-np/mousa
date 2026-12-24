@@ -80,6 +80,8 @@ export function initRewind(lent: RewindDeps): void {
     generation++;
     loadedAt.clear();
     setState({ rewind: { range: getState().rewind.range, data: {}, loading: false, error: null } });
+    // (on the way in — nobody signed in yet — main.ts asks once the app itself starts)
+    if (document.body.dataset.auth !== "app") return;
     if (getState().view === "rewind") void loadRewind();
     // Discover's Rewind card is the last four weeks
     else if (getState().view === "discover") void loadRewind("4w");

@@ -32,7 +32,7 @@
  */
 import { authHeaders, fetchWithTimeout, type PlayerState, type Track } from "./api.ts";
 import { isReachable, onReachabilityChange } from "./connectivity.ts";
-import { answeredSize, bodyComplete, isCached, mimeOf } from "./offline.ts";
+import { answeredSize, bodyComplete, isCached, isNotAudio, mimeOf } from "./offline.ts";
 import { upcomingTracks } from "./play-order.ts";
 import { logPlayback } from "./playback-log.ts";
 
@@ -288,6 +288,11 @@ async function fetchAhead(track: Track): Promise<void> {
       const gone = res.status === 404 || res.status === 410;
       const tooBig = res.status === 200 || resumed;
       failed(tooBig ? "too big to hold" : `HTTP ${res.status}`, gone || tooBig);
+      return;
+    }
+    if (isNotAudio(res)) {
+      void res.body?.cancel().catch(() => undefined);
+      failed("a page came instead of the song");
       return;
     }
     etag = res.headers.get("etag");

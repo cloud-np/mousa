@@ -18,7 +18,9 @@
  *  - Audio lives in IndexedDB (local-db.ts) as Blobs, shared by every account on the
  *    device. The stored set is mirrored in memory, so isCached() and objectUrlFor() answer
  *    synchronously — the audio engine swaps `src` in the same task (iOS background play).
- *  - One download at a time, in queue order, only while the server is reachable.
+ *  - One download at a time, in queue order, only while the server is reachable. Several tabs
+ *    of one browser share the queue and the store: one of them downloads (a Web Lock), each
+ *    changes the queue as it is saved, and they tell each other what came and went.
  *  - The manifest (GET /api/sync/manifest) is kept as a per-account snapshot, so playlists open
  *    with the server out of reach (store.ts). It decides nothing about what is downloaded.
  *  - Covers of stored tracks go to Cache Storage (`mousa-covers-v1`), where the service
@@ -83,6 +85,9 @@ const DB_RETRY_MAX_MS = 5 * 60_000;
 const BOOT_DELAY_MS = 5_000;
 /** A download that receives nothing for this long is dropped and retried. */
 const STALL_TIMEOUT_MS = 30_000;
+/** A download cut short with the page hidden is tried again after this, doubling up to the maximum. */
+const SUSPENDED_RETRY_MIN_MS = 5_000;
+const SUSPENDED_RETRY_MAX_MS = 5 * 60_000;
 /** Attempts per track before it is set aside, and the waits between them. */
 const MAX_ATTEMPTS = 3;
 const RETRY_DELAYS_MS = [5_000, 30_000];
@@ -98,6 +103,12 @@ const QUOTA_SHARE = 0.9;
 const FALLBACK_SIZE = 10 * 1024 * 1024;
 /** Download progress reaches listeners at most this often. */
 const PROGRESS_INTERVAL_MS = 250;
+/** Held by the tab that downloads. */
+const PUMP_LOCK = "mousa-downloads";
+/** The tab that downloads says it is alive at most this often… */
+const ALIVE_EVERY_MS = 5_000;
+/** …and unheard for this long (suspended: a tab in the background on iOS), one in front takes over. */
+const TAKEOVER_MS = 45_000;
 const COVER_TIMEOUT_MS = 20_000;
 
 /** For files the server could not type: Safari will not play an untyped object URL. */
@@ -263,8 +274,9 @@ interface Download {
 }
 
 /**
- * What a download cut short by the page being hidden had received, so the next attempt asks
- * for the rest (Range + If-Range: the server sends the whole file instead if it changed).
+ * What a download cut short — the page hidden, the connection gone — had received, so the next
+ * attempt asks for the rest (Range + If-Range: the server sends the whole file instead if it
+ * changed). Starting over each time, a big file never got through on a patchy connection.
  */
 interface PartialDownload {
   trackId: number;
@@ -276,6 +288,8 @@ let inflight: Download | null = null;
 let partial: PartialDownload | null = null;
 /** When the page was last hidden (0: not this run). iOS suspends a hidden page mid-download. */
 let lastHiddenAt = 0;
+/** How long until a download cut short in the background is tried again there (doubles up to the maximum). */
+let suspendedDelay = SUSPENDED_RETRY_MIN_MS;
 let pumping = false;
 let pumpAgain = false;
 let wakeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -309,6 +323,101 @@ let lastNotifyAt = 0;
 
 function currentTrackId(): number | null {
   return player?.track?.id ?? null;
+}
+
+// ---------------------------------------------------------------- other tabs
+
+/** What tabs tell each other: a tab that downloads lives, or the stored songs changed. */
+type TabMessage = "alive" | "stored";
+const tabs = typeof BroadcastChannel === "function" && typeof document !== "undefined" ? new BroadcastChannel("mousa-downloads") : null;
+let otherTabHeardAt = 0;
+let toldAliveAt = 0;
+
+function tellTabs(message: TabMessage): void {
+  if (message === "alive") {
+    if (Date.now() - toldAliveAt < ALIVE_EVERY_MS) return;
+    toldAliveAt = Date.now();
+  }
+  tabs?.postMessage(message);
+}
+
+function listenToTabs(): void {
+  if (tabs) {
+    tabs.onmessage = (event: MessageEvent<TabMessage>) => {
+      if (event.data === "alive") otherTabHeardAt = Date.now();
+      else void refreshStored();
+    };
+  }
+  // the queue, changed by another tab (this event is only for the others)
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", (event) => {
+      if (event.key !== QUEUE_KEY) return;
+      loadQueue();
+      dropUnwanted();
+      marksChanged();
+      void pump();
+    });
+  }
+}
+
+/** Another tab stored songs or deleted some: the list as it is now. */
+async function refreshStored(): Promise<void> {
+  const before = revision;
+  const metas = await localDb.audioMeta().catch(() => null);
+  if (!metas) return;
+  // something came or went here while the list was read: it may miss that
+  if (revision !== before) return refreshStored();
+  const now = new Set<number>();
+  for (const meta of metas) {
+    if (!meta || typeof meta.id !== "number" || isLegacyCache(meta)) continue;
+    now.add(meta.id);
+    stored.set(meta.id, meta);
+  }
+  for (const id of [...stored.keys()]) {
+    if (now.has(id)) continue;
+    stored.delete(id);
+    dropObjectUrl(id, false);
+  }
+  marksChanged();
+  void refreshEstimate();
+}
+
+/**
+ * Run `work` with the downloads to this tab alone. Without Web Locks (plain http) every tab
+ * downloads for itself, as before: the same song may then come twice, but is stored once.
+ * `alive` says whether it still is this tab's: another one may have taken over.
+ */
+async function aloneInPump(work: (alive: () => boolean) => Promise<void>): Promise<void> {
+  const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+  if (!locks) return work(() => true);
+  const giveUp = new AbortController();
+  let ours = true;
+  let takeoverTimer: ReturnType<typeof setTimeout> | null = null;
+  otherTabHeardAt = Date.now();
+  const watch = (): void => {
+    const quietFor = Date.now() - otherTabHeardAt;
+    if (quietFor >= TAKEOVER_MS && document.visibilityState === "visible") return giveUp.abort("silent");
+    takeoverTimer = setTimeout(watch, Math.max(1_000, TAKEOVER_MS - quietFor));
+  };
+  takeoverTimer = setTimeout(watch, TAKEOVER_MS);
+  const run = async (): Promise<void> => {
+    if (takeoverTimer) clearTimeout(takeoverTimer);
+    takeoverTimer = null;
+    await work(() => ours);
+  };
+  try {
+    await locks.request(PUMP_LOCK, { signal: giveUp.signal }, run).catch((err: unknown) => {
+      if (!giveUp.signal.aborted) throw err;
+      return locks.request(PUMP_LOCK, { steal: true }, run);
+    });
+  } catch (err) {
+    if ((err as Error)?.name !== "AbortError") throw err;
+    ours = false;
+    // a tab in front took over while this one was suspended: it has the queue now
+    abortDownload("taken over");
+  } finally {
+    if (takeoverTimer) clearTimeout(takeoverTimer);
+  }
 }
 
 // ---------------------------------------------------------------- notifications
@@ -364,7 +473,12 @@ export function offlineRevision(): number {
 
 // ---------------------------------------------------------------- the queue
 
+/** The saved queue is this tab's own: false when it could not be saved (storage blocked or full). */
+let queueSaved = true;
+
+/** The queue as it is saved — by whichever tab changed it last. Read again before every change. */
 function loadQueue(): void {
+  if (!queueSaved) return;
   try {
     const raw = localStorage.getItem(QUEUE_KEY);
     const saved = raw ? (JSON.parse(raw) as unknown) : null;
@@ -382,9 +496,17 @@ function loadQueue(): void {
 function saveQueue(): void {
   try {
     localStorage.setItem(QUEUE_KEY, JSON.stringify([...queue]));
+    queueSaved = true;
   } catch {
-    /* kept for this run only */
+    // kept for this run only
+    queueSaved = false;
   }
+}
+
+/** A download or a kept part of one that is not in the queue any more goes. */
+function dropUnwanted(): void {
+  if (inflight && !queue.has(inflight.track.id)) abortDownload("cancelled");
+  if (partial && !queue.has(partial.trackId)) partial = null;
 }
 
 /** The queue changed: keep it, redraw the marks, and get going. */
@@ -436,6 +558,7 @@ function init(): void {
   if (initialised) return;
   initialised = true;
   loadQueue();
+  listenToTabs();
   onReachabilityChange((reachable) => {
     if (reachable) {
       requestSync("reconnect");
@@ -468,26 +591,25 @@ function init(): void {
  */
 async function loadStored(): Promise<void> {
   const legacy: number[] = [];
+  let metas: AudioMeta[];
   try {
-    if (!(await localDb.available())) {
-      dbAvailable = false;
-      // answer "not stored" at once rather than every lookup waiting on a database that is not there
-      storedLoaded = true;
-      notify();
-      setTimeout(() => void loadStored(), dbRetryDelay);
-      dbRetryDelay = Math.min(dbRetryDelay * 2, DB_RETRY_MAX_MS);
-      return;
-    }
-    const metas = await localDb.audioMeta();
-    for (const meta of metas) {
-      if (!meta || typeof meta.id !== "number") continue;
-      if (isLegacyCache(meta)) legacy.push(meta.id);
-      else stored.set(meta.id, meta);
-    }
-    dbAvailable = true;
+    metas = await localDb.audioMeta();
   } catch (err) {
-    console.error("[mousa] could not read the downloads on this device:", err);
+    console.warn("[mousa] could not read the downloads on this device, trying again later:", (err as Error).message);
+    dbAvailable = false;
+    // answer "not stored" at once rather than every lookup waiting on a database that is not there
+    storedLoaded = true;
+    notify();
+    setTimeout(() => void loadStored(), dbRetryDelay);
+    dbRetryDelay = Math.min(dbRetryDelay * 2, DB_RETRY_MAX_MS);
+    return;
   }
+  for (const meta of metas) {
+    if (!meta || typeof meta.id !== "number") continue;
+    if (isLegacyCache(meta)) legacy.push(meta.id);
+    else stored.set(meta.id, meta);
+  }
+  dbAvailable = true;
   storedLoaded = true;
   // a song downloaded since it was queued (another tab) needs no second download
   let tidied = false;
@@ -590,6 +712,7 @@ async function deleteStored(ids: readonly number[]): Promise<void> {
   // a device out of room may download again
   storageFull = false;
   await localDb.deleteAudios(gone);
+  tellTabs("stored");
 }
 
 async function refreshEstimate(): Promise<{ quota: number; usage: number } | null> {
@@ -698,8 +821,8 @@ async function createObjectUrl(trackId: number): Promise<string | null> {
     if (epoch !== storeEpoch || (storedLoaded && !stored.has(trackId))) return null;
     if (!blob) {
       const meta = stored.get(trackId);
-      // no answer from the database is not proof the bytes are gone: never fetch a song twice for that
-      if (meta && (await localDb.available())) {
+      // (a database that cannot be read rejects instead: that is no proof the bytes are gone)
+      if (meta) {
         // metadata without its bytes: forget it, and download the song again
         console.warn(`[mousa] the downloaded copy of track ${trackId} is gone: downloading it again`);
         await deleteStored([trackId]);
@@ -836,6 +959,17 @@ function canDownload(): boolean {
   return accountId !== null && dbAvailable === true && storedLoaded && isReachable() && !storageFull;
 }
 
+/**
+ * A download died with the page hidden. iOS has suspended the page then, and it goes on when the
+ * app is opened (visibilitychange). But a page that plays music runs on behind a locked screen,
+ * where nothing else would start the queue again: look after a while. (Frozen, the timer waits.)
+ */
+function retryInBackground(): void {
+  wakeAt(Date.now() + suspendedDelay);
+  suspendedDelay = Math.min(suspendedDelay * 2, SUSPENDED_RETRY_MAX_MS);
+  void probeNow();
+}
+
 /** Run pump() again at `at` (a retry falls due, a hold ends). */
 function wakeAt(at: number): void {
   if (wakeTimer && wakeTimerAt <= at) return;
@@ -892,6 +1026,7 @@ async function trackFor(id: number): Promise<Track | "gone" | null> {
 /** Take a song off the queue for good (deleted from the library). */
 function dropFromQueue(id: number, why: string): void {
   console.warn(`[mousa] not downloading track ${id}: ${why}`);
+  loadQueue();
   queue.delete(id);
   asked.delete(id);
   failures.delete(id);
@@ -907,44 +1042,56 @@ async function pump(): Promise<void> {
     pumpAgain = true;
     return;
   }
+  // nothing to do is found out without waiting for a tab that has
+  if (nextJob() === null && !coversToCheck()) return;
   pumping = true;
   try {
-    do {
-      pumpAgain = false;
-      for (;;) {
-        const id = nextJob();
-        if (id === null) break;
-        const epoch = accountEpoch;
-        const track = await trackFor(id);
-        if (epoch !== accountEpoch) break;
-        if (!queue.has(id) || stored.has(id)) continue;
-        if (track === "gone") {
-          dropFromQueue(id, "it is no longer in the library");
-          continue;
-        }
-        if (!track) {
-          recordFailure(id, "could not look it up");
-          continue;
-        }
-        if (!(await hasRoom(track.fileSize || FALLBACK_SIZE))) {
-          storageFull = true;
-          console.warn("[mousa] storage is full: downloads stop here until space frees up");
-          notify();
-          break;
-        }
-        if (epoch !== accountEpoch) break;
-        if (!queue.has(id) || stored.has(id)) continue;
-        const outcome = await download(track);
-        // suspended: the page went to the background; the visibilitychange listener resumes
-        if (outcome === "blocked" || outcome === "suspended") break;
-      }
-      await cacheStoredCovers();
-    } while (pumpAgain);
+    await aloneInPump(pumpAlone);
   } catch (err) {
     console.error("[mousa] downloads stopped:", err);
   } finally {
     pumping = false;
   }
+  // asked again between the loop's last look and letting go of the lock
+  if (pumpAgain) {
+    pumpAgain = false;
+    void pump();
+  }
+}
+
+async function pumpAlone(alive: () => boolean): Promise<void> {
+  do {
+    pumpAgain = false;
+    for (;;) {
+      const id = alive() ? nextJob() : null;
+      if (id === null) break;
+      const epoch = accountEpoch;
+      const track = await trackFor(id);
+      if (epoch !== accountEpoch || !alive()) break;
+      if (!queue.has(id) || stored.has(id)) continue;
+      if (track === "gone") {
+        dropFromQueue(id, "it is no longer in the library");
+        continue;
+      }
+      if (!track) {
+        recordFailure(id, "could not look it up");
+        continue;
+      }
+      if (!(await hasRoom(track.fileSize || FALLBACK_SIZE))) {
+        storageFull = true;
+        console.warn("[mousa] storage is full: downloads stop here until space frees up");
+        notify();
+        break;
+      }
+      if (epoch !== accountEpoch || !alive()) break;
+      if (!queue.has(id) || stored.has(id)) continue;
+      const outcome = await download(track);
+      if (outcome === "stored") suspendedDelay = SUSPENDED_RETRY_MIN_MS;
+      if (outcome === "suspended") retryInBackground();
+      if (outcome === "blocked" || outcome === "suspended") break;
+    }
+    await cacheStoredCovers();
+  } while (pumpAgain && alive());
 }
 
 /** Count a failed attempt: retry after a backoff, and after MAX_ATTEMPTS leave it alone for a while. */
@@ -981,13 +1128,19 @@ function rangeStart(res: Response): number | null {
   return start === undefined ? null : Number(start);
 }
 
+/** An answer that is a web page or an error message, not a song: a login page in front of the server, a hotel's Wi-Fi. */
+export function isNotAudio(res: Response): boolean {
+  return /^(text\/|application\/(json|xhtml))/i.test(res.headers.get("content-type") ?? "");
+}
+
 type DownloadOutcome = "stored" | "failed" | "aborted" | "blocked" | "suspended";
 
 /**
  * Fetch one track and store it. "blocked": storage is full or the server refused us, so
  * the loop should stop; "aborted": we cancelled it (or the connection went), not its fault;
  * "suspended": it died while the page was hidden (iOS suspends a backgrounded page, and its
- * connections with it) — not its fault either, and what had arrived is kept to resume from.
+ * connections with it) — not its fault either. However it was cut short, what had arrived is
+ * kept to resume from, unless the song is no longer wanted.
  */
 async function download(track: Track): Promise<DownloadOutcome> {
   const job: Download = { track, controller: new AbortController(), received: 0, total: track.fileSize, abortReason: null };
@@ -1006,8 +1159,8 @@ async function download(track: Track): Promise<DownloadOutcome> {
   };
   const wasHidden = (): boolean =>
     lastHiddenAt >= startedAt || (typeof document !== "undefined" && document.visibilityState === "hidden");
-  /** Count no strike, and keep what arrived when the server can tell us whether it still holds. */
-  const suspend = (): "suspended" => {
+  /** Keep what arrived, when the server can tell us later whether it still holds. */
+  const keepPart = (): void => {
     if (chunks.length === 0) {
       // nothing came this time: what an earlier attempt kept still stands
       partial = resume;
@@ -1016,8 +1169,18 @@ async function download(track: Track): Promise<DownloadOutcome> {
       partial = { trackId: track.id, etag, blob: new Blob(chunks) };
     }
     chunks = [];
+  };
+  /** Died in the background: no strike. */
+  const suspend = (): "suspended" => {
+    keepPart();
     console.info(`[mousa] download of track ${track.id} cut short in the background: resuming later`);
     return "suspended";
+  };
+  /** Cut short in front: a strike — the first again if this attempt got further than the last one. */
+  const cutShort = (why: string): "failed" => {
+    if (job.received > (resume?.blob.size ?? 0)) failures.delete(track.id);
+    keepPart();
+    return recordFailure(track.id, why);
   };
   notify();
   try {
@@ -1037,6 +1200,8 @@ async function download(track: Track): Promise<DownloadOutcome> {
     const resumed = res.status === 206 && resume !== null && rangeStart(res) === resume.blob.size;
     if (res.status !== 200 && !resumed) {
       void res.body?.cancel().catch(() => undefined);
+      // refused, or the server in trouble: that says nothing about the bytes held already
+      if (res.status === 401 || res.status === 403 || res.status >= 500) keepPart();
       if (res.status === 401 || res.status === 403) {
         // every other track would be refused too: wait for sign-in to be sorted out
         authHoldUntil = Date.now() + AUTH_HOLD_MS;
@@ -1051,6 +1216,14 @@ async function download(track: Track): Promise<DownloadOutcome> {
       }
       // its file is gone from the server's disk (a drive unmounted?): no point retrying soon
       return recordFailure(track.id, `HTTP ${res.status}`, res.status === 410);
+    }
+    if (isNotAudio(res)) {
+      void res.body?.cancel().catch(() => undefined);
+      keepPart();
+      authHoldUntil = Date.now() + AUTH_HOLD_MS;
+      wakeAt(authHoldUntil);
+      console.warn("[mousa] downloads held: something in front of the server answered with a page instead of the song");
+      return "blocked";
     }
     etag = res.headers.get("etag");
     const expected = answeredSize(res);
@@ -1068,6 +1241,7 @@ async function download(track: Track): Promise<DownloadOutcome> {
         if (done) break;
         chunks.push(value);
         job.received += value.byteLength;
+        tellTabs("alive");
         armStallTimer();
         notifyProgress();
       }
@@ -1078,11 +1252,13 @@ async function download(track: Track): Promise<DownloadOutcome> {
     }
     if (stallTimer) clearTimeout(stallTimer);
     stallTimer = null;
-    if (job.abortReason) return "aborted";
+    if (job.abortReason && job.abortReason !== "offline") return "aborted";
     // checked against the answer's own length, not the database's
     if (!bodyComplete(job.received, expected)) {
-      if (wasHidden()) return suspend();
-      return recordFailure(track.id, `received ${job.received} of ${expected ?? "?"} bytes`);
+      const why = `received ${job.received} of ${expected ?? "?"} bytes`;
+      // more than there is: nothing to go on from
+      if (expected !== null && job.received > expected) return recordFailure(track.id, why);
+      return wasHidden() ? suspend() : cutShort(why);
     }
     const blob = new Blob(chunks, { type: mime });
     // one copy in memory, not two: the parts go as soon as the Blob holds them
@@ -1105,6 +1281,8 @@ async function download(track: Track): Promise<DownloadOutcome> {
     }
 
     stored.set(track.id, meta);
+    tellTabs("stored");
+    loadQueue();
     queue.delete(track.id);
     asked.delete(track.id);
     failures.delete(track.id);
@@ -1116,19 +1294,21 @@ async function download(track: Track): Promise<DownloadOutcome> {
     void cacheCover(track);
     return "stored";
   } catch (err) {
+    if (job.abortReason === "offline") keepPart();
     if (job.abortReason && job.abortReason !== "stalled") return "aborted";
     // died (or went silent) while the page was in the background: no strike, resume later
     if (wasHidden()) return suspend();
-    if (job.abortReason === "stalled") return recordFailure(track.id, `nothing received for ${STALL_TIMEOUT_MS / 1000} s`);
+    if (job.abortReason === "stalled") return cutShort(`nothing received for ${STALL_TIMEOUT_MS / 1000} s`);
     // the request never reached the server: connectivity.ts finds out whether it is still
     // there (a probe) — waited for here, or the loop would try again at once, and again
     if (isNetworkError(err)) {
+      keepPart();
       await probeNow();
       return "aborted";
     }
     // the connection dropped mid-file: worth asking whether the server is still there
     void probeNow();
-    return recordFailure(track.id, (err as Error).message || String(err));
+    return cutShort((err as Error).message || String(err));
   } finally {
     if (stallTimer) clearTimeout(stallTimer);
     if (inflight === job) inflight = null;
@@ -1169,6 +1349,13 @@ async function cacheCover(track: Track): Promise<void> {
 }
 
 /** Once per run, make sure every downloaded song has its cover — when there is nothing to download. */
+/** Whether a stored song's cover has not been looked after yet this run. */
+function coversToCheck(): boolean {
+  if (!hasCacheStorage() || !canDownload()) return false;
+  for (const id of stored.keys()) if (!coversChecked.has(id)) return true;
+  return false;
+}
+
 async function cacheStoredCovers(): Promise<void> {
   if (!hasCacheStorage()) return;
   const epoch = accountEpoch;
@@ -1216,6 +1403,7 @@ async function deleteCover(trackId: number): Promise<void> {
  * joined the queue.
  */
 export function downloadTracks(tracks: readonly Track[], { first = false }: { first?: boolean } = {}): number {
+  loadQueue();
   const next = enqueue([...queue], tracks, (id) => stored.has(id), { first });
   queue = new Set(next.queue);
   for (const track of tracks) {
@@ -1233,20 +1421,22 @@ export function downloadTracks(tracks: readonly Track[], { first = false }: { fi
 /** Stop downloading these songs (the ones not downloaded yet). Returns how many were waiting. */
 export function cancelDownloads(ids: Iterable<number>): number {
   let count = 0;
-  for (const id of ids) {
+  const list = [...ids];
+  loadQueue();
+  for (const id of list) {
     if (!queue.delete(id)) continue;
     asked.delete(id);
     failures.delete(id);
     if (!stored.has(id)) count++;
   }
-  if (inflight && !queue.has(inflight.track.id)) abortDownload("cancelled");
-  if (partial && !queue.has(partial.trackId)) partial = null;
+  dropUnwanted();
   queueChanged();
   return count;
 }
 
 /** Stop every download that has not finished. Returns how many songs were waiting. */
 export function cancelAllDownloads(): number {
+  loadQueue();
   return cancelDownloads([...queue]);
 }
 
@@ -1297,6 +1487,7 @@ export async function removeAllDownloads(): Promise<void> {
   partial = null;
   stored.clear();
   await localDb.clearAudio();
+  tellTabs("stored");
   for (const id of [...objectUrls.keys()]) dropObjectUrl(id, false);
   coversChecked.clear();
   failures.clear();
@@ -1316,9 +1507,16 @@ export async function removeAllDownloads(): Promise<void> {
 /**
  * A downloaded copy failed to play: delete it, and download the song again — once. A file that
  * keeps breaking (or that this browser cannot decode) is not fetched in a loop: the second time
- * it is only deleted.
+ * it is only deleted. With the server out of reach nothing is deleted: there is no other copy to
+ * be had, and the browser also reports a file it could not get at just now as one it cannot play.
+ * The copy is opened afresh the next time.
  */
 export async function evictBroken(trackId: number): Promise<void> {
+  if (!isReachable()) {
+    console.warn(`[mousa] the downloaded copy of track ${trackId} did not play: kept, as the server is out of reach`);
+    dropObjectUrl(trackId, true);
+    return;
+  }
   const times = (brokenCounts.get(trackId) ?? 0) + 1;
   brokenCounts.set(trackId, times);
   const meta = stored.get(trackId);
@@ -1328,6 +1526,7 @@ export async function evictBroken(trackId: number): Promise<void> {
   if (meta && times < 2) {
     console.warn(`[mousa] the downloaded copy of track ${trackId} does not play: downloading it again`);
     if (meta.track) asked.set(trackId, meta.track);
+    loadQueue();
     queue = new Set([trackId, ...queue]);
   } else {
     console.warn(`[mousa] the downloaded copy of track ${trackId} does not play: removed from this device`);

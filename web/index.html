@@ -62,7 +62,7 @@
     <div id="modal" class="modal"></div>
     <!-- right-click / "⋯" menus on wider screens (menu.ts); a phone gets them as sheets in #modal -->
     <div id="ctxmenu" class="ctx-layer" hidden></div>
-    <div id="toasts" class="toasts"></div>
+    <div id="toasts" class="toasts" role="status" aria-live="polite" aria-atomic="true"></div>
 
     <script type="module" src="/app.js"></script>
   </body>
