@@ -10,7 +10,7 @@
  */
 import type { BackgroundFade, ThemeColors } from "../../server/src/types.ts";
 import { toast, type AppState } from "./store.ts";
-import { COLOR_FIELDS, DEFAULT_THEME, PRESETS, surfacesFrom } from "./theme-colors.ts";
+import { COLOR_FIELDS, DEFAULT_THEME, hardToRead, PRESETS, surfacesFrom } from "./theme-colors.ts";
 import { backgroundUrl, currentTheme, deleteBackground, editTheme, isUploading, themeBackgrounds, uploadBackground } from "./theme.ts";
 import { esc, icon } from "./ui.ts";
 
@@ -78,6 +78,7 @@ export function renderThemeView(state: AppState): string {
       <h2>Colours</h2>
       <p class="small muted">Pick a background, a text colour and an accent — the shades between them follow.${theme.preset ? "" : " (Your own scheme.)"}</p>
       <div class="theme-colors">${MAIN_COLORS.map((key) => colorRow(key, "main")).join("")}</div>
+      <p id="theme-contrast" class="small theme-contrast" role="status">${esc(contrastNote())}</p>
       <details class="theme-more">
         <summary>Every colour</summary>
         <div class="theme-colors">${COLOR_FIELDS.map(({ key }) => colorRow(key, "all")).join("")}</div>
@@ -130,6 +131,14 @@ export function renderThemeView(state: AppState): string {
 }
 
 /** The pickers and labels shown for each colour, after a change made elsewhere on the page. */
+/** Which colours are hard to read on this background, or "". */
+function contrastNote(): string {
+  const hard = hardToRead(currentTheme().colors);
+  if (hard.length === 0) return "";
+  const names = hard.map(({ name, ratio }) => `${name} (${ratio.toFixed(1)} to 1)`).join(", ");
+  return `Hard to read on this background: ${names}. 4.5 to 1 or more is comfortable.`;
+}
+
 function syncInputs(except?: HTMLInputElement): void {
   const { colors } = currentTheme();
   document.querySelectorAll<HTMLInputElement>('#view input[type="color"][data-key]').forEach((input) => {
@@ -140,6 +149,9 @@ function syncInputs(except?: HTMLInputElement): void {
     const value = colors[label.dataset.hex as keyof ThemeColors];
     if (value && label.textContent !== value) label.textContent = value;
   });
+  const note = document.getElementById("theme-contrast");
+  const text = contrastNote();
+  if (note && note.textContent !== text) note.textContent = text;
   document.querySelectorAll(".theme-preset.active").forEach((button) => {
     button.classList.remove("active");
     button.setAttribute("aria-pressed", "false");

@@ -1,17 +1,25 @@
 /**
- * Moving songs in the queue drawer, as in Spotify: drag an upcoming song to another place
- * among the upcoming ones. A finger drags by the grip (anywhere else on the row it scrolls
- * the list, and a long press opens the song's menu); a mouse drags the whole row, once it has
- * moved a few pixels — a click still jumps to the song. A line shows where it will land.
+ * Moving songs in a list, as in Spotify: the queue drawer's upcoming ones and a playlist's. A
+ * finger drags by the grip (anywhere else on the row it scrolls the list, and a long press opens
+ * the song's menu); a mouse drags the whole row, once it has moved a few pixels — a click still
+ * plays the song. A line shows where it will land.
  *
- * Letting go moves the row there at once and sends the move (POST /api/player/queue/move, in
- * play order); the server's answer then redraws the lists. While a row is held the lists hold
- * still (holdQueue): a redraw would pull the row from under the pointer.
+ * Letting go moves the row there at once and sends the move; the server's answer then redraws
+ * the list. While a row is held the caller is told (`hold`), so that it does not redraw: that
+ * would pull the row from under the pointer.
  */
-import { holdQueue } from "./ui.ts";
-
-/** Send the move: `index` goes in front of `before` (both QueueItem.index; null: to the end). */
-export type QueueMove = (index: number, before: number | null, trackId: number) => Promise<unknown>;
+export interface RowDragOptions {
+  /** the element the rows are in, which outlives every redraw of them */
+  host: HTMLElement;
+  /** the rows that move among themselves */
+  rows: string;
+  /** what scrolls when a row is held near its edge */
+  scroller: () => HTMLElement | null;
+  /** a row is held, or the move is still on its way: keep the list as it is */
+  hold?: (held: boolean) => void;
+  /** Send the move: `row` goes in front of `before` (null: to the end). */
+  send: (row: HTMLElement, before: HTMLElement | null) => Promise<unknown>;
+}
 
 /** How far a mouse press on a row travels before it is a drag, not a click. */
 const THRESHOLD_PX = 6;
@@ -19,15 +27,13 @@ const THRESHOLD_PX = 6;
 const EDGE_PX = 48;
 const SCROLL_STEP_PX = 14;
 
-export function installQueueDrag(send: QueueMove): void {
-  const drawer = document.getElementById("queue");
-  if (!drawer) return;
+export function installRowDrag({ host, rows: selector, scroller, hold = () => undefined, send }: RowDragOptions): void {
   let press: { row: HTMLElement; pointerId: number; x: number; y: number; dragging: boolean } | null = null;
   let lastY = 0;
   let scrolling = 0;
   let swallowClick = false;
 
-  const rows = () => [...drawer.querySelectorAll<HTMLElement>(".queue-row.upcoming")];
+  const rows = () => [...host.querySelectorAll<HTMLElement>(selector)];
 
   /**
    * Where a drop at `y` goes: in front of the first row whose middle is below it, else after
@@ -43,10 +49,10 @@ export function installQueueDrag(send: QueueMove): void {
     if (to === -1) to = all.length;
     if (from === -1 || to === from || to === from + 1) return null;
     const anchor = (to < all.length ? all[to] : all.at(-1)) as HTMLElement;
-    return { anchor, after: to === all.length, before: to < all.length ? Number(anchor.dataset.index) : null };
+    return { anchor, after: to === all.length, before: to < all.length ? anchor : null };
   };
 
-  const clearMarks = () => drawer.querySelectorAll(".drop-before, .drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
+  const clearMarks = () => host.querySelectorAll(".drop-before, .drop-after").forEach((el) => el.classList.remove("drop-before", "drop-after"));
 
   const mark = () => {
     clearMarks();
@@ -62,7 +68,7 @@ export function installQueueDrag(send: QueueMove): void {
 
   /** Held near an edge of the list: it scrolls that way (and the line follows) until moved off it. */
   const followEdge = () => {
-    const body = drawer.querySelector<HTMLElement>(".drawer-body");
+    const body = scroller();
     if (!body || !press?.dragging) return stopScrolling();
     const rect = body.getBoundingClientRect();
     const step = lastY < rect.top + EDGE_PX ? -SCROLL_STEP_PX : lastY > rect.bottom - EDGE_PX ? SCROLL_STEP_PX : 0;
@@ -79,12 +85,12 @@ export function installQueueDrag(send: QueueMove): void {
   const begin = () => {
     if (!press) return;
     press.dragging = true;
-    holdQueue(true);
+    hold(true);
     press.row.classList.add("dragging");
     document.body.classList.add("queue-dragging");
-    // the moves go on arriving off the drawer; the click it ends in lands on the drawer, not the row
+    // the moves go on arriving off the list; the click it ends in lands on the host, not the row
     try {
-      drawer.setPointerCapture(press.pointerId);
+      host.setPointerCapture(press.pointerId);
     } catch {
       /* the pointer is already gone: pointerup / cancel ends it */
     }
@@ -103,23 +109,23 @@ export function installQueueDrag(send: QueueMove): void {
     row.classList.remove("dragging");
     document.body.classList.remove("queue-dragging");
     if (!spot) {
-      holdQueue(false);
+      hold(false);
       return;
     }
     // in its new place at once; the lists are drawn from the server's answer once it is in
     if (spot.after) spot.anchor.after(row);
     else spot.anchor.before(row);
-    void send(Number(row.dataset.index), spot.before, Number(row.dataset.track)).finally(() => holdQueue(false));
+    void send(row, spot.before).finally(() => hold(false));
   };
 
-  drawer.addEventListener("pointerdown", (event) => {
+  host.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 || press) return;
     const target = event.target as Element;
-    const row = target.closest<HTMLElement>(".queue-row.upcoming");
+    const row = target.closest<HTMLElement>(selector);
     if (!row) return;
     const grip = !!target.closest(".queue-grip");
     // a finger only by the grip; the row's own buttons (remove) are not handles
-    if (!grip && (event.pointerType !== "mouse" || target.closest("button"))) return;
+    if (!grip && (event.pointerType !== "mouse" || target.closest("button:not(.row-play)"))) return;
     press = { row, pointerId: event.pointerId, x: event.clientX, y: event.clientY, dragging: false };
     lastY = event.clientY;
     if (grip) {
@@ -156,8 +162,8 @@ export function installQueueDrag(send: QueueMove): void {
     true,
   );
   // a dragged row's cover is not an image to drag out of the page
-  drawer.addEventListener("dragstart", (event) => event.preventDefault());
-  drawer.addEventListener(
+  host.addEventListener("dragstart", (event) => event.preventDefault());
+  host.addEventListener(
     "click",
     (event) => {
       if (!swallowClick) return;

@@ -203,7 +203,10 @@ CREATE TABLE IF NOT EXISTS player_states (
   autoplay           INTEGER NOT NULL DEFAULT 1,
   -- the queue indices the user queued ("Add to queue", "Play next") that have not started yet,
   -- in the order they play: next, ahead of the rest of the list (player.ts keepQueuedNext)
-  queued_json        TEXT NOT NULL DEFAULT '[]'
+  queued_json        TEXT NOT NULL DEFAULT '[]',
+  -- the sleep timer: when the music pauses by itself, or that it does at the end of the song
+  sleep_at           INTEGER,
+  sleep_after_track  INTEGER NOT NULL DEFAULT 0
 );
 
 -- Every playlist a download should land in. One job per video, but two imports that
@@ -460,6 +463,8 @@ function migratePlayer(): void {
   addColumnIfMissing("player_states", "active_device_name", "TEXT");
   addColumnIfMissing("player_states", "autoplay", "INTEGER NOT NULL DEFAULT 1");
   addColumnIfMissing("player_states", "queued_json", "TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing("player_states", "sleep_at", "INTEGER");
+  addColumnIfMissing("player_states", "sleep_after_track", "INTEGER NOT NULL DEFAULT 0");
 }
 
 /** SQLite has no "ADD COLUMN IF NOT EXISTS", so check first. */

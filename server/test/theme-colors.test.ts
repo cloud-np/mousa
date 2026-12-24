@@ -5,6 +5,7 @@ import {
   contrast,
   DEFAULT_COLORS,
   DEFAULT_THEME,
+  hardToRead,
   isLight,
   isTheme,
   mix,
@@ -64,12 +65,26 @@ describe("the presets", () => {
       expect({ preset: preset.id, dim: contrast(textDim, bgSoft) >= 4.5 }).toEqual({ preset: preset.id, dim: true });
       expect({ preset: preset.id, onAccent: contrast(onAccent(accent), accent) >= 4.5 }).toEqual({ preset: preset.id, onAccent: true });
       // the accent is text too (the song playing, links)
-      expect({ preset: preset.id, accent: contrast(accent, bg) >= 3 }).toEqual({ preset: preset.id, accent: true });
+      expect({ preset: preset.id, accent: contrast(accent, bg) >= 4.5 }).toEqual({ preset: preset.id, accent: true });
+      expect({ preset: preset.id, hard: hardToRead(preset.colors) }).toEqual({ preset: preset.id, hard: [] });
+      if (isLight(bg)) {
+        // under the pointer too, and the words of an error or a notice
+        for (const key of ["accent", "danger", "warn"] as const) {
+          expect({ preset: preset.id, key, ok: contrast(preset.colors[key], preset.colors.bgHover) >= 4.5 }).toEqual({ preset: preset.id, key, ok: true });
+        }
+      }
     }
   });
 
   test("every one is a theme this client can draw", () => {
     for (const preset of PRESETS) expect(isTheme({ ...DEFAULT_THEME, preset: preset.id, colors: preset.colors })).toBe(true);
+  });
+});
+
+describe("a scheme of one's own", () => {
+  test("colours that are hard to read on its background are named", () => {
+    expect(hardToRead({ ...DEFAULT_COLORS, accent: "#333333" }).map((c) => c.key)).toEqual(["accent"]);
+    expect(hardToRead({ ...DEFAULT_COLORS, bg: "#ffffff", bgSoft: "#ffffff", bgRaised: "#ffffff" }).map((c) => c.key)).toContain("text");
   });
 });
 

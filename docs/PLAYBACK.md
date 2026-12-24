@@ -125,6 +125,7 @@ taken for out of reach then, and why.
 | `stuck …` / `error …` / `error-probe …` | no sound for a while, or the element failed, and what was done (`then=`) |
 | `play-refused error=` | `play()` was rejected; `NotAllowedError` means the system wants a tap |
 | `paused-by-system` / `resumed-by-system` | something else paused it (a call, headphones out), and started it again |
+| `sleep` | the sleep timer's "end of this song": stopped there |
 | `reclaimed` | the server had paused because this device's stream was gone for a minute; the music never stopped here, and the server was told so |
 | `prefetch-ready` / `prefetch-failed` / `prefetch-gave-up` | a coming song fetched into memory (`resumedAt=`: it went on from that byte), a failed attempt (`keptBytes=` are kept for the next one), or a file that cannot be held (gone, too big) |
 | `server-unreachable` / `server-reachable` / `probe-near-end` | the reachability flag changing, and the re-check near a song's end |

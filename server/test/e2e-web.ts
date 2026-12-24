@@ -18,7 +18,7 @@
  * Usage:
  *   bun run e2e                            # against a server already listening on :8787
  *   BASE=http://localhost:8811 bun run e2e
- *   E2E_ONLY=player,mobile bun run e2e     # some of: signin boot library player queue theme keyboard interruptions devices mobile signout
+ *   E2E_ONLY=player,mobile bun run e2e     # some of: signin boot library player queue theme keyboard interruptions devices tabs extras tips mobile signout
  *   HEADED=1 bun run e2e                   # watch it happen instead of headless
  *   CHROME=/path/to/chrome bun run e2e
  *
@@ -110,6 +110,8 @@ interface PageOptions {
   height?: number;
   mobile?: boolean;
   userAgent?: string;
+  /** Leave the first-run tour to show as it would. */
+  tips?: boolean;
 }
 
 class Browser {
@@ -263,6 +265,10 @@ class Browser {
       });
     });
 
+    // the first-run tour dims the page: only the section about it sees it
+    if (!options.tips) {
+      await session.send("Page.addScriptToEvaluateOnNewDocument", { source: "try { localStorage.setItem('tour:mousa-welcome', 'done'); } catch {}" });
+    }
     if (options.init) await session.send("Page.addScriptToEvaluateOnNewDocument", { source: options.init });
     if (options.userAgent) await session.send("Emulation.setUserAgentOverride", { userAgent: options.userAgent });
     if (options.width) {
@@ -425,6 +431,7 @@ class Page {
       ArrowRight: { code: "ArrowRight", vk: 39 },
       Escape: { code: "Escape", vk: 27 },
       Enter: { code: "Enter", vk: 13, text: "\r" },
+      Tab: { code: "Tab", vk: 9 },
       "/": { code: "Slash", vk: 191, text: "/" },
     };
     const entry = map[name] ?? { code: `Key${name.toUpperCase()}`, vk: name.toUpperCase().charCodeAt(0), text: name };
@@ -467,6 +474,21 @@ class Page {
       await this.session.send("Input.dispatchMouseEvent", { type: "mouseMoved", x, y, button: "left", buttons: 1 });
     }
     await this.session.send("Input.dispatchMouseEvent", { type: "mouseReleased", ...end, button: "left", buttons: 0, clickCount: 1 });
+  }
+
+  /** A finger down on one element's middle, moved onto the top part of another, and lifted. */
+  async touchDrag(from: string, fromIndex: number, to: string, toIndex: number): Promise<void> {
+    // (finding one scrolls to it: both have to be on screen before either is measured)
+    await this.center(to, toIndex);
+    const start = await this.center(from, fromIndex);
+    const end = await this.center(to, toIndex, 0.2);
+    const at = (f: number) => [{ x: start.x, y: start.y + (end.y - start.y) * f, id: 1 }];
+    await this.session.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: at(0) });
+    for (let k = 1; k <= 10; k++) {
+      await this.session.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: at(k / 10) });
+      await Bun.sleep(20);
+    }
+    await this.session.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
 
   /** A finger across `selector`, from `from` to `to` (fractions of its width), in a quarter second. */
@@ -605,6 +627,9 @@ const SECTIONS: [string, (ctx: Ctx) => Promise<void>][] = [
   ["keyboard", keyboard],
   ["interruptions", interruptions],
   ["devices", devices],
+  ["tabs", tabs],
+  ["extras", extras],
+  ["tips", tips],
   ["mobile", mobile],
 ];
 const KNOWN = ["signin", ...SECTIONS.map(([name]) => name), "signout"];
@@ -1123,6 +1148,28 @@ async function interruptions({ app }: Ctx): Promise<void> {
   await Bun.sleep(1500);
   check("…and the music stays on", (await app.audioIs("!a.paused", 2_000)) && (await app.playerIs("s.isPlaying", 2_000)));
 
+  // ---- a short call: over before the server has heard of it
+  await app.eval(`const a = document.querySelector('audio'); a.pause(); setTimeout(() => void a.play(), 1);`);
+  await Bun.sleep(1500);
+  check("a call over in a moment does not leave the music stopped", (await app.audioIs("!a.paused", 2_000)) && (await app.playerIs("s.isPlaying", 2_000)));
+
+  // ---- a call that takes the network with it
+  await app.session.send("Network.enable");
+  const network = (offline: boolean) =>
+    app.session.send("Network.emulateNetworkConditions", { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await network(true);
+  try {
+    await app.eval(`document.querySelector('audio').pause();`);
+    await Bun.sleep(1000);
+  } finally {
+    await network(false);
+  }
+  check("paused by a call with the network gone, the music does not start by itself when that is back", await app.playerIs("!s.isPlaying", 12_000));
+  await Bun.sleep(1500);
+  check("…and stays paused", await app.audioIs("a.paused", 500));
+  await app.click('#playerbar [data-action="toggle"]');
+  check("…until play is pressed", (await app.audioIs("!a.paused", 8_000)) && (await app.playerIs("s.isPlaying", 8_000)));
+
   // ---- the server out of reach at the end of a song
   const queue = (await app.api<any>("/api/player")).queue as { index: number; track: FixtureTrack }[];
   if (queue.length < 4) {
@@ -1133,7 +1180,7 @@ async function interruptions({ app }: Ctx): Promise<void> {
   const fetched = (id: number) => `${playbackLog}.includes('prefetch-ready track=${id} ')`;
   if (!check("while a song plays, the two after it are fetched into memory", (await app.is(fetched(second), 30_000)) && (await app.is(fetched(third), 30_000)))) return;
   await app.click('#playerbar [data-action="next"]');
-  await app.audioIs("a.src.startsWith('blob:') && !a.paused");
+  await app.audioIs("a.src.startsWith('blob:') && !a.paused && Number.isFinite(a.duration)");
   // …and now the network goes, before the song after those is fetched too
   await app.session.send("Network.enable");
   const offline = (off: boolean) =>
@@ -1372,6 +1419,181 @@ async function mobile({ browser, tracks }: Ctx): Promise<void> {
     JSON.stringify(wide),
   );
   await tablet.close();
+}
+
+// ---------------------------------------------------------------- two tabs
+
+/** Two tabs of one browser are one device: only one of them may make the sound. */
+async function tabs({ browser, app }: Ctx): Promise<void> {
+  section("two tabs");
+  await resetPlayer(app);
+  await openLibrary(app);
+  await app.clickNth("#view .track-row", 0);
+  await app.audioIs("!a.paused && a.currentTime > 0");
+  const second = new Page(browser, await browser.newPage(`${BASE}/`));
+  await second.ready();
+  check("a second tab shows what plays, and says where", await second.is("document.querySelector('.connect-bar:not(.hidden) .connect-name')?.textContent === 'another tab'", 5_000));
+  await Bun.sleep(1200);
+  check("…without playing it too", (await second.audioIs("a.paused", 1_000)) && (await app.audioIs("!a.paused", 1_000)));
+
+  await second.key("ArrowRight");
+  check("next pressed there: the music moves to that tab", await second.audioIs("!a.paused && a.currentTime > 0"));
+  check("…and the first one falls silent", await app.audioIs("a.paused", 3_000));
+  check("…showing the same song, playing", await app.is("document.querySelector('.connect-bar:not(.hidden) .connect-name')?.textContent === 'another tab'", 3_000));
+
+  await app.click('#playerbar [data-action="listen-here"]');
+  check("Listen here brings it back", (await app.audioIs("!a.paused && a.currentTime > 0")) && (await second.audioIs("a.paused", 3_000)));
+
+  await app.api("/api/player/pause", PUT());
+  await app.playerIs("!s.isPlaying");
+  await second.click('#playerbar [data-action="toggle"]');
+  check("play pressed in the other tab plays there", (await second.audioIs("!a.paused")) && (await app.audioIs("a.paused", 3_000)));
+
+  // (a page's first seconds are taken for a reload, which goes on playing)
+  await Bun.sleep(1000);
+  await second.close();
+  check("closing the tab that plays pauses the music, instead of starting it in the other", (await app.playerIs("!s.isPlaying", 6_000)) && (await app.audioIs("a.paused", 1_000)));
+  await app.click('#playerbar [data-action="toggle"]');
+  check("…and play goes on here", await app.audioIs("!a.paused"));
+
+  await app.reload();
+  await app.ready();
+  await Bun.sleep(1500);
+  check("a reload of the only tab does not count as closing it", await app.playerIs("s.isPlaying", 1_000));
+  await app.api("/api/player/pause", PUT());
+}
+
+// ---------------------------------------------------------------- search, undo, moving songs, the keyboard, the sleep timer
+
+async function extras({ browser, app, tracks }: Ctx): Promise<void> {
+  section("search, undo, moving songs, keyboard, sleep timer");
+  await resetPlayer(app);
+  const wantedTrack = tracks[1] as FixtureTrack;
+
+  await app.key("/");
+  await app.waitFor("document.activeElement?.id === 'search-input'", 5_000);
+  await app.type("#search-input", wantedTrack.title.toUpperCase());
+  check(
+    "search lists the library's own songs first",
+    await app.is(`document.querySelector('#view .track-row')?.dataset.id === '${wantedTrack.id}' && document.querySelector('#view h2')?.innerText === 'In your library'`, 5_000),
+  );
+  await app.eval("document.activeElement?.blur?.()");
+  await app.type("#search-input", "");
+
+  // a playlist of four songs, in the library's order
+  const ids = tracks.slice(0, 4).map((track) => track.id);
+  const playlist = await app.api<any>("/api/playlists", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: uniqueName("E2E move") }) });
+  createdPlaylists.add(playlist.id);
+  await app.api(`/api/playlists/${playlist.id}/tracks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ trackIds: ids }) });
+  const orderIs = (page: Page, order: number[]) =>
+    page.is(
+      `fetch('/api/playlists/${playlist.id}').then((r) => r.json()).then((p) => JSON.stringify(p.tracks.map((t) => t.id)) === '${JSON.stringify(order)}') && JSON.stringify([...document.querySelectorAll('#view .track-row')].map((r) => Number(r.dataset.id))) === '${JSON.stringify(order)}'`,
+      5_000,
+    );
+  const openIt = async (page: Page) => {
+    await page.reload();
+    await page.ready();
+    if (await page.eval<boolean>("return matchMedia('(max-width: 767px)').matches")) await page.click('#tabbar [data-view="playlists"]');
+    await page.waitFor(`document.querySelector('[data-action="open-playlist"][data-id="${playlist.id}"]')`, 5_000);
+    await page.click(`[data-action="open-playlist"][data-id="${playlist.id}"]`);
+    await page.waitFor("document.querySelectorAll('#view .track-row.draggable').length === 4", 5_000, "the playlist's rows");
+  };
+  await openIt(app);
+  const [a, b, c, d] = ids as [number, number, number, number];
+  await app.drag("#view .track-row .col-main", 3, "#view .track-row", 0);
+  check("a playlist's song dragged with the mouse moves", await orderIs(app, [d, a, b, c]));
+  check("…without playing it", await app.playerIs("!s.isPlaying", 500));
+
+  await app.clickNth('#view [data-action="remove-from-playlist"]', 1);
+  const removed = await orderIs(app, [d, b, c]);
+  check("a song taken off a playlist says so, with Undo", removed && (await app.waitForToast("Removed", 3_000)));
+  await app.click('[data-action="toast-action"]');
+  check("Undo puts it back where it was", await orderIs(app, [d, a, b, c]));
+
+  const context = await browser.newContext();
+  const phone = new Page(browser, await browser.newPage(`${BASE}/`, { context, width: 390, height: 844, mobile: true, userAgent: ANDROID_UA }));
+  if (LOGIN_REQUIRED) await signInThroughPage(phone, E2E_EMAIL, E2E_PASSWORD);
+  await phone.ready();
+  await openIt(phone);
+  // (scrolled to the end, and not onto the last row: near an edge the list scrolls by itself)
+  await phone.eval("document.getElementById('view').scrollTop = 9999");
+  await phone.touchDrag("#view .track-row .queue-grip", 0, "#view .track-row", 2);
+  check("on a phone it moves by its grip", await orderIs(phone, [a, d, b, c]));
+  await phone.close();
+  await browser.closeContext(context);
+
+  // the queue: taken out, put back
+  await app.api("/api/player/play", PUT({ trackIds: ids }));
+  await app.key("q");
+  await app.waitFor("document.querySelectorAll('#queue .queue-row.upcoming').length === 3", 5_000, "three songs coming up");
+  await app.clickNth('#queue [data-action="remove-queue"]', 1);
+  const gone = await app.playerIs("s.queue.length === 3");
+  await app.is("document.querySelector('[data-action=\"toast-action\"]')", 3_000);
+  await app.click('[data-action="toast-action"]');
+  check("Undo works in the queue too", gone && (await app.playerIs(`JSON.stringify(s.playOrder.map((i) => s.queue.find((q) => q.index === i).track.id)) === '${JSON.stringify(ids)}'`)));
+  await app.key("Escape");
+
+  // the keyboard
+  await openIt(app);
+  await app.eval("document.querySelectorAll('#view .track-row .row-play')[0].focus()");
+  await app.key("Tab");
+  check("Tab goes on from a row's play button", await app.is("document.activeElement !== document.body && !!document.activeElement.closest('#view .track-row')", 2_000));
+  await app.eval("document.querySelectorAll('#view .track-row')[1].querySelector('.row-more').focus()");
+  for (let i = 0; i < 12 && !(await app.eval<boolean>("return document.activeElement === document.querySelectorAll('#view .track-row')[2].querySelector('.row-play')")); i++) await app.key("Tab");
+  await app.key(" ");
+  check("space on a row's play button plays that song, not the player's button", await app.playerIs(`s.isPlaying && s.track.id === ${b}`));
+  check("shuffle says whether it is on", (await app.eval<string>("return document.querySelector('[data-action=\"toggle-shuffle\"]').getAttribute('aria-pressed')")) === "false");
+
+  // a dialog holds the focus, and gives it back
+  await app.eval("document.querySelector('#playerbar [data-action=\"devices\"]').focus()");
+  await app.key("Enter");
+  const inside = await app.is("document.querySelector('#modal.open')?.contains(document.activeElement)", 3_000);
+  for (let i = 0; i < 8; i++) await app.key("Tab");
+  check("a dialog takes the focus and Tab stays in it", inside && (await app.is("document.querySelector('#modal.open')?.contains(document.activeElement)", 1_000)));
+  await app.key("Escape");
+  check("closing it gives the focus back", await app.is("document.activeElement?.dataset.action === 'devices'", 2_000));
+
+  // the sleep timer, from the menu of the song that plays
+  await app.rightClick("#playerbar .pb-title");
+  await app.waitFor("document.querySelector('#ctxmenu [data-action=\"sleep-timer\"]')", 3_000, "the sleep timer in the menu");
+  await app.click('#ctxmenu [data-action="sleep-timer"]');
+  await app.waitFor("document.querySelector('#modal.open [data-action=\"set-sleep\"]')", 3_000);
+  const choice = await app.eval<number>("return document.querySelector('#modal [data-action=\"set-sleep\"]').getBoundingClientRect().height");
+  check("the sleep timer's choices are a list of normal rows", choice >= 36 && choice <= 60, `${choice}px high`);
+  await app.click('#modal [data-minutes="track"]');
+  await app.playerIs("s.sleepAfterTrack");
+  await app.waitForToast("when this song ends", 3_000);
+  await app.api("/api/player/seek", PUT({ positionMs: 37_000 }));
+  check("\"End of this song\" stops there", (await app.playerIs(`!s.isPlaying && !s.sleepAfterTrack && s.track.id === ${b}`, 10_000)) && (await app.audioIs("a.paused", 2_000)));
+  await app.click('#playerbar [data-action="toggle"]');
+  check("…and play goes on with the next one", await app.playerIs(`s.isPlaying && s.track.id === ${c}`));
+  await app.api("/api/player/pause", PUT());
+}
+
+// ---------------------------------------------------------------- the first-run tour
+
+async function tips({ browser, app }: Ctx): Promise<void> {
+  section("tips");
+  const context = await browser.newContext();
+  const page = new Page(browser, await browser.newPage(`${BASE}/`, { context, tips: true }));
+  if (LOGIN_REQUIRED) await signInThroughPage(page, E2E_EMAIL, E2E_PASSWORD);
+  await page.ready();
+  const card = "document.querySelector('.tour-card.is-on')";
+  // the account has listened to songs by now: nobody new
+  await Bun.sleep(2500);
+  check("an account that has been used is not shown the tips", !(await page.eval<boolean>(`return !!${card}`)));
+  const before = await app.api<any>("/api/player");
+  await page.click("#account .account-chip");
+  await page.waitFor("document.querySelector('[data-action=\"show-tips\"]')", 5_000, "Show tips again");
+  await page.click('[data-action="show-tips"]');
+  check("the account dialog shows them again", await page.is(`${card}?.textContent.includes('Find anything')`, 5_000));
+  await page.key("ArrowRight");
+  check("→ turns the page", await page.is(`${card}?.textContent.includes('Bring your playlists')`, 5_000));
+  check("…and leaves the song alone", (await page.api<any>("/api/player")).queueIndex === before.queueIndex);
+  await page.key("Escape");
+  check("Escape closes them", await page.is(`!${card}`, 3_000));
+  await page.close();
+  await browser.closeContext(context);
 }
 
 // ---------------------------------------------------------------- sign out

@@ -6,6 +6,8 @@
       "name": "mousa",
       "dependencies": {
         "@cloud-np/auth": "^0.1.9",
+        "@cloud-np/tour": "^0.1.0",
+        "@cloud-np/utils": "^0.1.0",
         "better-auth": "^1.7.29",
       },
       "devDependencies": {
@@ -98,6 +100,10 @@
     "@clack/prompts": ["@clack/prompts@1.8.1", "", { "dependencies": { "@clack/core": "1.5.1", "fast-string-width": "^3.0.2", "fast-wrap-ansi": "^0.2.0", "sisteransi": "^1.0.5" } }, "sha512-dlT1m5e/0yUL0kRNcQn7yGLVThkgbB0Ga/1AmfDDC/8ik6AIiSf2QLQO2zPYvefsHP0aFgxO93cVLCCfDp7kzQ=="],
 
     "@cloud-np/auth": ["@cloud-np/auth@0.1.9", "https://npm.pkg.github.com/download/@cloud-np/auth/0.1.9/23edbbfe1900731a9fddc083e7a8b3262415f245", { "peerDependencies": { "astro": ">=5.0.0", "better-auth": "^1.6.33" } }, "sha512-C77qkcYlMYG3IGsYQMzIMf/+EDSFi4dICAQeJLwgbVp3Lsx+knZ2VmtlUpk7svb+rgx/j55e5RalScKJIn9YVQ=="],
+
+    "@cloud-np/tour": ["@cloud-np/tour@0.1.1", "https://npm.pkg.github.com/download/@cloud-np/tour/0.1.1/73cd494a35a21ececa9260b9e149b2b88c2edb66", {}, "sha512-Ef0C4MEOklOY+5vfDBUL08m+BSZpXxJsTM7c0eS3qqduU+LfQcNRByo1IVETKtyFlof4GhLJuFj8NQioQF8ePg=="],
+
+    "@cloud-np/utils": ["@cloud-np/utils@0.1.1", "https://npm.pkg.github.com/download/@cloud-np/utils/0.1.1/c14e06f48ae6fd607fca5c4a2d56ecb97cba9fcc", {}, "sha512-xVKmUmDtPM3KjBpOm0KmBztbA4ZCLahAf1mX8B7yuHtxQt9qMM3r+pIMNpEzy++MNq7wyzmqolGObGxWXZDnIw=="],
 
     "@emnapi/core": ["@emnapi/core@1.11.3", "", { "dependencies": { "@emnapi/wasi-threads": "1.2.3", "tslib": "^2.4.0" } }, "sha512-zLpS5asjEb7lq8jYLq37N6XKaE41DIexlY1rF/z4/tIl3wo13Sqm28fRyfIsKZD+NZ8mM5RoKkpW/rBcuoSZSg=="],
 

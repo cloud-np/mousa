@@ -100,7 +100,7 @@ import { registerServiceWorker } from "./pwa.ts";
 import { installMobile, onTrackSwipe } from "./mobile.ts";
 import { installMenus } from "./menu.ts";
 import { chooseCover, resetCover } from "./covers.ts";
-import { installQueueDrag } from "./queue-drag.ts";
+import { installRowDrag } from "./row-drag.ts";
 import { applyStoredTheme, flushTheme, forgetTheme, loadTheme } from "./theme.ts";
 import { handleThemeAction, handleThemeChange, handleThemeInput } from "./theme-view.ts";
 import { friendsChanged, handleFriendsAction, handleFriendsInput, loadFriends, watchFriendsAccount } from "./friends.ts";
@@ -120,6 +120,7 @@ import {
   refreshRecent,
   refreshTaste,
   rememberPlayer,
+  searchLibrary,
   setPlaylistSort,
   setSnapshotAccount,
   setState,
@@ -131,7 +132,9 @@ import { defaultDesc, isTrackSortKey } from "../../server/src/track-sort.ts";
 import {
   closeModal,
   fmtBytes,
+  holdQueue,
   icon,
+  invalidateView,
   noteSliderInput,
   paintVolume,
   previewSeek,
@@ -142,11 +145,15 @@ import {
   renderNewPlaylistModal,
   renderPlaylistPicker,
   renderSignInModal,
+  renderSleepModal,
   renderSignInPage,
   renderTokenModal,
   setSliderHeld,
   updateProgress,
 } from "./ui.ts";
+import { offerTips, showTips, tipsOpen } from "./tips.ts";
+import { installDialogFocus, keyboardFocus } from "./a11y.ts";
+import { removedFromQueue, restoreToPlaylist, restoreToQueue } from "./undo.ts";
 import type { SearchResult } from "../../server/src/types.ts";
 
 initToken();
@@ -160,6 +167,7 @@ onServerTokenRejected(() => renderTokenModal("rejected"));
 subscribe(render);
 // the phone layout: tab bar, top bar, Now Playing sheet, long presses
 installMobile();
+installDialogFocus();
 // right-click (and "⋯") menus on songs, playlists and search results; action sheets on a phone
 installMenus();
 // a search result listened to before downloading it: the player pauses for it, and playing again stops it
@@ -603,6 +611,7 @@ function findTrack(id: number): Track | undefined {
   const state = getState();
   return (
     state.library.find((t) => t.id === id) ??
+    state.searchLibrary.find((t) => t.id === id) ??
     state.home.tracks.find((t) => t.id === id) ??
     state.currentPlaylist?.tracks.find((t) => t.id === id) ??
     state.recent.find((t) => t.id === id) ??
@@ -963,6 +972,17 @@ const mediaCommands = {
 };
 installMediaSession(mediaCommands);
 
+/** The sleep timer this device has acted on (its `sleepAt`): once, or pressing play again would not last. */
+let sleptAt = 0;
+// The server pauses when the timer is up; the device that plays does so by itself too, in case it
+// is out of reach then. 'timeupdate' also comes with the screen off, where timers may not.
+audio.el.addEventListener("timeupdate", () => {
+  const player = getState().player;
+  if (!player?.isPlaying || !player.sleepAt || player.sleepAt === sleptAt || Date.now() < player.sleepAt) return;
+  sleptAt = player.sleepAt;
+  if (audio.isActiveHere(player)) mediaCommands.pause();
+});
+
 /** Play a list of library tracks as the queue, from `startId` (null: the first). Offline-aware. */
 async function playTrackList(tracks: Track[], startId: number | null, context: string): Promise<void> {
   const playable = playableTracks(tracks);
@@ -1013,7 +1033,7 @@ initDiscover({
     await playOne(trackId);
   },
   search: async (query) => {
-    setState({ view: "discover", searchQuery: query, searchSuggestions: [], searchResults: [] });
+    setState({ view: "discover", searchQuery: query, searchSuggestions: [], searchResults: [], searchLibrary: [] });
     void guard("discover", () => enterDiscover());
     await runSearch(query);
   },
@@ -1032,6 +1052,8 @@ const ACTION_LABELS: Record<string, string> = {
   "sort-queue": "Sort",
   "save-playlist-sort": "Keep this order",
   "delete-track": "Delete",
+  "remove-from-playlist": "Remove",
+  "remove-queue": "Remove",
   "download-track": "Download",
   "remove-download": "Remove download",
   "download-playlist": "Download all",
@@ -1241,6 +1263,28 @@ document.addEventListener("click", (event) => {
       if (target.dataset.video) togglePreview(target.dataset.video);
       break;
 
+    case "show-tips":
+      stopAnd(() => showTips());
+      break;
+
+    case "sleep-timer":
+      stopAnd(() => renderSleepModal());
+      break;
+
+    case "set-sleep": {
+      const choice = target.dataset.minutes ?? "off";
+      stopAnd(async () => {
+        closeModal();
+        const timer = choice === "off" ? { off: true as const } : choice === "track" ? { afterTrack: true as const } : { minutes: Number(choice) };
+        if (!(await playerCall(() => api.sleep(timer), localPlayer.needsServer))) return;
+        toast(
+          choice === "off" ? "Sleep timer off" : choice === "track" ? "The music pauses when this song ends" : `The music pauses in ${choice} minutes`,
+          "ok",
+        );
+      });
+      break;
+    }
+
     case "toast-action":
       stopAnd(() => {
         const run = getState().toast?.action?.run;
@@ -1343,8 +1387,21 @@ document.addEventListener("click", (event) => {
 
     case "remove-from-playlist":
       stopAnd(async () => {
-        await api.removeFromPlaylist(Number(target.dataset.playlist), id as number);
+        const playlistId = Number(target.dataset.playlist);
+        const trackId = id as number;
+        const open = getState().currentPlaylist;
+        const before = open?.playlist.id === playlistId ? open.tracks : (await api.playlist(playlistId)).tracks;
+        await api.removeFromPlaylist(playlistId, trackId);
         await refreshPlaylistData();
+        const title = before.find((track) => track.id === trackId)?.title ?? "The song";
+        toast(`Removed “${title}”`, "info", {
+          label: "Undo",
+          run: () =>
+            void guard("Undo", async () => {
+              await restoreToPlaylist(playlistId, trackId, before.map((track) => track.id));
+              await refreshPlaylistData();
+            }),
+        });
       });
       break;
 
@@ -1540,7 +1597,19 @@ document.addEventListener("click", (event) => {
       break;
     }
     case "remove-queue":
-      stopAnd(() => playerCall(() => api.queueRemove(Number(target.dataset.index)), localPlayer.needsServer));
+      stopAnd(async () => {
+        const index = Number(target.dataset.index);
+        const before = getState().player;
+        if (!(await playerCall(() => api.queueRemove(index), localPlayer.needsServer))) return;
+        const after = getState().player;
+        const removed = before && after ? removedFromQueue(before, after, index) : null;
+        if (!removed) return;
+        const title = before?.queue.find((item) => item.index === index)?.track.title ?? "The song";
+        toast(`Removed “${title}” from the queue`, "info", {
+          label: "Undo",
+          run: () => void guard("Undo", () => playerCall(() => restoreToQueue(removed), localPlayer.needsServer)),
+        });
+      });
       break;
 
     // from the playlist's page or its context menu (any playlist)
@@ -2036,7 +2105,7 @@ document.addEventListener("input", (event) => {
     window.clearTimeout(searchTimer);
     window.clearTimeout(suggestTimer);
     if (!value.trim()) {
-      setState({ searchResults: [], searchSuggestions: [] });
+      setState({ searchResults: [], searchLibrary: [], searchSuggestions: [] });
       return;
     }
     suggestTimer = window.setTimeout(() => void runSuggest(value), 150);
@@ -2095,7 +2164,20 @@ async function runQueueSearch(query: string): Promise<void> {
   }
 }
 
+/** The library's own songs for the search box: from the server, or without it from what this device knows. */
+async function runLibrarySearch(query: string): Promise<void> {
+  try {
+    const tracks = await searchLibrary(query, 8);
+    if (getState().searchQuery.trim() === query.trim()) setState({ searchLibrary: tracks });
+  } catch (err) {
+    console.warn("[mousa] could not search the library:", (err as Error).message);
+  }
+}
+
 async function runSearch(query: string): Promise<void> {
+  void runLibrarySearch(query);
+  // (the results below say that this half needs the server)
+  if (!isReachable()) return;
   setState({ searchLoading: true });
   try {
     const { results } = await api.search(query, 20);
@@ -2176,6 +2258,8 @@ document.addEventListener("change", (event) => {
 
 document.addEventListener("keydown", (event) => {
   const target = event.target as HTMLElement;
+  // the tips' own keys: arrows turn their pages, Escape closes them
+  if (tipsOpen()) return;
 
   // Escape first: it has to close a dialog even while one of its fields has focus
   if (event.key === "Escape") {
@@ -2240,6 +2324,8 @@ document.addEventListener("keydown", (event) => {
   switch (event.key) {
     // offline, the player keys drive the local transport (local-player.ts)
     case " ":
+      // tabbed to a button or a link: space presses that
+      if (keyboardFocus(target)) return;
       event.preventDefault();
       audio.prime();
       // playing: the sound stops at once, then the server hears where (as the pause button)
@@ -2289,85 +2375,45 @@ document.addEventListener("keydown", (event) => {
 
 // ---------------------------------------------------------------- drag reorder
 
-let dragTrackId: number | null = null;
-
-/**
- * Where a drop at this pointer position lands, as "insert before this index" of the
- * current order. On a row it is that row's upper or lower half; in the gaps between and
- * after the rows it is the first row whose middle is below the pointer.
- */
-function dropIndex(list: HTMLElement, row: HTMLElement | null, clientY: number, ids: number[]): number {
-  if (row) {
-    const rect = row.getBoundingClientRect();
-    const after = clientY > rect.top + rect.height / 2;
-    return ids.indexOf(Number(row.dataset.trackId)) + (after ? 1 : 0);
-  }
-  const rows = [...list.querySelectorAll<HTMLElement>("[data-track-id]")];
-  const below = rows.find((r) => {
-    const rect = r.getBoundingClientRect();
-    return clientY < rect.top + rect.height / 2;
-  });
-  return below ? ids.indexOf(Number(below.dataset.trackId)) : ids.length;
-}
-
-function clearDropMarks(): void {
-  document.querySelectorAll(".drop-target, .drop-after").forEach((el) => el.classList.remove("drop-target", "drop-after"));
-}
-
-document.addEventListener("dragstart", (event) => {
-  const row = (event.target as HTMLElement).closest("[data-track-id]") as HTMLElement | null;
-  if (!row) return;
-  dragTrackId = Number(row.dataset.trackId);
-  row.classList.add("dragging");
-  event.dataTransfer?.setData("text/plain", String(dragTrackId));
-});
-
-document.addEventListener("dragend", (event) => {
-  (event.target as HTMLElement).closest("[data-track-id]")?.classList.remove("dragging");
-  clearDropMarks();
-  dragTrackId = null;
-});
-
-document.addEventListener("dragover", (event) => {
-  const list = (event.target as HTMLElement).closest("[data-playlist-id]");
-  if (!list || dragTrackId === null) return;
-  event.preventDefault();
-  const row = (event.target as HTMLElement).closest("[data-track-id]") as HTMLElement | null;
-  clearDropMarks();
-  if (!row || Number(row.dataset.trackId) === dragTrackId) return;
-  const rect = row.getBoundingClientRect();
-  row.classList.add(event.clientY > rect.top + rect.height / 2 ? "drop-after" : "drop-target");
-});
-
-document.addEventListener("drop", (event) => {
-  const list = (event.target as HTMLElement).closest("[data-playlist-id]") as HTMLElement | null;
-  if (!list || dragTrackId === null) return;
-  event.preventDefault();
-  const dragged = dragTrackId;
-  dragTrackId = null;
-  clearDropMarks();
-  const playlistId = Number(list.dataset.playlistId);
-  const row = (event.target as HTMLElement).closest("[data-track-id]") as HTMLElement | null;
-  // dropped back onto itself: nothing moves (this used to send the row to the top)
-  if (row && Number(row.dataset.trackId) === dragged) return;
-
-  const ids = (getState().currentPlaylist?.tracks ?? []).map((t) => t.id);
-  const from = ids.indexOf(dragged);
-  if (from === -1) return;
-  const to = dropIndex(list, row, event.clientY, ids);
-  if (to < 0) return;
-  const reordered = ids.filter((trackId) => trackId !== dragged);
-  reordered.splice(to > from ? to - 1 : to, 0, dragged);
-  if (reordered.every((trackId, i) => trackId === ids[i])) return;
-
-  void guard("reorder", async () => {
-    await api.reorderPlaylist(playlistId, reordered);
-    await openPlaylist(playlistId);
-  });
-});
-
 // the queue drawer's upcoming songs: dragged to another place among themselves
-installQueueDrag((index, before, trackId) => guard("Move", () => playerCall(() => api.queueMove(index, before, trackId), localPlayer.needsServer)));
+installRowDrag({
+  host: document.getElementById("queue") as HTMLElement,
+  rows: ".queue-row.upcoming",
+  scroller: () => document.querySelector<HTMLElement>("#queue .drawer-body"),
+  hold: holdQueue,
+  send: (row, before) =>
+    guard("Move", () =>
+      playerCall(
+        // (both QueueItem.index, in play order)
+        () => api.queueMove(Number(row.dataset.index), before ? Number(before.dataset.index) : null, Number(row.dataset.track)),
+        localPlayer.needsServer,
+      ),
+    ),
+});
+
+// a playlist's songs, in its own order (not sorted, not filtered, not someone else's)
+installRowDrag({
+  host: document.getElementById("view") as HTMLElement,
+  rows: ".track-list[data-playlist-id] > .track-row.draggable",
+  scroller: () => document.getElementById("view"),
+  send: (row, before) =>
+    guard("reorder", async () => {
+      const open = getState().currentPlaylist;
+      if (!open) return;
+      const dragged = Number(row.dataset.trackId);
+      const ids = open.tracks.map((track) => track.id).filter((trackId) => trackId !== dragged);
+      const at = before ? ids.indexOf(Number(before.dataset.trackId)) : ids.length;
+      ids.splice(at === -1 ? ids.length : at, 0, dragged);
+      try {
+        if (!isReachable()) return localPlayer.needsServer();
+        await api.reorderPlaylist(open.playlist.id, ids);
+      } finally {
+        // the row was moved by hand: draw the list as it is now, moved or not
+        invalidateView();
+        await openPlaylist(open.playlist.id);
+      }
+    }),
+});
 
 // ---------------------------------------------------------------- boot
 
@@ -2681,6 +2727,8 @@ void (async () => {
   startProgressLoop();
   void pollDownloads();
   startImportPolling();
+  // someone new: a few tips, once the page has settled
+  window.setTimeout(offerTips, 1500);
   // a few times a second, so a whole-second countdown never shows a second late
   window.setInterval(tickCountdowns, 250);
   if (spotifyReturn) {

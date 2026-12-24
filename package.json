@@ -24,6 +24,8 @@
   },
   "dependencies": {
     "@cloud-np/auth": "^0.1.9",
+    "@cloud-np/tour": "^0.1.0",
+    "@cloud-np/utils": "^0.1.0",
     "better-auth": "^1.7.29"
   }
 }

@@ -564,6 +564,9 @@ export const api = {
   setMuted: (muted: boolean) => request<PlayerState>("/api/player/mute", { method: "PUT", body: JSON.stringify({ muted }) }),
   shuffle: (enabled: boolean) => request<PlayerState>("/api/player/shuffle", { method: "PUT", body: JSON.stringify({ enabled }) }),
   repeat: (mode: "off" | "all" | "one") => request<PlayerState>("/api/player/repeat", { method: "PUT", body: JSON.stringify({ mode }) }),
+  /** pause the music after so many minutes, or when this song ends */
+  sleep: (timer: { minutes: number } | { afterTrack: true } | { off: true }) =>
+    request<PlayerState>("/api/player/sleep", { method: "PUT", body: JSON.stringify(timer) }),
   autoplay: (enabled: boolean) =>
     request<PlayerState>("/api/player/autoplay", { method: "PUT", body: JSON.stringify({ enabled }) }),
   /** one track, or several in that order (a playlist added to the queue) */
@@ -576,9 +579,12 @@ export const api = {
   /** `keepCurrent`: the song that plays stays, as the only entry (the drawer's Clear); else everything stops */
   queueClear: (keepCurrent = false) =>
     request<PlayerState>("/api/player/queue/clear", { method: "POST", body: JSON.stringify({ keepCurrent }) }),
-  /** an upcoming entry in front of another (`before`, both QueueItem.index; null: to the end), in play order */
-  queueMove: (index: number, before: number | null, trackId: number) =>
-    request<PlayerState>("/api/player/queue/move", { method: "POST", body: JSON.stringify({ index, before, trackId }) }),
+  /**
+   * an upcoming entry in front of another (`before`, both QueueItem.index; null: to the end), in
+   * play order; `queued`: whether it counts as queued right after the queued songs
+   */
+  queueMove: (index: number, before: number | null, trackId: number, queued?: boolean) =>
+    request<PlayerState>("/api/player/queue/move", { method: "POST", body: JSON.stringify({ index, before, trackId, queued }) }),
   /** the upcoming entries sorted by a field (`desc`: the other way round), or turned round */
   queueSort: (by: TrackSortKey | "reverse", desc?: boolean) =>
     request<PlayerState>("/api/player/queue/sort", { method: "POST", body: JSON.stringify({ by, desc }) }),

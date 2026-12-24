@@ -124,6 +124,7 @@ const ICON_PATHS: Record<string, string> = {
     '<path d="M21 8c-1.45 0-2.26 1.44-1.93 2.51l-3.55 3.56c-.3-.09-.74-.09-1.04 0l-2.55-2.55C12.27 10.45 11.46 9 10 9c-1.45 0-2.27 1.44-1.93 2.52l-4.56 4.55C2.44 15.74 1 16.55 1 18c0 1.1.9 2 2 2 1.45 0 2.26-1.44 1.93-2.51l4.55-4.56c.3.09.74.09 1.04 0l2.55 2.55C12.73 16.55 13.54 18 15 18c1.45 0 2.27-1.44 1.93-2.52l3.56-3.55c1.07.33 2.51-.48 2.51-1.93 0-1.1-.9-2-2-2z"/><path d="M15 9l.94-2.07L18 6l-2.06-.93L15 3l-.92 2.07L12 6l2.08.93zM3.5 11L4 9l2-.5L4 8l-.5-2L3 8l-2 .5L3 9z"/>',
   explore: '<path d="M12 10.9c-.61 0-1.1.49-1.1 1.1s.49 1.1 1.1 1.1c.61 0 1.1-.49 1.1-1.1s-.49-1.1-1.1-1.1zM12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm2.19 12.19L6 18l3.81-8.19L18 6l-3.81 8.19z"/>',
   person: '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm0 4c1.93 0 3.5 1.57 3.5 3.5S13.93 13 12 13s-3.5-1.57-3.5-3.5S10.07 6 12 6zm0 14c-2.03 0-4.43-.82-6.14-2.88C7.55 15.8 9.68 15 12 15s4.45.8 6.14 2.12C16.43 19.18 14.03 20 12 20z"/>',
+  bedtime: '<path d="M12.34 2.02C6.59 1.82 2 6.42 2 12c0 5.52 4.48 10 10 10 3.71 0 6.93-2.02 8.66-5.02-7.51-.25-12.09-8.43-8.32-14.96z"/>',
   cloudOff: '<path d="M19.35 10.04C18.67 6.59 15.64 4 12 4c-1.48 0-2.85.43-4.01 1.17l1.46 1.46C10.21 6.23 11.08 6 12 6c3.04 0 5.5 2.46 5.5 5.5v.5H19c1.66 0 3 1.34 3 3 0 1.13-.64 2.11-1.56 2.62l1.45 1.45C23.16 18.16 24 16.68 24 15c0-2.64-2.05-4.78-4.65-4.96zM3 5.27l2.75 2.74C2.56 8.15 0 10.77 0 14c0 3.31 2.69 6 6 6h11.73l2 2L21 20.73 4.27 4 3 5.27zM7.73 10l8 8H6c-2.21 0-4-1.79-4-4s1.79-4 4-4h1.73z"/>',
   offlinePin: '<path d="M12,2C6.5,2,2,6.5,2,12s4.5,10,10,10s10-4.5,10-10S17.5,2,12,2z M17,18H7v-2h10V18z M10.3,14L7,10.7l1.4-1.4l1.9,1.9 l5.3-5.3L17,7.3L10.3,14z"/>',
   // the Theme page (Material's palette, add_photo_alternate)
@@ -279,17 +280,26 @@ function missingAttrs(track: Track): { cls: string; title: string } {
     : { cls: "", title: "" };
 }
 
-function trackRow(track: Track, options: { index?: number; playlistId?: number; number?: string } = {}): string {
+/**
+ * The row's play button, for the keyboard and screen readers: a row is a list item, which
+ * neither can press. It lies over the cover and has no action of its own, so pressing it is a
+ * click on the row. Drawn only while it has focus, or under a mouse.
+ */
+function rowPlay(track: Pick<Track, "title" | "artist">): string {
+  return `<button class="row-play" aria-label="Play ${esc(track.title)}${track.artist ? ` by ${esc(track.artist)}` : ""}">${icon("play")}</button>`;
+}
+
+function trackRow(track: Track, options: { index?: number; playlistId?: number; number?: string; action?: string } = {}): string {
   // "current" is applied in place by markCurrentRows(), so this markup does not depend on
   // the player and a track change does not rebuild the list
   const missing = missingAttrs(track);
   const indexLabel = options.number ?? (options.index !== undefined ? String(options.index + 1) : null);
   return `
-    <li class="track-row ${missing.cls}" data-action="play-from-row" data-id="${track.id}"${missing.title} ${
+    <li class="track-row ${missing.cls}" data-action="${options.action ?? "play-from-row"}" data-id="${track.id}"${missing.title} ${
       options.playlistId ? `data-playlist="${options.playlistId}"` : ""
     }>
       ${indexLabel !== null ? `<span class="col-index">${esc(indexLabel)}</span>` : ""}
-      <div class="col-art">${art(track, "art art-sm")}</div>
+      <div class="col-art">${art(track, "art art-sm")}${rowPlay(track)}</div>
       <div class="col-main">
         <div class="t-title">${esc(track.title)}</div>
         <div class="t-artist small muted">${esc(track.artist || "Unknown artist")}</div>
@@ -303,7 +313,7 @@ function trackRow(track: Track, options: { index?: number; playlistId?: number; 
           // tracks from an external (read-only) library can be played but never deleted here
           track.readOnly
             ? ""
-            : `<button class="icon-btn tiny danger-only" data-action="delete-track" data-id="${track.id}" title="Delete from library">${icon("trash")}</button>`
+            : `<button class="icon-btn tiny danger-only" data-action="delete-track" data-id="${track.id}" title="Delete from library" aria-label="Delete ${esc(track.title)} from your library">${icon("trash")}</button>`
         }
         ${rowMore(track)}
       </div>
@@ -399,7 +409,7 @@ export function searchBar(state: AppState): string {
   return `
     <div class="search-bar">
       ${icon("search")}
-      <input id="search-input" type="search" placeholder="Search songs, artists, albums on YouTube Music…" aria-label="Search YouTube Music"
+      <input id="search-input" type="search" placeholder="Search your library and YouTube Music…" aria-label="Search your library and YouTube Music"
              value="${esc(state.searchQuery)}" autocomplete="off" spellcheck="false" />
       ${state.searchLoading ? `<span class="spinner"></span>` : ""}
     </div>`;
@@ -407,7 +417,17 @@ export function searchBar(state: AppState): string {
 
 /** What replaces Discover's shelves while the search box has a query: suggestions and results. */
 export function renderSearchResults(state: AppState): string {
-  if (!state.reachable) return `<div class="empty"><h2>Search needs the server</h2><p class="muted">Searching YouTube Music happens on the server.</p></div>`;
+  const mine = state.searchLibrary;
+  const library =
+    mine.length > 0
+      ? `<section>
+            <h2>In your library</h2>
+            <ul class="track-list">${mine.map((track, index) => trackRow(track, { index, action: "play-track" })).join("")}</ul>
+          </section>`
+      : "";
+  if (!state.reachable) {
+    return `${library}<div class="empty"><h2>${mine.length > 0 ? "Only your library for now" : "Nothing in your library"}</h2><p class="muted">Searching YouTube Music needs the server, which is out of reach.</p></div>`;
+  }
   const songs = state.searchResults.filter((r) => r.kind === "song");
   const videos = state.searchResults.filter((r) => r.kind === "video");
   return `
@@ -426,6 +446,8 @@ export function renderSearchResults(state: AppState): string {
            </ul>`
         : ""
     }
+
+    ${library}
 
     ${
       state.searchQuery && !state.searchLoading && state.searchResults.length === 0
@@ -634,9 +656,9 @@ function renderPlaylist(state: AppState): string {
           const missing = missingAttrs(track);
           return `
         <li class="track-row ${sort || readOnly ? "" : "draggable"} ${missing.cls}"${missing.title}
-            draggable="${sort || readOnly ? "false" : "true"}" data-track-id="${track.id}" data-action="play-from-row" data-id="${track.id}">
+            data-track-id="${track.id}" data-action="play-from-row" data-id="${track.id}">
           <span class="col-index drag-handle">${index + 1}</span>
-          <div class="col-art">${art(track, "art art-sm")}</div>
+          <div class="col-art">${art(track, "art art-sm")}${rowPlay(track)}</div>
           <div class="col-main">
             <div class="t-title">${esc(track.title)}</div>
             <div class="t-artist small muted">${esc(track.artist)}</div>
@@ -649,9 +671,10 @@ function renderPlaylist(state: AppState): string {
               readOnly
                 ? ""
                 : `<button class="icon-btn tiny danger-only" data-action="remove-from-playlist"
-                    data-id="${track.id}" data-playlist="${playlist.id}" title="Remove from playlist">${icon("close")}</button>`
+                    data-id="${track.id}" data-playlist="${playlist.id}" title="Remove from playlist" aria-label="Remove ${esc(track.title)} from this playlist">${icon("close")}</button>`
             }
             ${rowMore(track, readOnly ? undefined : playlist.id)}
+            ${sort || readOnly ? "" : `<span class="queue-grip" title="Drag to move" aria-hidden="true">${icon("dragHandle")}</span>`}
           </div>
           <div class="col-duration small muted">${fmtDuration(track.durationMs)}</div>
         </li>`;
@@ -680,12 +703,13 @@ function applyPlaylistFilter(state: AppState): void {
   const words = filterWords(state.playlistFilter);
   const filtering = words.length > 0;
   const sorted = !!state.playlistSorts[state.currentPlaylist.playlist.id];
+  const readOnly = list.dataset.readonly !== undefined;
   let shown = 0;
   list.querySelectorAll<HTMLElement>(":scope > .track-row").forEach((row, i) => {
     const track = tracks[i];
     const match = !!track && trackMatches(track, words);
     if (row.hidden === match) row.hidden = !match;
-    row.draggable = !filtering && !sorted;
+    row.classList.toggle("draggable", !filtering && !sorted && !readOnly);
     if (match) shown++;
   });
   const count = document.querySelector("#view .playlist-filter-count");
@@ -772,7 +796,7 @@ let lastViewKey: string | null = null;
  */
 const VIEW_DEPS: Record<ViewName, StateKey[]> = {
   // Discover also holds the search box (and its results, in place of the shelves) and the Rewind card
-  discover: ["discover", "health", "reachable", "preview", "importBusy", "rewind", "searchQuery", "searchResults", "searchSuggestions", "searchLoading"],
+  discover: ["discover", "health", "reachable", "preview", "importBusy", "rewind", "searchQuery", "searchResults", "searchLibrary", "searchSuggestions", "searchLoading"],
   library: ["library", "libraryTotal", "librarySort"],
   // (+ what the phone layout's Library shortcuts count: songs, imports, downloads)
   playlists: ["playlists", "home", "importJobs", "downloadsActive"],
@@ -952,7 +976,9 @@ function renderPlayerBar(state: AppState): void {
     setHtml(toggle, icon(player?.isPlaying ? "pause" : "play"));
     toggle.setAttribute("aria-label", player?.isPlaying ? "Pause" : "Play");
   }
-  find('[data-action="toggle-shuffle"]')?.classList.toggle("on", !!player?.shuffle);
+  const shuffleButton = find('[data-action="toggle-shuffle"]');
+  shuffleButton?.classList.toggle("on", !!player?.shuffle);
+  shuffleButton?.setAttribute("aria-pressed", String(!!player?.shuffle));
   const repeat: RepeatMode = player?.repeat ?? "off";
   const repeatButton = find('[data-action="cycle-repeat"]');
   if (repeatButton) {
@@ -960,6 +986,9 @@ function renderPlayerBar(state: AppState): void {
     repeatButton.classList.toggle("on", repeat !== "off");
     setHtml(repeatButton, icon(repeatIcon[repeat]));
     repeatButton.title = `Repeat: ${repeat} (r)`;
+    // three states: pressed says that it is on, the label which way
+    repeatButton.setAttribute("aria-pressed", String(repeat !== "off"));
+    repeatButton.setAttribute("aria-label", repeat === "one" ? "Repeat this song" : "Repeat");
   }
   const total = find("#time-total");
   if (total) total.textContent = fmtDuration(player?.durationMs ?? 0);
@@ -971,6 +1000,7 @@ function renderPlayerBar(state: AppState): void {
   if (mute) {
     setHtml(mute, icon(volumeValue === 0 ? "muted" : "volume"));
     mute.title = `${volumeValue === 0 ? "Unmute" : "Mute"} (m)`;
+    mute.setAttribute("aria-pressed", String(volumeValue === 0));
   }
   const volume = find<HTMLInputElement>("#volume");
   if (volume && !sliderBusy("volume")) {
@@ -1100,13 +1130,13 @@ export function paintVolume(percent: number): void {
 
 /**
  * One entry of the queue drawer. `upcoming` entries can be removed and dragged to another place
- * among the upcoming ones (queue-drag.ts: by the grip, or with the mouse anywhere on the row).
+ * among the upcoming ones (row-drag.ts: by the grip, or with the mouse anywhere on the row).
  */
 function queueRow(item: QueueItem, cls: string, { removable = false, upcoming = false } = {}): string {
   const missing = missingAttrs(item.track);
   return `
           <li class="queue-row ${cls} ${missing.cls}${upcoming ? " upcoming" : ""}" data-action="jump-queue" data-index="${item.index}" data-track="${item.track.id}"${missing.title}>
-            <div class="col-art">${art(item.track, "art art-sm")}</div>
+            <div class="col-art">${art(item.track, "art art-sm")}${rowPlay(item.track)}</div>
             <div class="col-main">
               <div class="t-title">${esc(item.track.title)}</div>
               <div class="small muted">${esc(item.track.artist)}</div>
@@ -1196,8 +1226,14 @@ export function queueInPlayOrder(player: PlayerState | null): {
   };
 }
 
-/** While a queue entry is dragged (queue-drag.ts), the lists hold still: a redraw would pull the row from under the pointer. */
+/** While a queue entry is dragged (row-drag.ts), the lists hold still: a redraw would pull the row from under the pointer. */
 let queueHeld = false;
+
+/** The page was changed by hand (a dragged row): the next render writes it again, the same or not. */
+export function invalidateView(): void {
+  const view = document.getElementById("view");
+  if (view) lastHtml.delete(view);
+}
 
 export function holdQueue(held: boolean): void {
   queueHeld = held;
@@ -1267,7 +1303,7 @@ function queueLists(state: AppState): string {
   const next = stopped ? upcoming.slice(1) : upcoming;
   const head = current ?? (stopped ? upcoming[0] : undefined);
   // as in Spotify: what the user queued plays first ("Next in queue"), then the rest of what
-  // was started ("Next from" it) — both draggable, as one list (queue-drag.ts)
+  // was started ("Next from" it) — both draggable, as one list (row-drag.ts)
   const mine = next.slice(0, queued);
   const rest = next.slice(queued);
   const restTitle = from ? `Next from: ${from}` : "Next up";
@@ -1476,6 +1512,35 @@ export function renderNewPlaylistModal(tracks: number[] = [], video?: string): v
       <button class="btn ghost" data-action="close-modal">Cancel</button>
     </div>`;
   setTimeout(() => (document.getElementById("new-playlist-name") as HTMLInputElement | null)?.focus(), 0);
+}
+
+/** How long the sleep timer has left, in words; null when none is set. */
+export function sleepLeft(player: PlayerState | null): string | null {
+  if (player?.sleepAfterTrack) return "After this song";
+  const left = player?.sleepAt ? player.sleepAt - Date.now() : 0;
+  return left > 0 ? `${Math.max(1, Math.round(left / 60_000))} min left` : null;
+}
+
+/** The sleep timer, from the menu of the song that plays: the music pauses by itself. */
+export function renderSleepModal(): void {
+  const host = document.getElementById("modal");
+  if (!host) return;
+  const player = getState().player;
+  const left = sleepLeft(player);
+  const choice = (label: string, minutes: string, checked = false) =>
+    `<li><button class="sheet-item${checked ? " checked" : ""}" data-action="set-sleep" data-minutes="${minutes}">${icon(checked ? "check" : "bedtime")}<span>${label}</span></button></li>`;
+  host.classList.add("open");
+  host.innerHTML = `
+    <div class="modal-card" role="dialog" aria-label="Sleep timer">
+      <h2>Sleep timer</h2>
+      <p class="small muted">${left ? `On: ${player?.sleepAfterTrack ? "the music pauses when this song ends" : left}.` : "Pause the music after a while, on whichever device plays it."}</p>
+      <ul class="sheet-list">
+        ${[15, 30, 60].map((minutes) => choice(`${minutes} minutes`, String(minutes))).join("")}
+        ${choice("End of this song", "track", !!player?.sleepAfterTrack)}
+        ${left ? choice("Turn off", "off") : ""}
+      </ul>
+      <button class="btn ghost block" data-action="close-modal">Cancel</button>
+    </div>`;
 }
 
 export function closeModal(): void {
@@ -1727,7 +1792,10 @@ export function renderSignInModal(mode: "signin" | "signup" = "signin"): void {
 
       ${
         signedIn
-          ? `<div class="device-tokens">
+          ? `<div class="account-section">
+               <button class="btn ghost small" data-action="show-tips">Show tips again</button>
+             </div>
+             <div class="device-tokens">
                <h3 class="small">Device tokens</h3>
                <p class="small muted">
                  Create a token for a script or another client (e.g. Lidarr). It stays valid until you revoke it.

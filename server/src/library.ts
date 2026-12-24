@@ -12,6 +12,7 @@
  * comes back. A file that turns up under a new name — Lidarr upgrading an mp3 to a flac,
  * or renaming — is matched to the vanished row by its tags and the row is re-linked.
  */
+import { foldAccents } from "@cloud-np/utils/text";
 import { existsSync, readdirSync, renameSync, statSync, writeFileSync, type Dirent, type Stats } from "node:fs";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { COVERS_DIR, FFMPEG, LIBRARY_DIRS, MUSIC_DIR, isInsideDir } from "./config.ts";
@@ -1054,6 +1055,22 @@ function wholeNumber(value: number | undefined, fallback: number, min: number, m
 /** Inside one album: disc (untagged = 1), then track number (untagged last), then title. */
 const IN_ALBUM_ORDER = "COALESCE(disc_number, 1), COALESCE(track_number, 1000000), title COLLATE NOCASE, id";
 
+type SearchRow = Pick<TrackRow, "id" | "title" | "artist" | "album" | "album_artist">;
+
+/** Each track's words as the search compares them, with the text they came from (a retagged song is folded again). */
+const searchable = new Map<number, { text: string; folded: string }>();
+
+function rowMatches(row: SearchRow, words: readonly string[]): boolean {
+  const text = `${row.title}\n${row.artist ?? ""}\n${row.album ?? ""}\n${row.album_artist ?? ""}`;
+  let entry = searchable.get(row.id);
+  if (entry?.text !== text) {
+    entry = { text, folded: foldAccents(text) };
+    searchable.set(row.id, entry);
+  }
+  return words.every((word) => entry.folded.includes(word));
+}
+
+/** `q`: every word of it somewhere in the title, artist, album or album artist, ignoring case and accents. */
 export function listTracks(options: ListTracksOptions = {}): { tracks: ExportTrack[]; total: number } {
   // a missing file stays in playlists, but is not part of the browsable library
   const where: string[] = ["missing = 0"];
@@ -1068,10 +1085,14 @@ export function listTracks(options: ListTracksOptions = {}): { tracks: ExportTra
   const joinParams: string[] = options.userId !== undefined ? [options.userId] : [];
   const playsColumn = options.userId !== undefined ? "COALESCE(utp.play_count, 0)" : "play_count";
   const lastPlayedColumn = options.userId !== undefined ? "utp.last_played_at" : "last_played_at";
-  if (options.q?.trim()) {
-    where.push("(title LIKE ? OR artist LIKE ? OR album LIKE ? OR album_artist LIKE ?)");
-    const like = `%${options.q.trim()}%`;
-    params.push(like, like, like, like);
+  const words = foldAccents(options.q ?? "").split(/\s+/).filter(Boolean);
+  if (words.length > 0) {
+    // SQLite's LIKE knows upper and lower case for ASCII only, and no accents at all
+    const candidates = db
+      .query(`SELECT id, title, artist, album, album_artist FROM tracks WHERE ${where.join(" AND ")}`)
+      .all(...params) as SearchRow[];
+    where.push("id IN (SELECT value FROM json_each(?))");
+    params.push(JSON.stringify(candidates.filter((row) => rowMatches(row, words)).map((row) => row.id)));
   }
   const clause = `WHERE ${where.join(" AND ")}`;
   const sort = options.sort && TRACK_SORTS.includes(options.sort) ? options.sort : "added";

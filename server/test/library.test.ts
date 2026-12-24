@@ -210,6 +210,16 @@ async function scenarios(root: string): Promise<void> {
       expect(tracks.every((t) => t.readOnly && !t.missing && t.videoId === null)).toBe(true);
     });
 
+    test("a search matches every word, wherever it is, whatever its case and accents", () => {
+      const titles = (q: string) => lib.listTracks({ q }).tracks.map((t) => t.title);
+      expect(titles("toxicity FOREST down")).toEqual(["Forest"]);
+      expect(titles("fórest")).toEqual(["Forest"]);
+      expect(titles("forest hypnotize")).toEqual([]);
+      expect(lib.listTracks({ q: "toxicity", limit: 1 })).toMatchObject({ total: 3, tracks: [{}] });
+      // not a pattern
+      expect(titles("%")).toEqual([]);
+    });
+
     test("disc 1 plays before disc 2", () => {
       const tracks = lib.listTracks({ sort: "album", q: "Double Album" }).tracks;
       expect(tracks.map((t) => t.title)).toEqual(["Disc One One", "Disc Two One"]);

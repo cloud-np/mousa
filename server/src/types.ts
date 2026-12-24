@@ -171,6 +171,10 @@ export interface PlayerState {
    * is playing all the same (a phone back from a tunnel) goes on, and says so with PUT /sync.
    */
   pausedAway?: boolean;
+  /** The sleep timer: the server's clock when the music pauses by itself, or null. */
+  sleepAt?: number | null;
+  /** The sleep timer, set to the end of the current song. */
+  sleepAfterTrack?: boolean;
   sessionId: string;
   /**
    * The one device that plays the audio (Spotify Connect style); every other device signed in

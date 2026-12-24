@@ -25,6 +25,12 @@ export interface TrackPlace {
   playlistId?: number;
   /** the row is this entry of the queue (QueueItem.index) */
   queueIndex?: number;
+  /** the song that plays: the player bar's own menu */
+  playing?: boolean;
+  /** with `playing`: what the sleep timer has left ("" when it is off) */
+  sleep?: string;
+  /** a row of a list, which plays on from it */
+  inList?: boolean;
   /** that entry is the one that plays */
   current?: boolean;
   /** the song is downloaded to this device, so it can be removed from it */
@@ -39,6 +45,9 @@ export function trackMenuEntries(track: Track, place: TrackPlace = {}): MenuEntr
   const entries: MenuEntry[] = [];
   if (place.queueIndex !== undefined && !place.current) {
     entries.push({ label: "Play", icon: "play", action: "jump-queue", data: { index: place.queueIndex, track: id } });
+  } else if (place.queueIndex === undefined && !place.playing && !track.missing) {
+    // from its place in the list, as pressing the row does
+    entries.push({ label: "Play", icon: "play", action: place.inList ? "play-from-row" : "play-track", data: { id } });
   }
   entries.push(
     { label: "Play next", icon: "queue", action: "queue-next", data: { id } },
@@ -53,6 +62,7 @@ export function trackMenuEntries(track: Track, place: TrackPlace = {}): MenuEntr
     entries.push({ label: "Remove from queue", icon: "close", action: "remove-queue", data: { index: place.queueIndex } });
   }
   if (track.artist) entries.push(SEPARATOR, { label: `Play ${track.artist}`, icon: "person", action: "play-artist", data: { artist: track.artist } });
+  if (place.playing) entries.push(SEPARATOR, { label: "Sleep timer", icon: "bedtime", action: "sleep-timer", hint: place.sleep || undefined });
   // ---- song gifts ---- always offered: the composer explains when there is nobody to send to yet
   if (!track.missing) entries.push(SEPARATOR, { label: "Send to a friend…", icon: "heart", action: "msg-compose-track", data: { track: id } });
   // this device only: the song stays in the library. Stored once, so it is downloaded (or not)

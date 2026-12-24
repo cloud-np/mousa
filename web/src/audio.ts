@@ -1426,6 +1426,13 @@ class AudioEngine {
       return;
     }
 
+    // the sleep timer's "end of this song": hold here, and the server holds too (/finished)
+    if (reason === "ended" && state.sleepAfterTrack) {
+      logPlayback("sleep", { track: fromTrackId });
+      this.stopLocally({ ...state, sleepAfterTrack: false }, true);
+      return;
+    }
+
     if (reason === "ended" && state.repeat === "one") {
       this.anchor = { positionMs: 0, at: performance.now(), playing: true, durationMs: state.durationMs };
       this.seekElement(0);

@@ -1674,6 +1674,18 @@ on("PUT", "/api/player/repeat", async ({ req, userId }) => {
   return json(player.setRepeat(userId, mode as RepeatMode));
 });
 
+/** The sleep timer: `{"minutes": 30}`, `{"afterTrack": true}`, or `{"off": true}`. */
+on("PUT", "/api/player/sleep", async ({ req, userId }) => {
+  const body = await readJson(req);
+  if (body.off === true) return json(player.setSleep(userId, null));
+  if (body.afterTrack === true) return json(player.setSleep(userId, { afterTrack: true }));
+  const minutes = body.minutes;
+  if (typeof minutes !== "number" || !(minutes > 0) || minutes > player.MAX_SLEEP_MINUTES) {
+    fail(400, "invalid_field", `minutes must be a number above 0 and at most ${player.MAX_SLEEP_MINUTES}`);
+  }
+  return json(player.setSleep(userId, { minutes }));
+});
+
 on("PUT", "/api/player/autoplay", async ({ req, userId }) => {
   const body = await readJson(req);
   return json(player.setAutoplay(userId, asBool(body.enabled, "enabled")));
@@ -1705,6 +1717,7 @@ on("POST", "/api/player/queue/move", async ({ req, userId }) => {
       index: integerField(body.index, "index", 0),
       before: body.before === undefined || body.before === null ? null : integerField(body.before, "before", 0),
       trackId: body.trackId === undefined ? undefined : asInt(body.trackId, "trackId"),
+      queued: body.queued === undefined ? undefined : asBool(body.queued, "queued"),
     }),
   );
 });

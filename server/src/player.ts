@@ -43,6 +43,8 @@ interface PlayerRow {
   active_device_name: string | null;
   autoplay: number;
   queued_json: string;
+  sleep_at: number | null;
+  sleep_after_track: number;
 }
 
 /**
@@ -51,7 +53,7 @@ interface PlayerRow {
  */
 type ClockRow = Pick<
   PlayerRow,
-  "user_id" | "track_id" | "is_playing" | "position_ms" | "anchor_at" | "queue_index" | "updated_at" | "active_device_id"
+  "user_id" | "track_id" | "is_playing" | "position_ms" | "anchor_at" | "queue_index" | "updated_at" | "active_device_id" | "sleep_at"
 >;
 
 const TICK_MS = 1000;
@@ -597,6 +599,9 @@ export function getState(userId: string): PlayerState {
     queued,
     updatedAt: snapshot.updated_at,
     pausedAway: isPausedAway(snapshot),
+    // one that ran out while paused is over (tick() clears it)
+    sleepAt: snapshot.sleep_at !== null && (isPlaying || snapshot.sleep_at > now) ? snapshot.sleep_at : null,
+    sleepAfterTrack: snapshot.sleep_after_track === 1,
     sessionId: snapshot.session_id,
     activeDevice: snapshot.active_device_id
       ? { id: snapshot.active_device_id, name: snapshot.active_device_name || "Another device" }
@@ -623,6 +628,8 @@ type RowUpdate = Partial<{
   active_device_name: string | null;
   autoplay: number;
   queued_json: string;
+  sleep_at: number | null;
+  sleep_after_track: number;
 }>;
 
 /**
@@ -703,7 +710,7 @@ function stop(userId: string): void {
   write(userId, { track_id: null, is_playing: 0, position_ms: 0, anchor_at: Date.now(), queue_index: order[0] ?? 0 });
 }
 
-/** The queue ran out with repeat off: hold the last track at its end. */
+/** The queue ran out with repeat off, or the sleep timer: hold the last track at its end. */
 function holdAtEnd(userId: string): void {
   const snapshot = row(userId);
   write(userId, { is_playing: 0, position_ms: durationOf(snapshot), anchor_at: Date.now() });
@@ -722,6 +729,12 @@ function orderPosition(snapshot: PlayerRow): number {
  */
 function finishCurrent(userId: string, resume = false): void {
   const snapshot = row(userId);
+  // the sleep timer's "end of this song"; play then goes on with the next one
+  if (snapshot.sleep_after_track && !resume) {
+    write(userId, { sleep_after_track: 0 });
+    holdAtEnd(userId);
+    return;
+  }
   if (snapshot.repeat === "one") {
     write(userId, { position_ms: 0, anchor_at: Date.now(), is_playing: 1 });
     return;
@@ -1041,6 +1054,10 @@ export function sync(userId: string, report: SyncReport, caller: DeviceInfo | nu
       is_playing: report.isPlaying ? 1 : 0,
     });
     if (!sameItem) recordPlay(userId, track.id);
+    // stopped at the end of its song, out of reach of the server: what the sleep timer was set to
+    if (snapshot.sleep_after_track && !report.isPlaying && duration > 0 && report.positionMs >= duration - END_SLACK_MS) {
+      write(userId, { sleep_after_track: 0 });
+    }
     // the device whose audio this is plays it (a hand-back after playing offline included)
     if (report.isPlaying && caller) write(userId, { active_device_id: caller.id, active_device_name: caller.name });
   });
@@ -1248,6 +1265,19 @@ function topUp(userId: string): void {
   insertTracks(userId, picked, "end");
 }
 
+/** The longest sleep timer: a day. */
+export const MAX_SLEEP_MINUTES = 24 * 60;
+
+/** Pause by itself in so many minutes, or when the current song ends; null turns the timer off. */
+export function setSleep(userId: string, timer: { minutes: number } | { afterTrack: true } | null): PlayerState {
+  return commit(userId, () => {
+    write(userId, {
+      sleep_at: timer && "minutes" in timer ? Date.now() + timer.minutes * 60_000 : null,
+      sleep_after_track: timer && "afterTrack" in timer ? 1 : 0,
+    });
+  });
+}
+
 export function setAutoplay(userId: string, enabled: boolean): PlayerState {
   return commit(userId, () => {
     write(userId, { autoplay: enabled ? 1 : 0 });
@@ -1333,6 +1363,8 @@ export interface QueueMove {
   before: number | null;
   /** the track the caller sees at `index`: a queue that changed meanwhile is refused (409) */
   trackId?: number;
+  /** right after the queued songs it could be either: whether it is one of them (left out: what it was) */
+  queued?: boolean;
 }
 
 /**
@@ -1344,9 +1376,10 @@ export interface QueueMove {
  *
  * The songs the user queued are the first of the upcoming ones: an entry dropped in front of
  * one of them is queued from then on, one dropped further down the list is not, and one dropped
- * right where the two meet stays what it was.
+ * right where the two meet stays what it was, unless `queued` says (the app's Undo puts back a
+ * song that was not queued by queueing it first).
  */
-export function queueMove(userId: string, { index, before, trackId }: QueueMove): PlayerState {
+export function queueMove(userId: string, { index, before, trackId, queued: asQueued }: QueueMove): PlayerState {
   return commit(userId, () => {
     const snapshot = row(userId);
     const ids = parseQueue(snapshot.queue_json);
@@ -1363,13 +1396,15 @@ export function queueMove(userId: string, { index, before, trackId }: QueueMove)
     const from = order.indexOf(index);
     const to = before === null ? order.length : order.indexOf(before);
     if (from < first || to < first) fail(400, "invalid_field", "only upcoming entries can be moved");
-    if (to === from || to === from + 1) return;
+    const stays = to === from || to === from + 1;
+    if (stays && asQueued === undefined) return;
     const moved = order.filter((i) => i !== index);
-    moved.splice(to > from ? to - 1 : to, 0, index);
+    moved.splice(stays ? from : to > from ? to - 1 : to, 0, index);
     const queued = new Set(snapshot.track_id === null ? [] : parseQueued(snapshot, ids.length));
-    // the first entry after the queued ones (null: there is none, they run to the end)
-    const boundary = order[first + queued.size] ?? null;
-    const joins = before !== null && queued.has(before) ? true : before === boundary ? queued.has(index) : false;
+    // the other queued ones come first: among them it is queued, further down it is not
+    const others = queued.size - (queued.has(index) ? 1 : 0);
+    const place = moved.indexOf(index) - first;
+    const joins = snapshot.track_id !== null && (place < others || (place === others && (asQueued ?? queued.has(index))));
     const nowQueued = moved.filter((i) => (i === index ? joins : queued.has(i)));
     if (snapshot.shuffle) {
       write(userId, { shuffle_json: JSON.stringify(moved), queue_index: moved[current] as number, queued_json: JSON.stringify(nowQueued) });
@@ -1466,6 +1501,14 @@ function clockFrame(snapshot: ClockRow, duration: number, at: number): ClockFram
 function tickAccount(snapshot: ClockRow, now: number): void {
   const duration = durationOf(snapshot);
   if (duration <= 0) return;
+  if (snapshot.sleep_at !== null && now >= snapshot.sleep_at) {
+    log("player", `sleep timer for ${snapshot.user_id}: pausing`);
+    commit(snapshot.user_id, () => {
+      write(snapshot.user_id, { sleep_at: null });
+      pauseNow(snapshot.user_id);
+    });
+    return;
+  }
   if (pauseIfAway(snapshot, duration, now)) return;
   // The raw clock, past the end: a device playing the track reports its real end (PUT
   // /finished) well before this, so this only ends tracks nobody is listening to.
@@ -1486,10 +1529,12 @@ export function tick(now = Date.now()): void {
   try {
     playing = db
       .query(
-        `SELECT user_id, track_id, is_playing, position_ms, anchor_at, queue_index, updated_at, active_device_id
+        `SELECT user_id, track_id, is_playing, position_ms, anchor_at, queue_index, updated_at, active_device_id, sleep_at
            FROM player_states WHERE is_playing = 1 AND track_id IS NOT NULL`,
       )
       .all() as ClockRow[];
+    // a timer that ran out with the music paused has nothing left to do, and must not stop the next play
+    db.query("UPDATE player_states SET sleep_at = NULL WHERE sleep_at <= ? AND (is_playing = 0 OR track_id IS NULL)").run(now);
   } catch (err) {
     log("player", "ticker could not read player states:", (err as Error).message);
     return;

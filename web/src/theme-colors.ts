@@ -127,16 +127,38 @@ export function surfacesFrom(bg: string, text: string): Pick<ThemeColors, "bgSof
   };
 }
 
+/** Smallest contrast for text (WCAG AA). */
+export const READABLE = 4.5;
+
+/** `color`, moved towards black (white, on a dark surface) only as far as it takes to read on `surface`. */
+export function readable(color: string, surface: string): string {
+  const towards = isLight(surface) ? "#000000" : "#ffffff";
+  let out = color;
+  for (let amount = 0.02; contrast(out, surface) < READABLE && amount <= 1; amount += 0.02) out = mix(color, towards, amount);
+  return out;
+}
+
+/** The colours of a scheme that are hard to read as text, each with its contrast on the worst surface it is used on. */
+export function hardToRead(colors: ThemeColors): { key: keyof ThemeColors; name: string; ratio: number }[] {
+  const surfaces = [colors.bg, colors.bgSoft, colors.bgRaised];
+  return COLOR_FIELDS.filter(({ key }) => key === "text" || key === "textDim" || key === "accent")
+    .map(({ key, name }) => ({ key, name, ratio: Math.min(...surfaces.map((surface) => contrast(colors[key], surface))) }))
+    .filter(({ ratio }) => ratio < READABLE);
+}
+
 /** A whole scheme from three colours (danger and warning chosen to read on that background). */
 export function scheme(bg: string, text: string, accent: string): ThemeColors {
   const light = isLight(bg);
+  const surfaces = surfacesFrom(bg, text);
+  // on a light page a colour bright enough for a button is too pale for words: a shade deeper
+  const words = (color: string) => (light ? readable(color, surfaces.bgHover) : color);
   return {
     bg,
     text,
-    accent,
-    ...surfacesFrom(bg, text),
-    danger: light ? "#d4343a" : "#e5484d",
-    warn: light ? "#a86400" : "#f5a524",
+    accent: words(accent),
+    ...surfaces,
+    danger: words(light ? "#d4343a" : "#e5484d"),
+    warn: words(light ? "#a86400" : "#f5a524"),
   };
 }
 

@@ -5,6 +5,7 @@
 import { describe, expect, test } from "bun:test";
 import { trackMenuEntries } from "../../web/src/track-menu.ts";
 import { placeAtPoint, placeBeside, placeUnder } from "../../web/src/placement.ts";
+import { putBack } from "../../web/src/undo.ts";
 import { filterWords, foldText, textMatches, trackMatches } from "../../web/src/text-filter.ts";
 
 const screen = { width: 1200, height: 800 };
@@ -52,6 +53,9 @@ describe("the search inside a playlist", () => {
 
   test("case and accents do not matter", () => {
     expect(foldText("Beyoncé Ölüm")).toBe("beyonce olum");
+    // Greek: an accent, capitals, and the sigma that ends a word
+    expect(foldText("ΆΣΜΑΤΟΣ")).toBe(foldText("άσματος"));
+    expect(trackMatches({ title: "Ο Δρόμος", artist: "Λοΐζος" }, filterWords("ΔΡΟΜΟΣ λοιζοσ"))).toBe(true);
     expect(trackMatches(halo, filterWords("BEYONCE"))).toBe(true);
     expect(trackMatches(halo, filterWords("beyoncé"))).toBe(true);
   });
@@ -81,6 +85,22 @@ describe("the search inside a playlist", () => {
   });
 });
 
+describe("Undo after removing a song from a playlist", () => {
+  test("it goes back where it was", () => {
+    expect(putBack([1, 3, 4, 2], 2, [1, 2, 3, 4])).toEqual([1, 2, 3, 4]);
+    expect(putBack([2, 3, 1], 1, [1, 2, 3])).toEqual([1, 2, 3]);
+    expect(putBack([1, 2, 3], 3, [1, 2, 3])).toEqual([1, 2, 3]);
+  });
+
+  test("the list changed meanwhile: beside the songs it was beside", () => {
+    // 3 went too, 9 is new
+    expect(putBack([1, 4, 9, 2], 2, [1, 2, 3, 4])).toEqual([1, 2, 4, 9]);
+    // everything after it went
+    expect(putBack([1, 9, 2], 2, [1, 2, 3])).toEqual([1, 2, 9]);
+    expect(putBack([8, 9, 2], 2, [1, 2, 3])).toEqual([8, 9, 2]);
+  });
+});
+
 describe("the song menu", () => {
   type Song = Parameters<typeof trackMenuEntries>[0];
   const track = { id: 7, title: "Song", artist: "Band", album: "", readOnly: false } as Song;
@@ -96,6 +116,16 @@ describe("the song menu", () => {
     expect(deviceActions({ stored: true })).toEqual(["remove-download"]);
     // a song's menu is the same in every list: a playlist row offers it too
     expect(deviceActions({ playlistId: 3 })).toEqual(["download-track"]);
+  });
+
+  test("Play is in every song's menu but the playing one's, which has the sleep timer", () => {
+    expect(actions({})[0]).toBe("play-track");
+    expect(actions({ playlistId: 3, inList: true })[0]).toBe("play-from-row");
+    expect(actions({ queueIndex: 2 })[0]).toBe("jump-queue");
+    const playing = actions({ playing: true });
+    expect(playing.filter((action) => action.startsWith("play-") && action !== "play-artist")).toEqual([]);
+    expect(playing).toContain("sleep-timer");
+    expect(actions({})).not.toContain("sleep-timer");
   });
 
   test("a song whose file is missing cannot be downloaded, but a downloaded one can be removed", () => {

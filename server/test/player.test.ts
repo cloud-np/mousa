@@ -25,6 +25,8 @@ const autoplay = await import("../src/autoplay.ts");
 // requests without a session still look one up, which needs better-auth's tables
 await (await import("../src/auth.ts")).ensureAuthTables();
 type PlayerState = import("../src/types.ts").PlayerState;
+type RemovedFromQueue = import("../../web/src/undo.ts").RemovedFromQueue;
+const { removedFromQueue, restorePlan } = await import("../../web/src/undo.ts");
 type PlayerFrame = import("../src/player.ts").PlayerFrame;
 
 let fileCounter = 0;
@@ -1082,6 +1084,138 @@ describe("the device that plays goes away", () => {
     player.play(user, { trackIds: [a!] });
     tickPastGrace();
     expect(player.getState(user).isPlaying).toBe(true);
+  });
+});
+
+describe("the sleep timer", () => {
+  test("it pauses once its time is up, where the music is then, and is over", () => {
+    const user = newUser();
+    const [a] = tracks(1, 3_600_000);
+    player.play(user, { trackIds: [a!] });
+    const set = player.setSleep(user, { minutes: 30 });
+    expect(set.sleepAt).toBeGreaterThan(Date.now() + 29 * 60_000);
+    player.tick(Date.now() + 29 * 60_000);
+    expect(player.getState(user).isPlaying).toBe(true);
+    db.query("UPDATE player_states SET sleep_at = ? WHERE user_id = ?").run(Date.now() - 1, user);
+    elapse(user, 60_000);
+    player.tick();
+    const s = player.getState(user);
+    expect(s).toMatchObject({ isPlaying: false, sleepAt: null, track: { id: a! } });
+    expect(s.positionMs).toBeGreaterThanOrEqual(60_000);
+    // play after it plays on
+    expect(player.play(user).isPlaying).toBe(true);
+    player.tick();
+    expect(player.getState(user).isPlaying).toBe(true);
+  });
+
+  test("one that runs out while paused does not stop the next play", () => {
+    const user = newUser();
+    const [a] = tracks(1, 3_600_000);
+    player.play(user, { trackIds: [a!] });
+    player.setSleep(user, { minutes: 30 });
+    player.pause(user);
+    db.query("UPDATE player_states SET sleep_at = ? WHERE user_id = ?").run(Date.now() - 1, user);
+    expect(player.getState(user).sleepAt).toBeNull();
+    player.tick();
+    player.play(user);
+    player.tick();
+    expect(player.getState(user).isPlaying).toBe(true);
+  });
+
+  test("the end of this song: held there whatever repeat says, and play goes on with the next", () => {
+    for (const repeat of ["off", "one", "all"] as const) {
+      const user = newUser();
+      const [a, b] = tracks(2);
+      player.play(user, { trackIds: [a!, b!] });
+      player.setRepeat(user, repeat);
+      player.setSleep(user, { afterTrack: true });
+      elapse(user, 6000);
+      const ended = player.finished(user, a!, 0);
+      expect(ended).toMatchObject({ isPlaying: false, sleepAfterTrack: false, positionMs: 6000, track: { id: a! } });
+      expect(plays(user, b!)).toBe(0);
+      expect(player.play(user).track?.id).toBe(repeat === "one" ? a! : b!);
+    }
+  });
+
+  test("over the API: minutes, the end of the song, off; anything else is refused", async () => {
+    const [a] = tracks(1, 60_000);
+    await api("PUT", "/api/player/play", { trackIds: [a!] });
+    expect((await api("PUT", "/api/player/sleep", { minutes: 15 })).data.sleepAt).toBeGreaterThan(Date.now());
+    expect((await api("PUT", "/api/player/sleep", { afterTrack: true })).data).toMatchObject({ sleepAt: null, sleepAfterTrack: true });
+    expect((await api("PUT", "/api/player/sleep", { off: true })).data).toMatchObject({ sleepAt: null, sleepAfterTrack: false });
+    for (const body of [{}, { minutes: 0 }, { minutes: "15" }, { minutes: 100_000 }]) {
+      expect((await api("PUT", "/api/player/sleep", body)).status).toBe(400);
+    }
+  });
+});
+
+describe("putting a removed queue entry back (web/src/undo.ts)", () => {
+  /** What restoreToQueue does, on the player itself. */
+  function undo(user: string, removed: RemovedFromQueue): PlayerState {
+    const now = player.getState(user);
+    const added = player.queueAdd(user, removed.trackId, true);
+    const move = restorePlan(now, added, removed);
+    return move ? player.queueMove(user, { index: move.index, before: move.before, trackId: removed.trackId, queued: removed.queued }) : added;
+  }
+  const upNext = (s: PlayerState) => s.playOrder.slice(s.playOrderIndex + 1).map((i) => s.queue.find((q) => q.index === i)!.track.id);
+
+  for (const shuffle of [false, true]) {
+    for (const place of ["first", "middle", "last"] as const) {
+      test(`the ${place} one coming up${shuffle ? ", shuffled" : ""}: back where it was`, () => {
+        const user = newUser();
+        player.setShuffle(user, shuffle);
+        const before = player.play(user, { trackIds: tracks(6), startIndex: 0 });
+        const coming = before.playOrder.slice(1);
+        const index = coming[place === "first" ? 0 : place === "middle" ? 2 : 4] as number;
+        const removed = removedFromQueue(before, player.queueRemove(user, index), index)!;
+        expect(upNext(player.getState(user))).toHaveLength(4);
+        const after = undo(user, removed);
+        expect(upNext(after)).toEqual(upNext(before));
+        expect(after.queued).toEqual([]);
+      });
+
+      test(`the ${place} one of three queued${shuffle ? ", shuffled" : ""}: back where it was, still queued`, () => {
+        const user = newUser();
+        player.setShuffle(user, shuffle);
+        player.play(user, { trackIds: tracks(4), startIndex: 0 });
+        const before = player.queueAdd(user, tracks(3));
+        expect(before.queued).toHaveLength(3);
+        const index = before.queued[place === "first" ? 0 : place === "middle" ? 1 : 2] as number;
+        const removed = removedFromQueue(before, player.queueRemove(user, index), index)!;
+        const after = undo(user, removed);
+        expect(upNext(after)).toEqual(upNext(before));
+        expect(after.queued).toHaveLength(3);
+      });
+
+      test(`the ${place} one after two queued${shuffle ? ", shuffled" : ""}: back where it was, not queued`, () => {
+        const user = newUser();
+        player.setShuffle(user, shuffle);
+        player.play(user, { trackIds: tracks(5), startIndex: 0 });
+        const before = player.queueAdd(user, tracks(2));
+        const index = before.playOrder.slice(3)[place === "first" ? 0 : place === "middle" ? 1 : 3] as number;
+        const removed = removedFromQueue(before, player.queueRemove(user, index), index)!;
+        const after = undo(user, removed);
+        expect(upNext(after)).toEqual(upNext(before));
+        expect(after.queued).toHaveLength(2);
+      });
+    }
+  }
+
+  test("the next song started meanwhile: still in front of the one that followed it", () => {
+    const user = newUser();
+    const ids = tracks(5);
+    const before = player.play(user, { trackIds: ids });
+    const removed = removedFromQueue(before, player.queueRemove(user, 3), 3)!;
+    player.next(user);
+    expect(upNext(undo(user, removed))).toEqual([ids[2]!, ids[3]!, ids[4]!]);
+  });
+
+  test("the queue was replaced meanwhile: it plays next", () => {
+    const user = newUser();
+    const removed = removedFromQueue(player.play(user, { trackIds: tracks(4) }), player.queueRemove(user, 2), 2)!;
+    const [x, y] = tracks(2);
+    player.play(user, { trackIds: [x!, y!] });
+    expect(upNext(undo(user, removed))).toEqual([removed.trackId, y!]);
   });
 });
 

@@ -14,6 +14,7 @@ import type { DiscoverState } from "./discover.ts";
 import type { FriendsState } from "./friends.ts";
 import type { GiftsState } from "./gifts.ts";
 import { manifestPlaylist, manifestTracks, requestSync, storedTracks } from "./offline.ts";
+import { filterWords, trackMatches } from "./text-filter.ts";
 import { isTrackSortKey, sortedIndices, type TrackSort } from "../../server/src/track-sort.ts";
 
 /** A CSV / JSON export read from a file picker. */
@@ -52,6 +53,8 @@ export interface AppState {
   playlistFilter: string;
   searchQuery: string;
   searchResults: SearchResult[];
+  /** the library's own songs that match the search box */
+  searchLibrary: Track[];
   /** YouTube Music completions for what is in the search box. */
   searchSuggestions: string[];
   searchLoading: boolean;
@@ -216,6 +219,7 @@ const state: AppState = {
   playlistFilter: "",
   searchQuery: "",
   searchResults: [],
+  searchLibrary: [],
   searchSuggestions: [],
   searchLoading: false,
   preview: null,
@@ -485,20 +489,42 @@ const LIBRARY_ORDER: Record<LibrarySort, (a: Track, b: Track) => number> = {
  * manifest knows (the account's playlists) and every song downloaded here, filtered and
  * sorted here as the server would.
  */
-function offlineLibrary(): Pick<AppState, "library" | "libraryTotal"> {
+function knownTracks(): Track[] {
   const byId = new Map<number, Track>();
   for (const track of state.home.tracks) byId.set(track.id, track);
   for (const [id, track] of manifestTracks()) if (!byId.has(id)) byId.set(id, track);
   for (const track of storedTracks()) if (!byId.has(track.id)) byId.set(track.id, track);
-  const needle = state.libraryFilter.trim().toLocaleLowerCase();
-  const tracks = [...byId.values()].filter(
-    (track) =>
-      !track.missing &&
-      (!needle ||
-        [track.title, track.artist, track.album, track.albumArtist].some((field) => field?.toLocaleLowerCase().includes(needle))),
-  );
+  return [...byId.values()].filter((track) => !track.missing);
+}
+
+function offlineLibrary(): Pick<AppState, "library" | "libraryTotal"> {
+  const words = filterWords(state.libraryFilter);
+  const tracks = knownTracks().filter((track) => trackMatches(track, words));
   tracks.sort(LIBRARY_ORDER[state.librarySort]);
   return { library: tracks.slice(0, 1000), libraryTotal: tracks.length };
+}
+
+/** The library's songs that match a search, with or without the server: a title's before an artist's or album's. */
+export async function searchLibrary(query: string, limit: number): Promise<Track[]> {
+  const words = filterWords(query);
+  if (words.length === 0) return [];
+  let tracks: Track[] | null = null;
+  if (isReachable()) {
+    tracks = await api.tracks({ q: query.trim(), sort: "plays", order: "desc", limit: 200 }).then(
+      (answer) => answer.tracks,
+      (err) => {
+        if (!isNetworkError(err)) throw err;
+        return null;
+      },
+    );
+  }
+  tracks ??= knownTracks().filter((track) => trackMatches(track, words)).sort(LIBRARY_ORDER.plays);
+  const inTitle = (track: Track) => Number(trackMatches({ title: track.title }, words));
+  return tracks
+    .map((track) => ({ track, first: inTitle(track) }))
+    .sort((a, b) => b.first - a.first)
+    .slice(0, limit)
+    .map((entry) => entry.track);
 }
 
 export async function refreshLibrary(): Promise<void> {

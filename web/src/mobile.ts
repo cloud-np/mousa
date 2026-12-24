@@ -22,6 +22,7 @@
  * The actions on the sheet are the ordinary data-action buttons, handled by main.ts. Wider
  * screens never see any of this: the CSS keeps it hidden and the handlers check isPhone().
  */
+import { closeTips, tipsOpen } from "./tips.ts";
 import { coverUrl, type Track } from "./api.ts";
 import { GUARD, planPop, planSync, readEntry, rootBackStep, type BackEntry } from "./back-history.ts";
 import { handheld, isThisDevice } from "./device.ts";
@@ -507,7 +508,7 @@ function modalOpen(): boolean {
 function openLayers(): number {
   if (!isPhone()) return 0;
   // a gift's reveal sits above everything, the composer's dialog included (its Preview)
-  return Number(npOpen) + Number(getState().queueOpen) + Number(modalOpen()) + Number(giftRevealOpen());
+  return Number(npOpen) + Number(getState().queueOpen) + Number(modalOpen()) + Number(giftRevealOpen()) + Number(tipsOpen());
 }
 
 /**
@@ -629,7 +630,8 @@ function followBackButton(): void {
     try {
       // back: close from the top until what is open matches the entry we are on
       while (openLayers() > landed.layers) {
-        if (giftRevealOpen()) closeGiftReveal();
+        if (tipsOpen()) closeTips();
+        else if (giftRevealOpen()) closeGiftReveal();
         else if (modalOpen()) closeModal();
         else if (getState().queueOpen) setState({ queueOpen: false });
         else if (npOpen) closeNowPlaying();

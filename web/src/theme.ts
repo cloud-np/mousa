@@ -11,7 +11,7 @@
 import type { ThemeBackground, ThemeColors, ThemeSettings } from "../../server/src/types.ts";
 import { api, isNetworkError, token, type ThemeAnswer } from "./api.ts";
 import { getState, setState, toast } from "./store.ts";
-import { accentStrong, DEFAULT_THEME, isLight, isTheme, onAccent } from "./theme-colors.ts";
+import { accentStrong, DEFAULT_THEME, isLight, isTheme, onAccent, PRESETS } from "./theme-colors.ts";
 
 const STORAGE_KEY = "mousa.theme";
 const SAVE_DELAY_MS = 600;
@@ -95,11 +95,17 @@ function status(text: string): void {
   if (line) line.textContent = text;
 }
 
+/** A theme saved with a preset untouched has that preset's colours as they are now, not as they were then. */
+function asPresetIsNow(saved: ThemeSettings): ThemeSettings {
+  const preset = PRESETS.find((p) => p.id === saved.preset);
+  return preset ? { ...saved, colors: { ...preset.colors } } : saved;
+}
+
 /** Before anything draws: the look this device showed last. */
 export function applyStoredTheme(): void {
   try {
     const stored: unknown = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null");
-    if (isTheme(stored)) theme = stored;
+    if (isTheme(stored)) theme = asPresetIsNow(stored);
   } catch {
     /* nothing stored, or not readable: the default look */
   }
@@ -108,7 +114,7 @@ export function applyStoredTheme(): void {
 
 function adopt(answer: ThemeAnswer): void {
   backgrounds = answer.backgrounds;
-  theme = answer.theme && isTheme(answer.theme) ? answer.theme : structuredClone(DEFAULT_THEME);
+  theme = answer.theme && isTheme(answer.theme) ? asPresetIsNow(answer.theme) : structuredClone(DEFAULT_THEME);
   paint(theme);
   remember();
   redraw();

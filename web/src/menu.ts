@@ -18,7 +18,7 @@ import { placeAtPoint, placeBeside, placeUnder } from "./placement.ts";
 import { getState, subscribe } from "./store.ts";
 import { filterWords, textMatches } from "./text-filter.ts";
 import { defaultDesc, sortDirectionLabel, sortLabel, TRACK_SORT_KEYS } from "../../server/src/track-sort.ts";
-import { esc, icon } from "./ui.ts";
+import { esc, icon, sleepLeft } from "./ui.ts";
 import { coverArt } from "./covers.ts";
 import { isUploadedCover } from "./cover-gen.ts";
 import { SEPARATOR, trackMenuEntries, type MenuEntry, type MenuItem, type TrackPlace } from "./track-menu.ts";
@@ -183,6 +183,7 @@ function findTrack(id: number): Track | undefined {
   const lists: Track[][] = [
     state.currentPlaylist?.tracks ?? [],
     state.library,
+    state.searchLibrary,
     state.home.tracks,
     state.recent,
     (state.player?.queue ?? []).map((item) => item.track),
@@ -219,7 +220,7 @@ function menuFor(target: Element): Menu | null {
   }
   if (target.closest('[data-action="now-playing-menu"], #playerbar .pb-left')) {
     const track = state.player?.track;
-    return track ? trackMenu(track) : null;
+    return track ? trackMenu(track, { playing: true, sleep: sleepLeft(state.player) ?? "" }) : null;
   }
   const queued = target.closest<HTMLElement>("#queue .queue-row[data-index]");
   if (queued) {
@@ -246,7 +247,10 @@ function menuFor(target: Element): Menu | null {
     const page = row.closest<HTMLElement>("[data-playlist-id]");
     // a playlist that is someone else's has no "Remove from playlist"
     const playlist = page?.dataset.readonly ? undefined : (page?.dataset.playlistId ?? row.dataset.playlist);
-    return trackMenu(track, { playlistId: playlist ? Number(playlist) : undefined });
+    return trackMenu(track, {
+      playlistId: playlist ? Number(playlist) : undefined,
+      inList: row.closest('[data-action="play-from-row"]') !== null,
+    });
   }
   return null;
 }

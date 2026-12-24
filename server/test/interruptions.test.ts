@@ -178,6 +178,18 @@ const scenarios: Record<string, () => Promise<void>> = {
     expect(server.state.isPlaying).toBe(false);
   },
 
+  "the sleep timer's end of this song: the music stops there, and the next one does not start": async () => {
+    const { el, server, held, frame } = await playing();
+    server.state = { ...server.state, sleepAfterTrack: true, updatedAt: server.state.updatedAt + 1 };
+    frame();
+    el.currentTime = 180;
+    el.end();
+    await settle();
+    expect(el.paused).toBe(true);
+    expect(held()).toMatchObject({ isPlaying: false, track: { id: 1 } });
+    expect(server.finished).toBe(1);
+  },
+
   "back online, a hand-back whose first request is lost is tried again": async () => {
     const { server, connectivity, store } = await playing();
     server.down = true;
@@ -394,7 +406,7 @@ async function playing() {
     if (path === "/api/player/play" && !server.state.isPlaying) server.change({ isPlaying: true });
     if (path === "/api/player/finished") {
       server.finished++;
-      server.change({ isPlaying: false, positionMs: 180_000 });
+      server.change({ isPlaying: false, positionMs: 180_000, sleepAfterTrack: false });
     }
     if (path === "/api/player/sync") server.change({ isPlaying: body.isPlaying, positionMs: body.positionMs, pausedAway: false });
     return Response.json(server.state);
